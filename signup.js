@@ -92,7 +92,11 @@ $("verify-email-code").addEventListener("click", (e) => busy(e.currentTarget, as
 /* Step 2: phone code */
 $("send-phone-code").addEventListener("click", (e) => busy(e.currentTarget, async () => {
   clear();
-  const phone = $("phone").value.replace(/[\s().-]/g, "");
+  let phone = $("phone").value.replace(/[\s().-]/g, "");
+  if (/^\d{10}$/.test(phone)) phone = "+1" + phone;
+  else if (/^1\d{10}$/.test(phone)) phone = "+" + phone;
+  else if (/^\d{8,15}$/.test(phone)) phone = "+" + phone;
+  $("phone").value = phone;
   if (!/^\+[1-9]\d{7,14}$/.test(phone)) return show(errorBox, MSG.invalid_phone);
   const d = await api("/phone/send", { email: state.email, phone });
   if (d.error) return fail(d);
