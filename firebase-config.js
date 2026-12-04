@@ -11,12 +11,12 @@
 // any private key in this file.
 // ---------------------------------------------------------------------------
 export const firebaseConfig = {
-  apiKey: "PASTE_API_KEY",
-  authDomain: "PASTE_PROJECT_ID.firebaseapp.com",
-  projectId: "PASTE_PROJECT_ID",
-  storageBucket: "PASTE_PROJECT_ID.firebasestorage.app",
-  messagingSenderId: "PASTE_SENDER_ID",
-  appId: "PASTE_APP_ID",
+  apiKey: "AIzaSyBkF1twcN5NmtTyjfGVx_R28X30jPiIshM",
+  authDomain: "digitalassetpro.firebaseapp.com",
+  projectId: "digitalassetpro",
+  storageBucket: "digitalassetpro.firebasestorage.app",
+  messagingSenderId: "803941952500",
+  appId: "1:803941952500:web:da80e52403cefe2a35a7a1",
 };
 
 // True once the placeholders have been replaced.
