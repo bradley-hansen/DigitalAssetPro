@@ -130,3 +130,9 @@ button{font:inherit;cursor:pointer}
   .search{order:5;flex-basis:100%;max-width:none}
   .pill{font-size:.8rem;padding:6px 10px}
 }
+
+.divider{display:flex;align-items:center;gap:10px;margin:16px 0 12px;color:var(--muted);font-size:.8rem}
+.divider::before,.divider::after{content:"";flex:1;height:1px;background:var(--line)}
+.btn-google{width:100%;display:flex;align-items:center;justify-content:center;gap:10px;border:1px solid var(--line);border-radius:10px;padding:12px;font-weight:600;font-size:.98rem;color:var(--text);background:#0a1528}
+.btn-google:hover{border-color:var(--cyan)}
+.btn-google:disabled{opacity:.55;cursor:not-allowed}

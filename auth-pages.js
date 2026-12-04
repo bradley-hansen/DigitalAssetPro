@@ -1,5 +1,5 @@
 // Logic for signin.html and signup.html
-import { isConfigured, watchUser, signIn, signUp, resetPassword, friendlyError } from "./auth.js";
+import { isConfigured, watchUser, signIn, signUp, resetPassword, friendlyError, signInWithGoogle, finishRedirectSignIn } from "./auth.js";
 
 const form = document.getElementById("auth-form");
 const mode = form.dataset.mode; // "signin" | "signup"
@@ -18,9 +18,32 @@ function setBusy(busy) {
   submitBtn.textContent = busy ? "Please wait…" : submitBtn.dataset.label;
 }
 
+const googleBtn = document.getElementById("google-btn");
+
 if (!isConfigured) {
   configBanner.hidden = false;
   submitBtn.disabled = true;
+  if (googleBtn) googleBtn.disabled = true;
+}
+
+// Finish a Google sign-in that fell back to redirect.
+finishRedirectSignIn()
+  .then((user) => { if (user) window.location.replace("dashboard.html"); })
+  .catch((err) => show(errorBox, friendlyError(err)));
+
+if (googleBtn) {
+  googleBtn.addEventListener("click", async () => {
+    show(errorBox, "");
+    show(infoBox, "");
+    googleBtn.disabled = true;
+    try {
+      const user = await signInWithGoogle();
+      if (user) window.location.replace("dashboard.html");
+    } catch (err) {
+      show(errorBox, friendlyError(err));
+      googleBtn.disabled = false;
+    }
+  });
 }
 
 // Already signed in? Go straight to the dashboard.

@@ -9,6 +9,10 @@ import {
   signOut,
   sendPasswordResetEmail,
   updateProfile,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 import { firebaseConfig, isConfigured } from "./firebase-config.js";
 
@@ -49,6 +53,31 @@ export async function signIn(email, password) {
   return cred.user;
 }
 
+// Google sign-in: popup first; fall back to a full-page redirect if the popup
+// is blocked or unsupported (e.g. some in-app/mobile browsers).
+export async function signInWithGoogle() {
+  const a = requireAuth();
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: "select_account" });
+  try {
+    const cred = await signInWithPopup(a, provider);
+    return cred.user;
+  } catch (err) {
+    if (["auth/popup-blocked", "auth/operation-not-supported-in-this-environment", "auth/web-storage-unsupported"].includes(err.code)) {
+      await signInWithRedirect(a, provider);
+      return null; // page navigates away
+    }
+    throw err;
+  }
+}
+
+// Call on page load to finish a redirect-based Google sign-in.
+export async function finishRedirectSignIn() {
+  if (!auth) return null;
+  const res = await getRedirectResult(auth);
+  return res ? res.user : null;
+}
+
 export function signOutUser() {
   return signOut(requireAuth());
 }
@@ -87,6 +116,14 @@ export function friendlyError(err) {
     case "auth/invalid-api-key":
     case "auth/api-key-not-valid.-please-pass-a-valid-api-key.":
       return "The Firebase API key in firebase-config.js is not valid.";
+    case "auth/popup-closed-by-user":
+    case "auth/cancelled-popup-request":
+    case "auth/user-cancelled":
+      return "Google sign-in was cancelled.";
+    case "auth/account-exists-with-different-credential":
+      return "An account already exists with this email using a different sign-in method. Sign in with email and password instead.";
+    case "auth/popup-blocked":
+      return "Your browser blocked the Google sign-in window. Allow pop-ups for this site and try again.";
     default:
       return "Something went wrong. Please try again.";
   }
