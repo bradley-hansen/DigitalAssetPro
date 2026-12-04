@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Invest Dashboard · DigitalAssetPro.io</title>
+  <meta name="robots" content="noindex" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="loading" class="loading">Checking your session…</div>
+
+  <div id="app" hidden>
+    <header class="topbar">
+      <a class="logo" href="dashboard.html"><span class="logo-mark"></span><span>AI <b>Invest</b></span></a>
+      <label class="search">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+        <input id="search" type="search" placeholder="Search to find stocks…" aria-label="Search stocks" autocomplete="off" />
+      </label>
+      <div id="status-pill" class="pill"><span class="dot"></span><span>AI Trading Assistant: <b id="status-text">ACTIVE</b></span></div>
+      <div class="spacer"></div>
+      <div class="user">
+        <span class="avatar" id="avatar">?</span>
+        <span class="email" id="user-email"></span>
+        <button id="signout" class="btn-ghost" type="button">Sign out</button>
+      </div>
+    </header>
+
+    <div class="demo-banner">Demo mode: all balances, prices, charts and AI recommendations below are <b>clearly labeled sample data</b>. No live brokerage is connected and no real trades are placed.</div>
+
+    <main class="grid">
+      <div class="left">
+        <section class="card top-row" aria-label="Balance and AI Portfolio Manager">
+          <div class="balance">
+            <div class="label">My Balance <small>(sample)</small></div>
+            <div class="amount" id="balance">$142,508.32</div>
+            <div class="up" id="month-change">+12.4% this month</div>
+            <div class="avail">Available to Trade<div id="available">$142,508.32</div></div>
+            <div class="stats">
+              <div><small>24h change</small><span class="up">▲ 12.4%</span></div>
+              <div><small>24h change</small><span class="down">▼ 5.36%</span></div>
+            </div>
+          </div>
+          <div class="pm">
+            <h3>✦ AI Portfolio Manager</h3>
+            <div class="chat" id="chat" aria-live="polite"></div>
+            <form class="ask" id="ask-form">
+              <input id="ask-input" type="text" placeholder="Ask AI to buy/sell or adjust risk…" aria-label="Ask AI" autocomplete="off" />
+              <button type="submit">Ask AI</button>
+            </form>
+          </div>
+        </section>
+
+        <section class="card" aria-label="Balance growth">
+          <div class="chart-head">
+            <h3>Balance Growth <span class="range">6 month</span></h3>
+            <span class="legend">┄┄ AI Predicted Growth (sample)</span>
+          </div>
+          <div class="chart-box" id="chart-box">
+            <svg id="growth-chart" viewBox="0 0 640 300" role="img" aria-label="Balance growth chart with AI predicted growth (sample data)"></svg>
+            <div class="tip" id="tip" hidden></div>
+          </div>
+        </section>
+      </div>
+
+      <aside class="right">
+        <section class="card watch" aria-label="Watchlist">
+          <div class="watch-head"><span>Stock</span><span>Price</span><span>24h change</span></div>
+          <div class="rows" id="rows"></div>
+        </section>
+        <div class="auto">
+          <div>AI Auto-Trader<small id="auto-note">Simulated — no real orders are sent</small></div>
+          <button id="auto-toggle" class="switch" type="button" role="switch" aria-checked="true" aria-label="AI Auto-Trader"></button>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <div class="toast" id="toast" role="status" hidden></div>
+  <script type="module" src="dashboard.js"></script>
+</body>
+</html>
