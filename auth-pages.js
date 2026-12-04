@@ -1,6 +1,6 @@
 // Logic for signin.html and signup.html
 import { getResolver, factorLabel, isPhone, sendSignInSms, resolveSignIn, mfaError } from "./mfa.js";
-import { isConfigured, watchUser, signIn, signUp, resetPassword, friendlyError, signInWithGoogle, finishRedirectSignIn } from "./auth.js";
+import { isConfigured, watchUser, signIn, resetPassword, friendlyError, signInWithGoogle, finishRedirectSignIn } from "./auth.js";
 
 const form = document.getElementById("auth-form");
 const mode = form.dataset.mode; // "signin" | "signup"
@@ -125,25 +125,17 @@ watchUser((user) => {
   if (user) window.location.replace("dashboard.html");
 });
 
-form.addEventListener("submit", async (e) => {
+// Sign-in form only. Sign-up is handled by signup.js (server-verified email + phone).
+if (mode === "signin") form.addEventListener("submit", async (e) => {
   e.preventDefault();
   show(errorBox, "");
   show(infoBox, "");
   const email = form.email.value.trim();
   const password = form.password.value;
 
-  if (mode === "signup") {
-    if (password.length < 8) return show(errorBox, "Password must be at least 8 characters.");
-    if (password !== form.confirm.value) return show(errorBox, "Passwords don't match.");
-  }
-
   setBusy(true);
   try {
-    if (mode === "signup") {
-      await signUp(email, password, form.name ? form.name.value.trim() : "");
-    } else {
-      await signIn(email, password);
-    }
+    await signIn(email, password);
     window.location.replace("dashboard.html");
   } catch (err) {
     handleAuthError(err);

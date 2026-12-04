@@ -1,0 +1,16 @@
+# Reference config (deployed via the Cloudflare API). Secrets are set separately:
+#   RESEND_API_KEY, TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, OTP_PEPPER,
+#   optional TWILIO_VERIFY_SID, optional FIREBASE_SERVICE_ACCOUNT
+name = "dap-otp"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[vars]
+FIREBASE_API_KEY = "AIzaSyBkF1twcN5NmtTyjfGVx_R28X30jPiIshM"
+FIREBASE_PROJECT_ID = "digitalassetpro"
+FROM_EMAIL = "DigitalAssetPro <no-reply@digitalassetpro.io>"
+
+[[kv_namespaces]]
+binding = "OTP_KV"
+id = "f742922eeb154c4aa4cfe7f327beb907"
