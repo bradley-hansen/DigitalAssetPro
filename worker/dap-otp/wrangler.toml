@@ -1,6 +1,6 @@
 # Reference config (deployed via the Cloudflare API). Secrets are set separately:
-#   RESEND_API_KEY, TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, OTP_PEPPER,
-#   optional TWILIO_VERIFY_SID, optional FIREBASE_SERVICE_ACCOUNT
+#   DAP_RESEND_API_KEY, DAP_TWILIO_ACCOUNT_SID, DAP_TWILIO_AUTH_TOKEN, DAP_OTP_PEPPER,
+#   optional DAP_TWILIO_VERIFY_SID, optional DAP_FIREBASE_SERVICE_ACCOUNT
 name = "dap-otp"
 main = "worker.js"
 compatibility_date = "2026-11-01"

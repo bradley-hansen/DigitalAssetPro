@@ -7,8 +7,10 @@
 //   POST /phone/verify   {email, phone, code}    -> marks phone verified (30 min)
 //   POST /account/create {email, phone, password, name?} -> creates the Firebase user
 //
-// Secrets: RESEND_API_KEY, TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, optional OTP_PEPPER,
-//          optional TWILIO_VERIFY_SID, optional FIREBASE_SERVICE_ACCOUNT (JSON).
+// Secrets: DAP_RESEND_API_KEY, DAP_TWILIO_ACCOUNT_SID, DAP_TWILIO_AUTH_TOKEN, optional DAP_OTP_PEPPER,
+//          optional DAP_TWILIO_VERIFY_SID, optional DAP_FIREBASE_SERVICE_ACCOUNT (JSON).
+// DAP_TWILIO_ACCOUNT_SID may be a Twilio API Key SID (SK...) with DAP_TWILIO_AUTH_TOKEN as the key secret.
+// Verify v2 URLs do not include an Account SID, so an AC... SID is not required here.
 // Vars:    FIREBASE_API_KEY, FIREBASE_PROJECT_ID, FROM_EMAIL
 // KV:      OTP_KV
 
@@ -24,7 +26,7 @@ export default {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/health") {
-      return json({ ok: true, phone: !!(env.TWILIO_ACCOUNT_SID && env.TWILIO_AUTH_TOKEN), email: !!env.RESEND_API_KEY, admin: !!env.FIREBASE_SERVICE_ACCOUNT }, 200, cors);
+      return json({ ok: true, phone: !!(env.DAP_TWILIO_ACCOUNT_SID && env.DAP_TWILIO_AUTH_TOKEN), email: !!env.DAP_RESEND_API_KEY, admin: !!env.DAP_FIREBASE_SERVICE_ACCOUNT }, 200, cors);
     }
     if (request.method !== "POST") return json({ error: "not_found" }, 404, cors);
     if (!ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
@@ -63,9 +65,9 @@ const validEmail = (e) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(e) && e.length <=
 const normPhone = (p) => String(p || "").replace(/[\s().-]/g, "");
 const validPhone = (p) => /^\+[1-9]\d{7,14}$/.test(p);
 
-// Hash pepper: OTP_PEPPER secret if set, else a random value generated once and kept in KV.
+// Hash pepper: DAP_OTP_PEPPER secret if set, else a random value generated once and kept in KV.
 async function pepper(env) {
-  if (env.OTP_PEPPER) return env.OTP_PEPPER;
+  if (env.DAP_OTP_PEPPER) return env.DAP_OTP_PEPPER;
   let p = await env.OTP_KV.get("cfg:pepper");
   if (!p) {
     const a = new Uint8Array(32);
@@ -102,7 +104,7 @@ async function rateLimit(env, key, limit, windowSec) {
 
 /* ------------------------------ email OTP ------------------------------ */
 async function otpSend(body, env, ip, cors) {
-  if (!env.RESEND_API_KEY) return json({ error: "email_setup" }, 503, cors);
+  if (!env.DAP_RESEND_API_KEY) return json({ error: "email_setup" }, 503, cors);
   const email = normEmail(body.email);
   if (!validEmail(email)) return json({ error: "invalid_email" }, 400, cors);
   if (await env.OTP_KV.get("cool:" + email)) return json({ error: "too_soon" }, 429, cors);
@@ -116,7 +118,7 @@ async function otpSend(body, env, ip, cors) {
 
   const res = await fetch("https://api.resend.com/emails", {
     method: "POST",
-    headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json" },
+    headers: { Authorization: `Bearer ${env.DAP_RESEND_API_KEY}`, "Content-Type": "application/json" },
     body: JSON.stringify({
       from: env.FROM_EMAIL,
       to: [email],
@@ -159,10 +161,10 @@ async function otpVerify(body, env, cors) {
 
 /* ------------------------------ phone (Twilio Verify) ------------------------------ */
 function twilioAuth(env) {
-  return "Basic " + btoa(`${env.TWILIO_ACCOUNT_SID}:${env.TWILIO_AUTH_TOKEN}`);
+  return "Basic " + btoa(`${env.DAP_TWILIO_ACCOUNT_SID}:${env.DAP_TWILIO_AUTH_TOKEN}`);
 }
 async function verifyServiceSid(env) {
-  if (env.TWILIO_VERIFY_SID) return env.TWILIO_VERIFY_SID;
+  if (env.DAP_TWILIO_VERIFY_SID) return env.DAP_TWILIO_VERIFY_SID;
   const cached = await env.OTP_KV.get("cfg:twilio_verify_sid");
   if (cached) return cached;
   const list = await fetch("https://verify.twilio.com/v2/Services?PageSize=50", { headers: { Authorization: twilioAuth(env) } });
@@ -183,7 +185,7 @@ async function verifyServiceSid(env) {
 }
 
 async function phoneSend(body, env, ip, cors) {
-  if (!env.TWILIO_ACCOUNT_SID || !env.TWILIO_AUTH_TOKEN) return json({ error: "phone_setup" }, 503, cors);
+  if (!env.DAP_TWILIO_ACCOUNT_SID || !env.DAP_TWILIO_AUTH_TOKEN) return json({ error: "phone_setup" }, 503, cors);
   const email = normEmail(body.email);
   const phone = normPhone(body.phone);
   if (!(await env.OTP_KV.get("ev:" + email))) return json({ error: "email_not_verified" }, 400, cors);
@@ -206,7 +208,7 @@ async function phoneSend(body, env, ip, cors) {
 }
 
 async function phoneVerify(body, env, ip, cors) {
-  if (!env.TWILIO_ACCOUNT_SID || !env.TWILIO_AUTH_TOKEN) return json({ error: "phone_setup" }, 503, cors);
+  if (!env.DAP_TWILIO_ACCOUNT_SID || !env.DAP_TWILIO_AUTH_TOKEN) return json({ error: "phone_setup" }, 503, cors);
   const email = normEmail(body.email);
   const phone = normPhone(body.phone);
   const code = String(body.code || "").trim();
@@ -240,7 +242,7 @@ async function accountCreate(body, env, ip, cors) {
   if (password.length < 8 || password.length > 128) return json({ error: "weak_password" }, 400, cors);
 
   let uid, admin = false;
-  if (env.FIREBASE_SERVICE_ACCOUNT) {
+  if (env.DAP_FIREBASE_SERVICE_ACCOUNT) {
     // Preferred: admin create with emailVerified + phoneNumber set server-side.
     admin = true;
     const token = await googleAccessToken(env);
@@ -291,7 +293,7 @@ function mapIdtError(d) {
 async function googleAccessToken(env) {
   const cached = await env.OTP_KV.get("cfg:gtoken");
   if (cached) return cached;
-  const sa = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT);
+  const sa = JSON.parse(env.DAP_FIREBASE_SERVICE_ACCOUNT);
   const now = Math.floor(Date.now() / 1000);
   const b64u = (o) => btoa(typeof o === "string" ? o : String.fromCharCode(...new Uint8Array(o))).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
   const header = b64u(JSON.stringify({ alg: "RS256", typ: "JWT" }));

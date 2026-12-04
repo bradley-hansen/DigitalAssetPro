@@ -77,17 +77,17 @@ Signed-in users can open **Security** (`security.html`, linked from the dashboar
 
 1. `POST /otp/send {email}`: emails a 6-digit code via Resend from `no-reply@digitalassetpro.io`. The code is stored only as a salted SHA-256 hash in KV, with a 10-minute TTL. Rate limits: 1/min and 5/hour per email, 20/hour per IP.
 2. `POST /otp/verify {email, code}`: allows 5 attempts and then marks the email verified for 30 minutes.
-3. `POST /phone/send {email, phone}` and `POST /phone/verify {email, phone, code}`: send and check an SMS code with Twilio Verify. The Verify service "DigitalAssetPro" is created automatically if `TWILIO_VERIFY_SID` isn't set.
+3. `POST /phone/send {email, phone}` and `POST /phone/verify {email, phone, code}`: send and check an SMS code with Twilio Verify. The Verify service "DigitalAssetPro" is created automatically if `DAP_TWILIO_VERIFY_SID` isn't set.
 4. `POST /account/create {email, phone, password, name}`: works only when **both** the email and the phone were verified. It creates the Firebase user server-side, and the page then signs in.
 
 CORS allows only `https://digitalassetpro.io` and `https://www.digitalassetpro.io`. `GET /health` shows which integrations are configured.
 
 **Worker secrets** (Cloudflare dashboard → Workers & Pages → dap-otp → Settings → Variables and Secrets → Add → type *Secret*):
-- `RESEND_API_KEY`: a Resend key with *Sending access*, restricted to `digitalassetpro.io`.
-- `TWILIO_ACCOUNT_SID` and `TWILIO_AUTH_TOKEN`.
-- Optional: `TWILIO_VERIFY_SID` and `OTP_PEPPER`.
-- Recommended: `FIREBASE_SERVICE_ACCOUNT`. Paste the whole JSON from Firebase console → Project settings → Service accounts → *Generate new private key*.
+- `DAP_RESEND_API_KEY`: a Resend key with *Sending access*, restricted to `digitalassetpro.io`.
+- `DAP_TWILIO_ACCOUNT_SID` and `DAP_TWILIO_AUTH_TOKEN`. These can be a Twilio API Key SID (`SK...`) and that key's secret (Basic auth). The Verify v2 URLs this Worker calls do not include an Account SID, so an `AC...` SID is not required.
+- Optional: `DAP_TWILIO_VERIFY_SID` and `DAP_OTP_PEPPER`.
+- Recommended: `DAP_FIREBASE_SERVICE_ACCOUNT`. Paste the whole JSON from Firebase console → Project settings → Service accounts → *Generate new private key*.
 
-With `FIREBASE_SERVICE_ACCOUNT` set, the Worker creates users with the admin API. Those users get `emailVerified: true` and the verified `phoneNumber`. After that, you can turn off **Enable create (sign-up)** under Firebase → Authentication → Settings → User actions, so nobody can skip the codes by calling Firebase directly. Note that this also blocks *new* Google sign-ups.
+With `DAP_FIREBASE_SERVICE_ACCOUNT` set, the Worker creates users with the admin API. Those users get `emailVerified: true` and the verified `phoneNumber`. After that, you can turn off **Enable create (sign-up)** under Firebase → Authentication → Settings → User actions, so nobody can skip the codes by calling Firebase directly. Note that this also blocks *new* Google sign-ups.
 
 Without it, the Worker uses Firebase's public sign-up endpoint and keeps the verified phone in its KV `user:<uid>` record. This is **weaker**: someone could still call Firebase's public sign-up API directly and skip the codes.
