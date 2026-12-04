@@ -1,4 +1,5 @@
 // Logic for signin.html and signup.html
+import { getResolver, factorLabel, isPhone, sendSignInSms, resolveSignIn, mfaError } from "./mfa.js";
 import { isConfigured, watchUser, signIn, signUp, resetPassword, friendlyError, signInWithGoogle, finishRedirectSignIn } from "./auth.js";
 
 const form = document.getElementById("auth-form");
@@ -20,6 +21,79 @@ function setBusy(busy) {
 
 const googleBtn = document.getElementById("google-btn");
 
+/* ----------------------- two-factor sign-in step ----------------------- */
+const mfaBox = document.createElement("div");
+mfaBox.id = "mfa-step";
+mfaBox.hidden = true;
+mfaBox.innerHTML = `
+  <h2 class="mfa-title">Two-factor verification</h2>
+  <div class="field"><label for="mfa-factor">Verify with</label><select id="mfa-factor"></select></div>
+  <button id="mfa-send" class="btn-google" type="button" hidden>Text me a code</button>
+  <div class="field" style="margin-top:12px"><label for="mfa-code">6-digit code</label><input id="mfa-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" /></div>
+  <button id="mfa-verify" class="btn-primary" type="button">Verify &amp; sign in</button>
+  <div class="auth-links"><a id="mfa-cancel" href="signin.html">Cancel</a></div>
+  <div id="recaptcha-container"></div>`;
+form.after(mfaBox);
+
+let resolver = null, verificationId = null;
+const $m = (id) => document.getElementById(id);
+const currentHint = () => resolver.hints[Number($m("mfa-factor").value)];
+
+function startMfa(err) {
+  try {
+    resolver = getResolver(err);
+  } catch (e) {
+    return show(errorBox, mfaError(e));
+  }
+  form.hidden = true;
+  mfaBox.hidden = false;
+  const sel = $m("mfa-factor");
+  sel.innerHTML = "";
+  resolver.hints.forEach((h, i) => {
+    const o = document.createElement("option");
+    o.value = String(i);
+    o.textContent = factorLabel(h);
+    sel.appendChild(o);
+  });
+  const sync = () => {
+    verificationId = null;
+    $m("mfa-send").hidden = !isPhone(currentHint());
+  };
+  sel.onchange = sync;
+  sync();
+  show(infoBox, "Enter the code from your authenticator app or text message.");
+  $m("mfa-code").focus();
+}
+
+$m("mfa-send").addEventListener("click", async () => {
+  show(errorBox, "");
+  try {
+    verificationId = await sendSignInSms(resolver, currentHint(), "recaptcha-container");
+    show(infoBox, "Code sent. Enter it below.");
+  } catch (err) {
+    show(errorBox, mfaError(err));
+  }
+});
+
+$m("mfa-verify").addEventListener("click", async () => {
+  show(errorBox, "");
+  const code = $m("mfa-code").value.trim();
+  if (!/^\d{6}$/.test(code)) return show(errorBox, "Enter the 6-digit code.");
+  const hint = currentHint();
+  if (isPhone(hint) && !verificationId) return show(errorBox, "Tap “Text me a code” first.");
+  try {
+    await resolveSignIn(resolver, hint, code, verificationId);
+    window.location.replace("dashboard.html");
+  } catch (err) {
+    show(errorBox, mfaError(err));
+  }
+});
+
+function handleAuthError(err) {
+  if (err && err.code === "auth/multi-factor-auth-required") return startMfa(err);
+  show(errorBox, friendlyError(err));
+}
+
 if (!isConfigured) {
   configBanner.hidden = false;
   submitBtn.disabled = true;
@@ -29,7 +103,7 @@ if (!isConfigured) {
 // Finish a Google sign-in that fell back to redirect.
 finishRedirectSignIn()
   .then((user) => { if (user) window.location.replace("dashboard.html"); })
-  .catch((err) => show(errorBox, friendlyError(err)));
+  .catch(handleAuthError);
 
 if (googleBtn) {
   googleBtn.addEventListener("click", async () => {
@@ -40,7 +114,7 @@ if (googleBtn) {
       const user = await signInWithGoogle();
       if (user) window.location.replace("dashboard.html");
     } catch (err) {
-      show(errorBox, friendlyError(err));
+      handleAuthError(err);
       googleBtn.disabled = false;
     }
   });
@@ -72,7 +146,7 @@ form.addEventListener("submit", async (e) => {
     }
     window.location.replace("dashboard.html");
   } catch (err) {
-    show(errorBox, friendlyError(err));
+    handleAuthError(err);
     setBusy(false);
   }
 });

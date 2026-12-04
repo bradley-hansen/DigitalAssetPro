@@ -51,3 +51,22 @@ python3 -m http.server 8000
 ## Hosting notes
 
 GitHub Pages: repo Settings → Pages → *Deploy from a branch* → `main` / root, custom domain `digitalassetpro.io`, *Enforce HTTPS* on.
+
+## Two-factor authentication (2FA)
+
+Signed-in users can open **Security** (`security.html`, linked from the dashboard header) to verify their email, then enroll an **authenticator app (TOTP)** or **SMS**, and list/remove enrolled methods. Sign-in (email/password and Google) asks for the second factor when one is enrolled.
+
+2FA requires **Firebase Authentication with Identity Platform** (the upgrade needs the Blaze pay-as-you-go plan; Identity Platform is free up to 50k monthly active users, SMS messages are billed per message). Until it's enabled the Security page shows "Two-factor needs the Identity Platform upgrade in Firebase console."
+
+1. Firebase console → Authentication → Settings → **Upgrade to Firebase Authentication with Identity Platform** (accept billing / Blaze when prompted).
+2. **SMS:** Authentication → Sign-in method → Advanced → **SMS Multi-factor Authentication** → Enable. Optionally set SMS region policy (e.g. allow only US). Add test phone numbers for testing if you like.
+3. **TOTP (authenticator app):** not yet a console toggle; enable it once with the Identity Toolkit API (run by a project owner):
+
+   ```bash
+   curl -X PATCH "https://identitytoolkit.googleapis.com/admin/v2/projects/digitalassetpro/config?updateMask=mfa" \
+     -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+     -H "X-Goog-User-Project: digitalassetpro" -H "Content-Type: application/json" \
+     -d '{"mfa":{"state":"ENABLED","providerConfigs":[{"state":"ENABLED","totpProviderConfig":{"adjacentIntervals":5}}]}}'
+   ```
+   (If SMS MFA is also on, `"state":"ENABLED"` keeps it on; `providerConfigs` is just for TOTP.)
+4. Sign in, open **Security**, verify your email, and add an authenticator app (and/or SMS).

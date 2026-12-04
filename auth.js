@@ -23,6 +23,10 @@ if (isConfigured) {
   auth = getAuth(initializeApp(firebaseConfig));
 }
 
+export function getAuthInstance() {
+  return requireAuth();
+}
+
 function requireAuth() {
   if (!auth) {
     const err = new Error("not-configured");
@@ -116,6 +120,23 @@ export function friendlyError(err) {
     case "auth/invalid-api-key":
     case "auth/api-key-not-valid.-please-pass-a-valid-api-key.":
       return "The Firebase API key in firebase-config.js is not valid.";
+    case "auth/multi-factor-auth-required":
+      return "Enter your two-factor code to finish signing in.";
+    case "auth/invalid-verification-code":
+    case "auth/invalid-totp-code":
+      return "That code isn't right. Check it and try again.";
+    case "auth/code-expired":
+      return "That code expired. Request a new one.";
+    case "auth/requires-recent-login":
+      return "For security, sign out and sign back in, then try again.";
+    case "auth/unverified-email":
+      return "Verify your email address first, then try again.";
+    case "auth/invalid-phone-number":
+      return "Enter the phone number in international format, e.g. +15551234567.";
+    case "auth/captcha-check-failed":
+      return "The reCAPTCHA check failed. Reload the page and try again.";
+    case "auth/quota-exceeded":
+      return "SMS quota exceeded. Try again later or use an authenticator app.";
     case "auth/popup-closed-by-user":
     case "auth/cancelled-popup-request":
     case "auth/user-cancelled":
