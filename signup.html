@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Create your account — AI Invest · DigitalAssetPro.io</title>
+  <meta name="robots" content="noindex" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <main class="auth-wrap">
+    <a class="logo" href="index.html"><span class="logo-mark"></span><span>AI <b>Invest</b></span></a>
+    <section class="auth-card">
+      <h1>Create your account</h1>
+      <p class="sub">Sign up to access the AI Invest dashboard.</p>
+      <div id="config-banner" class="alert warn" hidden>Sign-in isn't configured yet. Paste your Firebase web-app config into <code>firebase-config.js</code> (see the README).</div>
+      <div id="form-error" class="alert error" role="alert" hidden></div>
+      <div id="form-info" class="alert info" role="status" hidden></div>
+      <form id="auth-form" data-mode="signup" novalidate>
+        <div class="field"><label for="name">Name (optional)</label><input id="name" name="name" type="text" autocomplete="name" /></div>
+        <div class="field"><label for="email">Email</label><input id="email" name="email" type="email" autocomplete="email" inputmode="email" required /></div>
+        <div class="field"><label for="password">Password (8+ characters)</label><input id="password" name="password" type="password" autocomplete="new-password" minlength="8" required /></div>
+        <div class="field"><label for="confirm">Confirm password</label><input id="confirm" name="confirm" type="password" autocomplete="new-password" minlength="8" required /></div>
+        <button id="submit-btn" class="btn-primary" type="submit">Create account</button>
+        <div class="auth-links">
+          <span>Already have an account? <a href="signin.html">Sign in</a></span>
+        </div>
+      </form>
+    </section>
+    <p class="fine">DigitalAssetPro.io · Sample data only — no live brokerage is connected.</p>
+  </main>
+  <script type="module" src="auth-pages.js"></script>
+</body>
+</html>

@@ -1,0 +1,237 @@
+// AI Invest dashboard. Protected: signed-out visitors are sent to signin.html.
+// ALL market data below is clearly-labeled SAMPLE data. No brokerage is connected.
+import { watchUser, signOutUser } from "./auth.js";
+
+const $ = (id) => document.getElementById(id);
+
+/* ------------------------------ auth gate ------------------------------ */
+let started = false;
+watchUser((user) => {
+  if (!user) {
+    // Not signed in (or Firebase not configured yet): go to sign-in.
+    window.location.replace("signin.html");
+    return;
+  }
+  $("loading").hidden = true;
+  $("app").hidden = false;
+  const label = user.displayName || user.email || "Account";
+  $("user-email").textContent = user.email || label;
+  $("avatar").textContent = label.trim().charAt(0).toUpperCase();
+  if (!started) { started = true; init(); }
+});
+
+$("signout").addEventListener("click", async () => {
+  try { await signOutUser(); } catch (_) { /* ignore */ }
+  window.location.replace("signin.html");
+});
+
+/* ------------------------------ sample data ------------------------------ */
+// Deterministic pseudo-random so the sample charts look the same every visit.
+function rng(seed) { let s = seed; return () => (s = (s * 16807) % 2147483647) / 2147483647; }
+
+const STOCKS = [
+  { sym: "AAPL",  name: "Apple Inc.",        price: 296.85, chg: 1.8,  rec: "BUY",  seed: 11 },
+  { sym: "NVDA",  name: "NVIDIA Corp.",      price: 392.00, chg: 2.4,  rec: "BUY",  seed: 23 },
+  { sym: "MSFT",  name: "Microsoft Corp.",   price: 134.75, chg: 0.9,  rec: "BUY",  seed: 37 },
+  { sym: "AMZN",  name: "Amazon.com Inc.",   price: 275.90, chg: 1.2,  rec: "BUY",  seed: 41 },
+  { sym: "GOOGL", name: "Alphabet Inc.",     price: 181.40, chg: 0.4,  rec: "HOLD", seed: 53 },
+  { sym: "META",  name: "Meta Platforms",    price: 612.10, chg: -0.7, rec: "HOLD", seed: 67 },
+  { sym: "TSLA",  name: "Tesla Inc.",        price: 248.30, chg: -3.9, rec: "SELL", seed: 79 },
+];
+
+STOCKS.forEach((s) => {
+  const r = rng(s.seed);
+  const pts = [];
+  let v = 50;
+  const drift = s.chg >= 0 ? 0.9 : -0.9;
+  for (let i = 0; i < 24; i++) { v += (r() - 0.5) * 8 + drift; pts.push(v); }
+  s.spark = pts;
+});
+
+const CHAT_SEED = [
+  { who: "ai", text: "AI recommendation: Hold AAPL, Sell TSLA", meta: "sample" },
+  { who: "ai", text: "AI auto-optimized portfolio", meta: "2 hours ago · sample" },
+];
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug"];
+// Sample balance history (Jan..Jun) and AI predicted growth (Jun..Aug).
+const HIST_X = [0, 0.6, 1.2, 2.2, 3.4, 4.5, 4.8, 5];            // month positions (0 = Jan)
+const HIST_V = [4000, 33000, 38000, 62000, 88000, 108000, 128000, 142508.32];
+const PRED_HI = [[5, 142508.32], [6, 168000], [7, 192000]];
+const PRED_LO = [[5, 142508.32], [6, 151000], [7, 161000]];
+
+/* ------------------------------ helpers ------------------------------ */
+const money = (n) => "$" + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+function toast(msg) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.hidden = false;
+  clearTimeout(toast.h);
+  toast.h = setTimeout(() => (t.hidden = true), 3200);
+}
+
+function addMsg(text, who = "ai", meta = "") {
+  const d = document.createElement("div");
+  d.className = "msg" + (who === "me" ? " me" : "");
+  d.textContent = text;                       // textContent: never inject user text as HTML
+  if (meta) { const s = document.createElement("small"); s.textContent = meta; d.appendChild(s); }
+  $("chat").appendChild(d);
+  $("chat").scrollTop = $("chat").scrollHeight;
+}
+
+/* ------------------------------ watchlist ------------------------------ */
+function sparkSvg(pts, up) {
+  const w = 100, h = 30;
+  const min = Math.min(...pts), max = Math.max(...pts);
+  const step = w / (pts.length - 1);
+  const d = pts.map((p, i) => `${i ? "L" : "M"}${(i * step).toFixed(1)},${(h - 3 - ((p - min) / (max - min || 1)) * (h - 6)).toFixed(1)}`).join(" ");
+  const c = up ? "#22e3a0" : "#ff5d6c";
+  return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true"><path d="${d}" fill="none" stroke="${c}" stroke-width="1.6" vector-effect="non-scaling-stroke"/></svg>`;
+}
+
+function renderRows(filter = "") {
+  const q = filter.trim().toLowerCase();
+  const list = STOCKS.filter((s) => !q || s.sym.toLowerCase().includes(q) || s.name.toLowerCase().includes(q));
+  const box = $("rows");
+  box.innerHTML = "";
+  if (!list.length) {
+    const e = document.createElement("div");
+    e.className = "empty";
+    e.textContent = "No sample stocks match your search.";
+    box.appendChild(e);
+    return;
+  }
+  list.forEach((s) => {
+    const up = s.chg >= 0;
+    const row = document.createElement("div");
+    row.className = "row";
+    row.innerHTML = `
+      <div class="row-main">
+        <div class="sym"><span class="ico">${s.sym.slice(0, 2)}</span><div><b>${s.sym}</b><small>${s.name}</small></div></div>
+        <div class="price">${money(s.price)}<small class="${up ? "up" : "down"}">${up ? "▲" : "▼"} ${Math.abs(s.chg).toFixed(1)}%</small></div>
+        <div>${sparkSvg(s.spark, up)}</div>
+      </div>
+      <div class="row-actions">
+        <button class="buy" type="button" data-act="buy" data-sym="${s.sym}">Buy</button>
+        <button class="sell" type="button" data-act="sell" data-sym="${s.sym}">Sell</button>
+        <span class="badge ${s.rec}">AI recommendation: ${s.rec}</span>
+      </div>`;
+    box.appendChild(row);
+  });
+}
+
+function simulateOrder(act, sym) {
+  const s = STOCKS.find((x) => x.sym === sym);
+  if (!s) return;
+  const verb = act === "buy" ? "Buy" : "Sell";
+  const msg = `Simulated order: ${verb} 1 ${sym} @ ${money(s.price)} (demo only, no real trade)`;
+  addMsg(msg, "ai", "sample · not sent to any broker");
+  toast(msg);
+}
+
+/* ------------------------------ AI chat (canned, sample) ------------------------------ */
+function aiReply(q) {
+  const t = q.toLowerCase();
+  const sym = STOCKS.find((s) => t.includes(s.sym.toLowerCase()));
+  if (/risk|safer|conservative/.test(t)) return "Sample reply: I'd lower risk by trimming high-volatility names (e.g. TSLA) and holding more quality compounders like AAPL and MSFT.";
+  if (/aggress|growth|more risk/.test(t)) return "Sample reply: For more growth I'd tilt toward NVDA and AMZN, sized so no single position exceeds ~20% of the portfolio.";
+  if (sym && /buy/.test(t)) return `Sample reply: ${sym.sym} is rated ${sym.rec} in this demo. Use the Buy button to place a simulated order.`;
+  if (sym && /sell/.test(t)) return `Sample reply: ${sym.sym} is rated ${sym.rec} in this demo. Use the Sell button to place a simulated order.`;
+  if (sym) return `Sample reply: ${sym.sym} (${sym.name}) is currently rated ${sym.rec} in this demo.`;
+  return "Sample reply: try “adjust risk”, “buy NVDA” or “sell TSLA”. Real AI analysis isn't connected yet.";
+}
+
+/* ------------------------------ growth chart ------------------------------ */
+function drawChart() {
+  const svg = $("growth-chart");
+  const W = 640, H = 300, L = 56, R = 14, T = 12, B = 28;
+  const xMax = 7, yMax = 200000;
+  const X = (m) => L + (m / xMax) * (W - L - R);
+  const Y = (v) => T + (1 - v / yMax) * (H - T - B);
+  const line = (pts) => pts.map((p, i) => `${i ? "L" : "M"}${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`).join(" ");
+  const hist = HIST_X.map((x, i) => [x, HIST_V[i]]);
+  const areaPath = line(hist) + ` L${X(5)},${Y(0)} L${X(0)},${Y(0)} Z`;
+
+  let g = "";
+  for (let v = 0; v <= yMax; v += 50000) {
+    g += `<line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" stroke="#223756" stroke-dasharray="4 4"/>` +
+         `<text x="${L - 8}" y="${Y(v) + 4}" fill="#8a9bb5" font-size="11" text-anchor="end">$${v.toLocaleString("en-US")}</text>`;
+  }
+  MONTHS.forEach((m, i) => {
+    g += `<text x="${X(i)}" y="${H - 8}" fill="#8a9bb5" font-size="11" text-anchor="middle">${m}</text>`;
+  });
+  svg.innerHTML = `
+    <defs><linearGradient id="ag" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#22e3a0" stop-opacity=".55"/><stop offset="1" stop-color="#22e3a0" stop-opacity="0"/></linearGradient></defs>
+    ${g}
+    <path d="${areaPath}" fill="url(#ag)"/>
+    <path d="${line(hist)}" fill="none" stroke="#22e3a0" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="${line(PRED_HI)}" fill="none" stroke="#38bdf8" stroke-width="2" stroke-dasharray="3 4"/>
+    <path d="${line(PRED_LO)}" fill="none" stroke="#22e3a0" stroke-width="2" stroke-dasharray="3 4"/>
+    <circle id="hover-dot" r="6" fill="#0e1a2f" stroke="#fff" stroke-width="2" cx="${X(5)}" cy="${Y(142508.32)}" visibility="hidden"/>`;
+
+  const tip = $("tip"), dot = svg.querySelector("#hover-dot"), box = $("chart-box");
+  function valueAt(m) {
+    for (let i = 1; i < HIST_X.length; i++) {
+      if (m <= HIST_X[i]) {
+        const f = (m - HIST_X[i - 1]) / (HIST_X[i] - HIST_X[i - 1] || 1);
+        return HIST_V[i - 1] + f * (HIST_V[i] - HIST_V[i - 1]);
+      }
+    }
+    return HIST_V[HIST_V.length - 1];
+  }
+  function move(ev) {
+    const rect = svg.getBoundingClientRect();
+    const px = ((ev.clientX - rect.left) / rect.width) * W;
+    const m = Math.max(0, Math.min(5, ((px - L) / (W - L - R)) * xMax));
+    const v = valueAt(m);
+    dot.setAttribute("cx", X(m)); dot.setAttribute("cy", Y(v)); dot.setAttribute("visibility", "visible");
+    tip.hidden = false;
+    tip.innerHTML = `Balance (sample)<br><b>${money(v)}</b>`;
+    tip.style.left = (X(m) / W) * rect.width + "px";
+    tip.style.top = (Y(v) / H) * rect.height + "px";
+  }
+  function leave() { tip.hidden = true; dot.setAttribute("visibility", "hidden"); }
+  svg.addEventListener("pointermove", move);
+  svg.addEventListener("pointerdown", move);
+  svg.addEventListener("pointerleave", leave);
+  box.addEventListener("pointercancel", leave);
+}
+
+/* ------------------------------ init ------------------------------ */
+function init() {
+  CHAT_SEED.forEach((m) => addMsg(m.text, m.who, m.meta));
+  renderRows();
+  drawChart();
+
+  $("search").addEventListener("input", (e) => renderRows(e.target.value));
+  $("rows").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-act]");
+    if (b) simulateOrder(b.dataset.act, b.dataset.sym);
+  });
+  $("ask-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const q = $("ask-input").value.trim();
+    if (!q) return;
+    addMsg(q, "me");
+    $("ask-input").value = "";
+    setTimeout(() => addMsg(aiReply(q), "ai", "sample"), 350);
+  });
+
+  // AI Auto-Trader toggle (UI preference only; remembered in this browser)
+  const toggle = $("auto-toggle");
+  const saved = localStorage.getItem("aiinvest.autotrader");
+  const apply = (on) => {
+    toggle.setAttribute("aria-checked", String(on));
+    $("status-text").textContent = on ? "ACTIVE" : "PAUSED";
+    $("status-pill").classList.toggle("off", !on);
+    $("auto-note").textContent = on ? "Simulated — no real orders are sent" : "Paused — AI will not simulate trades";
+  };
+  apply(saved === null ? true : saved === "1");
+  toggle.addEventListener("click", () => {
+    const on = toggle.getAttribute("aria-checked") !== "true";
+    localStorage.setItem("aiinvest.autotrader", on ? "1" : "0");
+    apply(on);
+    toast(on ? "AI Auto-Trader ON (simulated)" : "AI Auto-Trader OFF");
+  });
+}
