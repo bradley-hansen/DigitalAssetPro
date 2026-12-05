@@ -3,8 +3,8 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=21";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=21";
+import { watchUser, signOutUser } from "./auth.js?v=22";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=22";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -105,7 +105,7 @@ function verdictClass(v) {
 function badgeText(rec) {
   if (!rec) return "Recommendations unavailable";
   if (rec.assetClass === "crypto") return rec.verdict === "Insufficient data" ? "Speculative: Insufficient data" : `Speculative: ${rec.verdict}`;
-  return `AI recommendation: ${rec.verdict}`;
+  return `AI recommendation: ${rec.verdict}` + (rec.tag === "Near buy" ? " · Near buy" : "");
 }
 
 function recBadge(rec, sym) {
@@ -179,7 +179,14 @@ function renderRows(filter = "") {
   if (recsState === "error" || !all.length) return unavailableBox(box, "Recommendations unavailable. The value engine hasn't published a run yet or it couldn't be loaded.");
   const list = all.filter((r) => !q || r.symbol.toLowerCase().includes(q) || String(r.name || "").toLowerCase().includes(q));
   if (!list.length) return unavailableBox(box, "No stocks match your search.");
+  const heads = { watchlist: "Your watchlist", "scan BUY": "Found by the scan: BUY", "scan near buy": "Found by the scan: near buy (HOLD, close to a BUY)" };
+  const sectioned = !q && list.some((r) => r.listReason && r.listReason !== "watchlist");
+  let lastReason = null;
   list.forEach((r) => {
+    if (sectioned && r.listReason !== lastReason) {
+      lastReason = r.listReason;
+      if (heads[lastReason]) box.appendChild(el("div", "rows-head", heads[lastReason]));
+    }
     const up = (r.change24h || 0) >= 0;
     const row = el("div", "row rec-row");
     row.dataset.detailRow = r.symbol;
@@ -226,8 +233,16 @@ function renderPmSummary() {
   const n = (v) => stocks.filter((r) => r.verdict === v);
   const buys = n("BUY").sort((a, b) => b.marginOfSafety - a.marginOfSafety);
   const sells = n("SELL").sort((a, b) => (a.marginOfSafety ?? 0) - (b.marginOfSafety ?? 0));
-  const holds = n("HOLD"), na = n("Insufficient data");
-  addMsg(`Latest run: ${buys.length} BUY · ${holds.length} HOLD · ${sells.length} SELL · ${na.length} insufficient data, across ${stocks.length} stocks.`, "ai", meta);
+  const sc = recsDoc.scan;
+  const num = (x) => (Number.isFinite(x) ? x.toLocaleString("en-US") : "—");
+  if (sc && Number.isFinite(sc.universe)) {
+    addMsg(`Scanned ${num(sc.universe)} US stocks (${(sc.indexes || []).join(", ")}): ${num(sc.valued)} valued, ${num(sc.insufficient)} without enough clean data, ${num(sc.skipped)} skipped (REITs and utilities, which this cash-flow model can't value, or no SEC match)` +
+      (sc.pendingFundamentals ? `, ${num(sc.pendingFundamentals)} still waiting for SEC data` : "") + `. ${num(sc.buys)} meet the BUY rule` +
+      (sc.nearBuyTotal != null ? `; ${num(sc.nearBuyTotal)} more pass quality and sit 10–25% below value (the closest ${num(sc.nearBuyShown)} are in the watchlist as near buys).` : "."), "ai", meta);
+  }
+  const wl = stocks.filter((r) => !r.listReason || r.listReason === "watchlist");
+  const wn = (v) => wl.filter((r) => r.verdict === v).length;
+  addMsg(`Your ${wl.length} watchlist names: ${wn("BUY")} BUY · ${wn("HOLD")} HOLD · ${wn("SELL")} SELL · ${wn("Insufficient data")} insufficient data.`, "ai", meta);
   if (buys.length) {
     addMsg("Top BUYs by margin of safety: " + buys.slice(0, 3).map((r) => `${r.symbol} (${pctTxt(r.marginOfSafety)} below value of ${money(r.intrinsicValue)})`).join(", ") + ".", "ai", meta);
   } else {
@@ -1125,7 +1140,7 @@ function syncWatchNote() {
   $("watch-note").textContent = watchTab === "crypto"
     ? "Live indicative USD prices from Coinbase (CoinGecko fallback), not Robinhood's order price. Setups are speculative momentum reads" + (when ? `, engine run ${when}.` : ".")
     : recsState === "ok"
-      ? `Value-engine calls from SEC filings and daily closes · run ${when}. Prices are the last close, not live. Tap a call for the reasoning.`
+      ? `Value-engine calls from SEC filings and daily closes · run ${when}` + (recsDoc.scan && Number.isFinite(recsDoc.scan.universe) ? ` · scanned ${recsDoc.scan.universe.toLocaleString("en-US")} stocks` : "") + `. Prices are the last close, not live. Tap a call for the reasoning.`
       : recsState === "loading" ? "Loading value-engine calls…" : "Recommendations unavailable.";
 }
 
