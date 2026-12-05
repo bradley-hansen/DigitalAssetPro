@@ -28,10 +28,41 @@
 
     <main class="sec-wrap">
       <h1>Security</h1>
-      <p class="sub">Add two-factor authentication (2FA) so a password alone can't open your account.</p>
+      <p class="sub">Manage two-factor authentication (2FA) and the Google account linked to your login.</p>
 
       <div id="sec-error" class="alert error" role="alert" hidden></div>
       <div id="sec-info" class="alert info" role="status" hidden></div>
+
+      <div id="sec-notice" class="alert info" hidden></div>
+
+      <!-- Account info + Google account -->
+      <section class="card sec-card" id="account-info">
+        <h2>Account info</h2>
+        <dl class="acct">
+          <div><dt>Name</dt><dd id="acct-name">—</dd></div>
+          <div><dt>Email</dt><dd id="acct-email">—</dd></div>
+          <div><dt>Sign-in methods</dt><dd id="acct-methods">—</dd></div>
+        </dl>
+        <h3 class="sec-sub">Google account</h3>
+        <div id="google-linked" hidden>
+          <div class="google-row">
+            <svg viewBox="0 0 48 48" width="22" height="22" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-7.9l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>
+            <div><div class="google-email" id="google-email"></div><div class="muted-s">Linked Google account</div></div>
+          </div>
+          <div class="sec-actions">
+            <button id="google-change" class="btn-google" type="button">Change</button>
+            <button id="google-remove" class="btn-danger" type="button">Remove</button>
+          </div>
+          <p class="sub" style="margin-top:10px">A Google address can't be edited in place. <b>Change</b> unlinks this Google account and lets you pick a different one; <b>Remove</b> unlinks it. You can always sign in with your email and password.</p>
+        </div>
+        <div id="google-unlinked" hidden>
+          <p class="sub">No Google account is linked. Link one to sign in with Google (the “Continue with Google” button on the sign-in page).</p>
+          <button id="google-link" class="btn-google" type="button">
+            <svg viewBox="0 0 48 48" width="18" height="18" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-7.9l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>
+            Link Google account
+          </button>
+        </div>
+      </section>
 
       <!-- Email verification (required before enrolling 2FA) -->
       <section class="card sec-card" id="verify-card" hidden>
@@ -43,39 +74,64 @@
         </div>
       </section>
 
-      <!-- Enrolled factors -->
+      <!-- 2FA switches -->
       <section class="card sec-card">
-        <h2>Your two-factor methods</h2>
+        <h2>Two-factor authentication (2FA)</h2>
+        <p class="sub">Turn on one or both. You'll be asked for a code after your password (or Google sign-in).</p>
+
+        <div class="switch-row mfa-gated">
+          <div class="switch-text"><b>Text message (SMS)</b><span id="sms-status" class="muted-s">Off</span></div>
+          <label class="tgl"><input id="sms-toggle" type="checkbox" role="switch" aria-label="Text message two-factor" /><span class="slider"></span></label>
+        </div>
+        <div id="sms-setup" class="setup" hidden>
+          <div class="field"><label for="sms-phone">Mobile number</label><input id="sms-phone" type="tel" autocomplete="tel" placeholder="+15551234567" /></div>
+          <div class="sec-actions"><button id="sms-send" class="btn-primary" type="button">Text me a code</button><button id="sms-cancel" class="btn-ghost" type="button">Cancel</button></div>
+          <div id="sms-verify-box" hidden>
+            <div class="field" style="margin-top:12px"><label for="sms-code">6-digit code from the text</label><input id="sms-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" /></div>
+            <button id="sms-verify" class="btn-primary" type="button">Verify &amp; turn on</button>
+          </div>
+        </div>
+
+        <div class="switch-row mfa-gated">
+          <div class="switch-text"><b>Authenticator app (Google Authenticator)</b><span id="totp-status" class="muted-s">Off</span></div>
+          <label class="tgl"><input id="totp-toggle" type="checkbox" role="switch" aria-label="Authenticator app two-factor" /><span class="slider"></span></label>
+        </div>
+        <div id="totp-setup" class="setup" hidden>
+          <p class="sub">1. Open Google Authenticator (or Authy, 1Password…) and scan this QR code, or type the key in by hand.</p>
+          <div id="totp-qr" class="qr"></div>
+          <p class="sub">Key: <code id="totp-key" class="key"></code></p>
+          <div class="field"><label for="totp-code">2. Enter the 6-digit code the app shows</label><input id="totp-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" /></div>
+          <div class="sec-actions"><button id="totp-verify" class="btn-primary" type="button">Verify &amp; turn on</button><button id="totp-cancel" class="btn-ghost" type="button">Cancel</button></div>
+        </div>
+
+        <h3 class="sec-sub">Active methods</h3>
         <ul id="factor-list" class="factor-list"></ul>
       </section>
 
-      <!-- TOTP -->
-      <section class="card sec-card mfa-gated">
-        <h2>Authenticator app (recommended)</h2>
-        <p class="sub">Use Google Authenticator, Authy, 1Password, Microsoft Authenticator, etc.</p>
-        <button id="totp-start" class="btn-primary" type="button">Set up authenticator app</button>
-        <div id="totp-setup" hidden>
-          <div id="totp-qr" class="qr"></div>
-          <p class="sub">Scan the QR code, or enter this key manually:<br><code id="totp-key" class="key"></code></p>
-          <div class="field"><label for="totp-code">6-digit code from the app</label><input id="totp-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" /></div>
-          <button id="totp-verify" class="btn-primary" type="button">Verify &amp; enable</button>
-        </div>
-      </section>
-
-      <!-- SMS -->
-      <section class="card sec-card mfa-gated">
-        <h2>Text message (SMS)</h2>
-        <div class="field"><label for="sms-phone">Mobile number (international format)</label><input id="sms-phone" type="tel" autocomplete="tel" placeholder="+15551234567" /></div>
-        <button id="sms-send" class="btn-primary" type="button">Send code</button>
-        <div id="sms-verify-box" hidden>
-          <div class="field" style="margin-top:12px"><label for="sms-code">6-digit code</label><input id="sms-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" /></div>
-          <button id="sms-verify" class="btn-primary" type="button">Verify &amp; enable</button>
-        </div>
-        <div id="recaptcha-container"></div>
-      </section>
+      <!-- Re-authentication dialog -->
+      <div id="reauth-dialog" class="overlay" hidden role="dialog" aria-modal="true" aria-labelledby="reauth-title"><div class="dlg">
+        <div id="reauth-form">
+          <h2 class="mfa-title" id="reauth-title">Confirm it's you</h2>
+          <p class="sub" id="reauth-sub">For security, confirm your sign-in before making this change.</p>
+          <div id="reauth-pw-step">
+            <div class="field" id="reauth-pw-field"><label for="reauth-pw">Password</label><input id="reauth-pw" type="password" autocomplete="current-password" /></div>
+            <button id="reauth-pw-btn" class="btn-primary" type="button">Confirm</button>
+            <button id="reauth-google-btn" class="btn-google" type="button" style="margin-top:10px" hidden>Confirm with Google</button>
+          </div>
+          <div id="reauth-mfa-step" hidden>
+            <div class="field"><label for="reauth-factor">Verify with</label><select id="reauth-factor"></select></div>
+            <button id="reauth-sms-btn" class="btn-google" type="button" hidden>Text me a code</button>
+            <div class="field" style="margin-top:12px"><label for="reauth-code">6-digit code</label><input id="reauth-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" /></div>
+            <button id="reauth-code-btn" class="btn-primary" type="button">Verify</button>
+          </div>
+          <div id="reauth-error" class="alert error" role="alert" hidden style="margin-top:12px"></div>
+          <div class="auth-links"><a id="reauth-cancel" href="#">Cancel</a></div>
+        </div></div>
+      </div>
+      <div id="recaptcha-container"></div>
     </main>
   </div>
 
-  <script type="module" src="security.js"></script>
+  <script type="module" src="security.js?v=2"></script>
 </body>
 </html>

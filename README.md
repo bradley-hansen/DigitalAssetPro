@@ -52,24 +52,26 @@ python3 -m http.server 8000
 
 GitHub Pages: repo Settings → Pages → *Deploy from a branch* → `main` / root, custom domain `digitalassetpro.io`, *Enforce HTTPS* on.
 
-## Two-factor authentication (2FA)
+## Two-factor authentication (2FA) and Google account
 
-Signed-in users can open **Security** (`security.html`, linked from the dashboard header) to verify their email, then enroll an **authenticator app (TOTP)** or **SMS**, and list/remove enrolled methods. Sign-in (email/password and Google) asks for the second factor when one is enrolled.
+**Security** (`security.html`, linked from the dashboard header) has:
 
-2FA requires **Firebase Authentication with Identity Platform** (the upgrade needs the Blaze pay-as-you-go plan; Identity Platform is free up to 50k monthly active users, SMS messages are billed per message). Until it's enabled the Security page shows "Two-factor needs the Identity Platform upgrade in Firebase console."
+- **Account info**: name, email, sign-in methods, and the linked **Google account** (shown from `providerData`). **Change** unlinks it and lets you pick another Google account (a Google address can't be edited in place). **Remove** unlinks after a confirm. Removal/change is blocked if Google is the only sign-in method left. Linking uses `linkWithPopup(GoogleAuthProvider)` with clear messages for `credential-already-in-use` and `account-exists-with-different-credential`. Google linking does **not** need Identity Platform.
+- **Two switches**: Text message (SMS) and Authenticator app (TOTP / Google Authenticator), using Firebase `multiFactor`. Sensitive steps re-authenticate (password, Google, or an existing 2FA code) and handle `auth/requires-recent-login`. Sign-in (`auth-pages.js` + `mfa.js`) handles `auth/multi-factor-auth-required` for both factor types.
 
-1. Firebase console → Authentication → Settings → **Upgrade to Firebase Authentication with Identity Platform** (accept billing / Blaze when prompted).
-2. **SMS:** Authentication → Sign-in method → Advanced → **SMS Multi-factor Authentication** → Enable. Optionally set SMS region policy (e.g. allow only US). Add test phone numbers for testing if you like.
-3. **TOTP (authenticator app):** not yet a console toggle; enable it once with the Identity Toolkit API (run by a project owner):
+2FA requires **Firebase Authentication with Identity Platform** (needs the Blaze pay-as-you-go plan; free up to 50k monthly active users, SMS billed per message). Until that's done the switches show "Two-factor isn't enabled for this project yet".
+
+1. Firebase console -> Authentication -> Settings -> **Upgrade to Firebase Authentication with Identity Platform** (accept billing / Blaze when prompted).
+2. **SMS:** Authentication -> Sign-in method -> Advanced -> **SMS Multi-factor Authentication** -> Enable. Optionally set an SMS region policy (e.g. allow only US).
+3. **TOTP (authenticator app):** not a console toggle; enable it once with the Identity Toolkit API (project owner):
 
    ```bash
    curl -X PATCH "https://identitytoolkit.googleapis.com/admin/v2/projects/digitalassetpro/config?updateMask=mfa" \
      -H "Authorization: Bearer $(gcloud auth print-access-token)" \
      -H "X-Goog-User-Project: digitalassetpro" -H "Content-Type: application/json" \
-     -d '{"mfa":{"state":"ENABLED","providerConfigs":[{"state":"ENABLED","totpProviderConfig":{"adjacentIntervals":5}}]}}'
+     -d '{"mfa":{"state":"ENABLED","enabledProviders":["PHONE_SMS"],"providerConfigs":[{"state":"ENABLED","totpProviderConfig":{"adjacentIntervals":5}}]}}'
    ```
-   (If SMS MFA is also on, `"state":"ENABLED"` keeps it on; `providerConfigs` is just for TOTP.)
-4. Sign in, open **Security**, verify your email, and add an authenticator app (and/or SMS).
+4. Sign in, open **Security**, flip the switches.
 
 ## Verified sign-up (email code + SMS code)
 

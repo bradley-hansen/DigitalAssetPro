@@ -11,7 +11,7 @@ import {
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 import { getAuthInstance, friendlyError } from "./auth.js";
 
-export const MFA_UPGRADE_MSG = "Two-factor needs the Identity Platform upgrade in Firebase console.";
+export const MFA_UPGRADE_MSG = "Two-factor isn't enabled for this project yet. It needs the Identity Platform upgrade (Blaze plan) in Firebase console → Authentication → Settings, then SMS / authenticator MFA turned on.";
 
 // Map MFA-related errors; anything that means "MFA/Identity Platform not enabled"
 // gets the upgrade message.
@@ -37,7 +37,7 @@ export function getRecaptcha(containerId) {
   }
   return verifier;
 }
-function resetRecaptcha() {
+export function resetRecaptcha() {
   if (verifier) { try { verifier.clear(); } catch (_) {} verifier = null; }
 }
 
