@@ -91,3 +91,21 @@ CORS allows only `https://digitalassetpro.io` and `https://www.digitalassetpro.i
 With `DAP_FIREBASE_SERVICE_ACCOUNT` set, the Worker creates users with the admin API. Those users get `emailVerified: true` and the verified `phoneNumber`. After that, you can turn off **Enable create (sign-up)** under Firebase → Authentication → Settings → User actions, so nobody can skip the codes by calling Firebase directly. Note that this also blocks *new* Google sign-ups.
 
 Without it, the Worker uses Firebase's public sign-up endpoint and keeps the verified phone in its KV `user:<uid>` record. This is **weaker**: someone could still call Firebase's public sign-up API directly and skip the codes.
+
+
+## Robinhood MCP balance on the dashboard
+
+The signed-in **My Balance** card reads a snapshot of the Robinhood MCP account (account id `rh:1263f24a5102f81e` only) from the `dap-otp` Worker. The watchlist, growth chart and AI recommendations stay sample data. No orders are placed from the site.
+
+- `POST /rh/snapshot` — automation only. Header `Authorization: Bearer $DAP_SYNC_TOKEN`. Body: `{ "total": 0, "buyingPower": 0, "holdings": [{ "symbol", "qty", "value", "dayChange" }], "asOf": "<ISO-8601>" }`. Stored in KV.
+- `GET /rh/balance` — browser only, header `Authorization: Bearer <Firebase ID token>`. The token is verified against Google's securetoken JWKs (`aud` and `iss` must be the `digitalassetpro` project). Data is returned only if the token's `email` or `sub` (uid) is in `DAP_OWNER_EMAILS`. `404` means not synced yet.
+
+**Worker secrets / vars**
+- `DAP_SYNC_TOKEN` (secret): random bearer token for the snapshot POST.
+- `DAP_OWNER_EMAILS` (var): comma-separated emails and/or Firebase UIDs that may read the balance.
+
+**Routine sync** (on the box):
+
+1. Read the Robinhood MCP account only (`account_id` `rh:1263f24a5102f81e`). Do not read or mention any other Robinhood account, and do not place, review or cancel orders.
+2. Build a JSON object `{total, buyingPower, holdings, asOf}` (`asOf` in UTC ISO-8601).
+3. Pipe it to `/home/box/agent-data/dap/push-rh-snapshot.sh` (reads JSON on stdin, POSTs it with the token file; do not print the token).

@@ -2,6 +2,9 @@
 // ALL market data below is clearly-labeled SAMPLE data. No brokerage is connected.
 import { watchUser, signOutUser } from "./auth.js";
 
+const API = "https://dap-otp.brad-g-hansen.workers.dev";
+let currentUser = null;
+
 const $ = (id) => document.getElementById(id);
 
 /* ------------------------------ auth gate ------------------------------ */
@@ -12,6 +15,7 @@ watchUser((user) => {
     window.location.replace("signin.html");
     return;
   }
+  currentUser = user;
   $("loading").hidden = true;
   $("app").hidden = false;
   const label = user.displayName || user.email || "Account";
@@ -198,8 +202,85 @@ function drawChart() {
   box.addEventListener("pointercancel", leave);
 }
 
+
+/* ------------------------------ live Robinhood balance ------------------------------ */
+function formatEt(iso) {
+  try {
+    const d = new Date(iso);
+    const t = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/New_York",
+      month: "short", day: "numeric", year: "numeric",
+      hour: "numeric", minute: "2-digit",
+    }).format(d);
+    return `Updated ${t} ET`;
+  } catch { return ""; }
+}
+
+function showNotSynced(msg) {
+  $("balance").textContent = "—";
+  $("available").textContent = "—";
+  $("balance-status").textContent = msg || "Not synced yet";
+  $("balance-status").classList.add("err");
+  $("balance-updated").textContent = "";
+  $("holdings").hidden = true;
+  $("holdings").innerHTML = "";
+}
+
+async function loadBalance() {
+  showNotSynced("Loading…");
+  $("balance-status").classList.remove("err");
+  if (!currentUser || !currentUser.getIdToken) return showNotSynced("Not synced yet");
+  try {
+    const token = await currentUser.getIdToken();
+    const r = await fetch(API + "/rh/balance", { headers: { Authorization: "Bearer " + token } });
+    if (r.status === 404 || r.status === 401 || r.status === 403) return showNotSynced("Not synced yet");
+    if (!r.ok) return showNotSynced("Couldn't load your Robinhood balance.");
+    const data = await r.json();
+    $("balance").textContent = money(Number(data.total) || 0);
+    $("available").textContent = money(Number(data.buyingPower) || 0);
+    $("balance-status").textContent = "Robinhood MCP account";
+    $("balance-status").classList.remove("err");
+    $("balance-updated").textContent = data.asOf ? formatEt(data.asOf) : "";
+    const list = $("holdings");
+    list.replaceChildren();
+    const holdings = Array.isArray(data.holdings) ? data.holdings : [];
+    if (!holdings.length) {
+      list.hidden = true;
+      return;
+    }
+    holdings.forEach((h) => {
+      const li = document.createElement("li");
+      const left = document.createElement("span");
+      const sym = document.createElement("span");
+      sym.className = "sym";
+      sym.textContent = String(h.symbol || "");
+      const qty = document.createElement("span");
+      qty.className = "qty";
+      qty.textContent = ` ${h.qty} sh`;
+      left.append(sym, qty);
+      const right = document.createElement("span");
+      const val = document.createElement("span");
+      val.textContent = money(Number(h.value) || 0);
+      right.append(val);
+      const chg = Number(h.dayChange) || 0;
+      if (chg !== 0) {
+        const c2 = document.createElement("small");
+        c2.className = chg >= 0 ? "up" : "down";
+        c2.textContent = ` ${chg >= 0 ? "+" : "−"}${money(Math.abs(chg))}`;
+        right.append(c2);
+      }
+      li.append(left, right);
+      list.appendChild(li);
+    });
+    list.hidden = false;
+  } catch {
+    showNotSynced("Couldn't load your Robinhood balance.");
+  }
+}
+
 /* ------------------------------ init ------------------------------ */
 function init() {
+  loadBalance();
   CHAT_SEED.forEach((m) => addMsg(m.text, m.who, m.meta));
   renderRows();
   drawChart();

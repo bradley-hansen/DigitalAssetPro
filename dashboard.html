@@ -30,20 +30,18 @@
       </div>
     </header>
 
-    <div class="demo-banner">Demo mode: all balances, prices, charts and AI recommendations below are <b>clearly labeled sample data</b>. No live brokerage is connected and no real trades are placed.</div>
+    <div class="demo-banner">Your balance is from the <b>Robinhood MCP account</b> when a sync is available. The watchlist, growth chart and AI recommendations below are <b>clearly labeled sample data</b>. No trades are placed from this page.</div>
 
     <main class="grid">
       <div class="left">
         <section class="card top-row" aria-label="Balance and AI Portfolio Manager">
           <div class="balance">
-            <div class="label">My Balance <small>(sample)</small></div>
-            <div class="amount" id="balance">$142,508.32</div>
-            <div class="up" id="month-change">+12.4% this month</div>
-            <div class="avail">Available to Trade<div id="available">$142,508.32</div></div>
-            <div class="stats">
-              <div><small>24h change</small><span class="up">▲ 12.4%</span></div>
-              <div><small>24h change</small><span class="down">▼ 5.36%</span></div>
-            </div>
+            <div class="label">My Balance <small id="balance-source">Robinhood MCP account</small></div>
+            <div class="amount" id="balance">—</div>
+            <div id="balance-status" class="muted">Loading…</div>
+            <div class="avail">Buying power<div id="available">—</div></div>
+            <ul id="holdings" class="holdings" hidden></ul>
+            <div id="balance-updated" class="muted"></div>
           </div>
           <div class="pm">
             <h3>✦ AI Portfolio Manager</h3>

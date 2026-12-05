@@ -1,6 +1,8 @@
 # Reference config (deployed via the Cloudflare API). Secrets are set separately:
 #   DAP_RESEND_API_KEY, DAP_TWILIO_ACCOUNT_SID, DAP_TWILIO_AUTH_TOKEN, DAP_OTP_PEPPER,
-#   optional DAP_TWILIO_VERIFY_SID, optional DAP_FIREBASE_SERVICE_ACCOUNT
+#   optional DAP_TWILIO_VERIFY_SID, optional DAP_FIREBASE_SERVICE_ACCOUNT,
+#   DAP_SYNC_TOKEN
+# Vars also include DAP_OWNER_EMAILS (comma-separated emails and/or UIDs).
 name = "dap-otp"
 main = "worker.js"
 compatibility_date = "2026-11-01"
@@ -10,6 +12,7 @@ workers_dev = true
 FIREBASE_API_KEY = "AIzaSyBkF1twcN5NmtTyjfGVx_R28X30jPiIshM"
 FIREBASE_PROJECT_ID = "digitalassetpro"
 FROM_EMAIL = "DigitalAssetPro <no-reply@digitalassetpro.io>"
+DAP_OWNER_EMAILS = "info@digitalassetpro.io,noqM78ClqIh7Vc0RX7zu7kl1mf73"
 
 [[kv_namespaces]]
 binding = "OTP_KV"

@@ -8,11 +8,16 @@
 //   POST /account/create {email, phone, password, name?} -> creates the Firebase user
 //
 // Secrets: DAP_RESEND_API_KEY, DAP_TWILIO_ACCOUNT_SID, DAP_TWILIO_AUTH_TOKEN, optional DAP_OTP_PEPPER,
-//          optional DAP_TWILIO_VERIFY_SID, optional DAP_FIREBASE_SERVICE_ACCOUNT (JSON).
+//          optional DAP_TWILIO_VERIFY_SID, optional DAP_FIREBASE_SERVICE_ACCOUNT (JSON),
+//          DAP_SYNC_TOKEN (bearer for POST /rh/snapshot).
 // DAP_TWILIO_ACCOUNT_SID may be a Twilio API Key SID (SK...) with DAP_TWILIO_AUTH_TOKEN as the key secret.
 // Verify v2 URLs do not include an Account SID, so an AC... SID is not required here.
-// Vars:    FIREBASE_API_KEY, FIREBASE_PROJECT_ID, FROM_EMAIL
+// Vars:    FIREBASE_API_KEY, FIREBASE_PROJECT_ID, FROM_EMAIL, DAP_OWNER_EMAILS (comma-separated emails and/or UIDs)
 // KV:      OTP_KV
+//
+// Robinhood snapshot (MCP account only):
+//   POST /rh/snapshot   Authorization: Bearer DAP_SYNC_TOKEN  {total, buyingPower, holdings, asOf}
+//   GET  /rh/balance    Authorization: Bearer <Firebase ID token>; allowlisted owners only
 
 const ALLOWED_ORIGINS = ["https://digitalassetpro.io", "https://www.digitalassetpro.io"];
 const OTP_TTL = 600;          // 10 minutes
@@ -26,8 +31,23 @@ export default {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/health") {
-      return json({ ok: true, phone: !!(env.DAP_TWILIO_ACCOUNT_SID && env.DAP_TWILIO_AUTH_TOKEN), email: !!env.DAP_RESEND_API_KEY, admin: !!env.DAP_FIREBASE_SERVICE_ACCOUNT }, 200, cors);
+      return json({ ok: true, phone: !!(env.DAP_TWILIO_ACCOUNT_SID && env.DAP_TWILIO_AUTH_TOKEN), email: !!env.DAP_RESEND_API_KEY, admin: !!env.DAP_FIREBASE_SERVICE_ACCOUNT, snapshot: !!env.DAP_SYNC_TOKEN }, 200, cors);
     }
+
+    if (request.method === "GET" && url.pathname === "/rh/balance") {
+      if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
+      try { return await rhBalance(request, env, cors); }
+      catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
+    }
+
+    if (request.method === "POST" && url.pathname === "/rh/snapshot") {
+      if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
+      let snapBody;
+      try { snapBody = await request.json(); } catch { return json({ error: "bad_json" }, 400, cors); }
+      try { return await rhSnapshot(request, snapBody, env, cors); }
+      catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
+    }
+
     if (request.method !== "POST") return json({ error: "not_found" }, 404, cors);
     if (!ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
 
@@ -53,7 +73,7 @@ export default {
 
 /* ------------------------------ helpers ------------------------------ */
 function corsHeaders(origin) {
-  const h = { "Access-Control-Allow-Methods": "POST, GET, OPTIONS", "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "86400", "Vary": "Origin" };
+  const h = { "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, Authorization", "Access-Control-Max-Age": "86400", "Vary": "Origin" };
   if (ALLOWED_ORIGINS.includes(origin)) h["Access-Control-Allow-Origin"] = origin;
   return h;
 }
@@ -315,4 +335,129 @@ async function googleAccessToken(env) {
   if (!r.ok) throw new Error("google token " + r.status);
   await env.OTP_KV.put("cfg:gtoken", d.access_token, { expirationTtl: 3000 });
   return d.access_token;
+}
+
+
+/* ------------------------------ Robinhood snapshot ------------------------------ */
+const RH_KV_KEY = "rh:snapshot";
+const JWKS_URL = "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
+
+function bearer(request) {
+  const h = request.headers.get("Authorization") || "";
+  const m = /^Bearer\s+(\S+)/i.exec(h);
+  return m ? m[1] : "";
+}
+
+function ownerList(env) {
+  return String(env.DAP_OWNER_EMAILS || "")
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function isOwner(env, payload) {
+  const allowed = ownerList(env);
+  if (!allowed.length) return false;
+  const email = String(payload.email || "").toLowerCase();
+  const uid = String(payload.sub || payload.user_id || "");
+  return allowed.some((a) => a === uid || a.toLowerCase() === email);
+}
+
+async function rhSnapshot(request, body, env, cors) {
+  if (!env.DAP_SYNC_TOKEN) return json({ error: "sync_setup" }, 503, cors);
+  const token = bearer(request);
+  if (!token || token.length !== env.DAP_SYNC_TOKEN.length || !timingSafeEqual(token, env.DAP_SYNC_TOKEN)) {
+    return json({ error: "unauthorized" }, 401, cors);
+  }
+  const total = Number(body.total);
+  const buyingPower = Number(body.buyingPower);
+  if (!Number.isFinite(total) || !Number.isFinite(buyingPower)) return json({ error: "invalid_snapshot" }, 400, cors);
+  const holdingsIn = Array.isArray(body.holdings) ? body.holdings.slice(0, 200) : [];
+  const holdings = holdingsIn.map((h) => ({
+    symbol: String(h.symbol || "").slice(0, 16),
+    qty: Number(h.qty) || 0,
+    value: Number(h.value) || 0,
+    dayChange: Number(h.dayChange) || 0,
+  })).filter((h) => h.symbol);
+  let asOf = body.asOf ? new Date(body.asOf) : new Date();
+  if (Number.isNaN(asOf.getTime())) asOf = new Date();
+  const snap = { total, buyingPower, holdings, asOf: asOf.toISOString() };
+  await env.OTP_KV.put(RH_KV_KEY, JSON.stringify(snap));
+  return json({ ok: true, asOf: snap.asOf }, 200, cors);
+}
+
+async function rhBalance(request, env, cors) {
+  const token = bearer(request);
+  if (!token) return json({ error: "unauthorized" }, 401, cors);
+  if (!ownerList(env).length) return json({ error: "not_configured" }, 503, cors);
+  let payload;
+  try {
+    payload = await verifyFirebaseIdToken(token, env);
+  } catch (err) {
+    const code = (err && err.message) || "unauthorized";
+    return json({ error: code }, 401, cors);
+  }
+  if (!isOwner(env, payload)) return json({ error: "forbidden" }, 403, cors);
+  const raw = await env.OTP_KV.get(RH_KV_KEY);
+  if (!raw) return json({ error: "not_synced" }, 404, cors);
+  return json(JSON.parse(raw), 200, cors);
+}
+
+function b64urlToBytes(s) {
+  s = s.replace(/-/g, "+").replace(/_/g, "/");
+  while (s.length % 4) s += "=";
+  return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+}
+
+async function getSecuretokenJwks(env) {
+  const cached = await env.OTP_KV.get("cfg:securetoken-jwks");
+  if (cached) return JSON.parse(cached);
+  const r = await fetch(JWKS_URL);
+  if (!r.ok) throw new Error("jwks_unavailable");
+  const jwks = await r.json();
+  await env.OTP_KV.put("cfg:securetoken-jwks", JSON.stringify(jwks), { expirationTtl: 3600 });
+  return jwks;
+}
+
+async function verifyFirebaseIdToken(token, env) {
+  const projectId = env.FIREBASE_PROJECT_ID || "digitalassetpro";
+  const parts = token.split(".");
+  if (parts.length !== 3) throw new Error("unauthorized");
+  let header, payload;
+  try {
+    header = JSON.parse(new TextDecoder().decode(b64urlToBytes(parts[0])));
+    payload = JSON.parse(new TextDecoder().decode(b64urlToBytes(parts[1])));
+  } catch {
+    throw new Error("unauthorized");
+  }
+  if (header.alg !== "RS256" || !header.kid) throw new Error("unauthorized");
+  if (payload.aud !== projectId) throw new Error("unauthorized");
+  if (payload.iss !== `https://securetoken.google.com/${projectId}`) throw new Error("unauthorized");
+  if (!payload.sub || typeof payload.sub !== "string") throw new Error("unauthorized");
+  const now = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp !== "number" || payload.exp < now) throw new Error("unauthorized");
+  if (typeof payload.iat === "number" && payload.iat > now + 60) throw new Error("unauthorized");
+  if (payload.auth_time && payload.auth_time > now + 60) throw new Error("unauthorized");
+
+  const jwks = await getSecuretokenJwks(env);
+  const jwk = (jwks.keys || []).find((k) => k.kid === header.kid);
+  if (!jwk) {
+    await env.OTP_KV.delete("cfg:securetoken-jwks");
+    throw new Error("unauthorized");
+  }
+  const key = await crypto.subtle.importKey(
+    "jwk",
+    jwk,
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["verify"],
+  );
+  const ok = await crypto.subtle.verify(
+    "RSASSA-PKCS1-v1_5",
+    key,
+    b64urlToBytes(parts[2]),
+    new TextEncoder().encode(`${parts[0]}.${parts[1]}`),
+  );
+  if (!ok) throw new Error("unauthorized");
+  return payload;
 }
