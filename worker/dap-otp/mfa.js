@@ -185,7 +185,7 @@ export function createMfa(deps) {
   const save = (env, uid, s) => env.OTP_KV.put("mfa:" + uid, JSON.stringify(s));
   const anyOn = (s) => !!((s.sms && s.sms.enabled) || (s.totp && s.totp.enabled) || (s.passkeys && s.passkeys.length));
   const pkPublic = (s) => (s.passkeys || []).map((c) => ({ id: c.id, label: c.label, created: c.created, lastUsed: c.lastUsed || null, synced: !!c.backedUp }));
-  const cleanLabel = (l) => String(l || "").replace(/[\u0000-\u001f<>]/g, "").trim().slice(0, 40) || "Passkey";
+  const cleanLabel = (l) => String(l || "").replace(/[\u0000-\u001f<>]/g, "").trim().slice(0, 60) || "This browser";
   const credIn = (c) => {
     if (!c || typeof c !== "object" || !c.response || typeof c.id !== "string" || c.id.length > 1400) throw new Error("bad_credential");
     return c;
@@ -221,19 +221,19 @@ export function createMfa(deps) {
   async function assess(request, env, uid, s, claims, nowSec = Math.floor(Date.now() / 1000)) {
     const session = await readSession(env, uid, mfaHeader(request), nowSec);
     const device = await resolveDevice(env, uid, s, deviceHeader(request), nowSec);
-    const viaGoogle = googleSatisfies(claims);
+    // Passwordless passkey (custom token with dap_passkey) counts as both factors.
+    // Google or password sign-in does not, unless this device is already trusted or a 2FA session is present.
     const viaPasskey = passkeySatisfies(claims);
-    const satisfied = !anyOn(s) || !!session || !!device || viaGoogle || viaPasskey;
+    const satisfied = !anyOn(s) || !!session || !!device || viaPasskey;
     const authTime = Number(claims && claims.auth_time);
-    const recentAuth = Number.isFinite(authTime) && nowSec - authTime <= FRESH_SEC;
-    const fresh = !!(session && nowSec - session.iat <= FRESH_SEC) || ((viaGoogle || viaPasskey) && recentAuth);
+    const recentPasskey = viaPasskey && Number.isFinite(authTime) && nowSec - authTime <= FRESH_SEC;
+    const fresh = !!(session && nowSec - session.iat <= FRESH_SEC) || recentPasskey;
     let via = "none";
     if (!anyOn(s)) via = "off";
-    else if (viaGoogle) via = "google";
     else if (viaPasskey) via = "passkey";
     else if (session) via = "session";
     else if (device) via = "device";
-    return { session, device, viaGoogle, viaPasskey, satisfied, fresh, via };
+    return { session, device, viaPasskey, satisfied, fresh, via };
   }
 
   async function issueDevice(env, uid, s, label, existing) {
@@ -324,7 +324,7 @@ export function createMfa(deps) {
     const s = await load(env, uid);
     const a = await assess(request, env, uid, s, claims);
     const { session, device, fresh } = a;
-    // Adding a method while 2FA is on needs a satisfied check (session, device, or Google/passkey sign-in).
+    // Adding a method while 2FA is on needs a satisfied check (session, trusted device, or passkey sign-in).
     const needSession = () => anyOn(s) && !a.satisfied;
 
     switch (path) {

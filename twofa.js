@@ -146,20 +146,28 @@ export function passkeyError(err) {
   if (n === "NotSupportedError") return "This browser or device doesn't support passkeys.";
   return mfaMessage(String((err && (typeof err.code === "string" ? err.code : (err.name || err.message))) || ""));
 }
-export function deviceLabel() {
-  const ua = navigator.userAgent || "";
-  if (/Android/i.test(ua)) return "Android phone";
+export function deviceLabel(ua = (typeof navigator !== "undefined" && navigator.userAgent) || "") {
+  if (/Android/i.test(ua)) return /Mobile/i.test(ua) ? "Android phone" : "Android tablet";
   if (/iPhone/i.test(ua)) return "iPhone";
   if (/iPad/i.test(ua)) return "iPad";
-  if (/Windows/i.test(ua)) return "Windows PC";
+  if (/Windows/i.test(ua)) return "Windows laptop";
   if (/Macintosh/i.test(ua)) return "Mac";
   if (/CrOS/i.test(ua)) return "Chromebook";
-  if (/Linux/i.test(ua)) return "This computer";
-  return "Passkey";
+  if (/Linux/i.test(ua)) return "Linux computer";
+  return "This browser";
 }
-export function trustLabel() {
-  const d = deviceLabel();
-  return d === "Passkey" ? "This browser" : d;
+function browserName(ua) {
+  if (/Edg\//.test(ua)) return "Edge";
+  if (/OPR\/|Opera/i.test(ua)) return "Opera";
+  if (/Firefox\//.test(ua) || /FxiOS\//.test(ua)) return "Firefox";
+  if (/Chrome\//.test(ua) || /CriOS\//.test(ua)) return "Chrome";
+  if (/Safari\//.test(ua)) return "Safari";
+  return "";
+}
+export function trustLabel(ua = (typeof navigator !== "undefined" && navigator.userAgent) || "") {
+  const device = deviceLabel(ua);
+  const browser = browserName(ua);
+  return browser ? device + " · " + browser : device;
 }
 
 // Only one WebAuthn request may be pending; cancel the background autofill one before a new request.
