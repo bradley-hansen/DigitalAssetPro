@@ -1,6 +1,6 @@
 // Logic for signin.html and signup.html
-import { getResolver, factorLabel, isPhone, sendSignInSms, resolveSignIn, mfaError } from "./mfa.js?v=3";
-import { isConfigured, watchUser, signIn, resetPassword, friendlyError, signInWithGoogle, finishRedirectSignIn } from "./auth.js";
+import { getResolver, factorLabel, isPhone, sendSignInSms, resolveSignIn, mfaError } from "./mfa.js?v=6";
+import { isConfigured, watchUser, signIn, resetPassword, friendlyError, signInWithGoogle, finishRedirectSignIn } from "./auth.js?v=6";
 
 const form = document.getElementById("auth-form");
 const mode = form.dataset.mode; // "signin" | "signup"

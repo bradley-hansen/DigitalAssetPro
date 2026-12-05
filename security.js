@@ -1,15 +1,15 @@
 // Security page: Google account (link / change / remove), account info,
 // and two-factor switches (SMS + authenticator app) using Firebase multiFactor.
-import { watchUser, signOutUser, getAuthInstance } from "./auth.js";
+import { watchUser, signOutUser, getAuthInstance } from "./auth.js?v=6";
 import {
   listFactors, sendVerification, startTotpEnrollment, finishTotpEnrollment,
   startSmsEnrollment, finishSmsEnrollment, unenroll,
-} from "./mfa.js?v=3";
+} from "./mfa.js?v=6";
 import {
   googleInfo, canRemoveGoogle, methodsLabel, hasPassword, linkGoogle, finishLinkRedirect, unlinkGoogle,
   linkError, twoFactorError, isRecent, reauthWithPassword, reauthWithGoogle,
   isMfaRequired, mfaResolver, hintLabel, isPhoneHint, sendReauthSms, finishReauthMfa, normalizePhone,
-} from "./account.js";
+} from "./account.js?v=6";
 
 const $ = (id) => document.getElementById(id);
 let user = null;

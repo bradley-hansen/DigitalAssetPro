@@ -14,8 +14,8 @@ import {
   PhoneMultiFactorGenerator,
   TotpMultiFactorGenerator,
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
-import { getAuthInstance, friendlyError } from "./auth.js";
-import { getRecaptcha, resetRecaptcha } from "./mfa.js?v=3";
+import { getAuthInstance, friendlyError } from "./auth.js?v=6";
+import { getRecaptcha, resetRecaptcha } from "./mfa.js?v=6";
 
 /* ------------------------------ providers ------------------------------ */
 export function googleInfo(user) {
