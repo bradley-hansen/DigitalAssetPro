@@ -37,6 +37,14 @@ export async function mfaApi(user, path, body) {
 
 export const getStatus = (user) => mfaApi(user, "/mfa/status");
 
+// Loop guard: allow one redirect to the code step per 20 seconds.
+export function bounceAllowed() {
+  const last = Number(sessionStorage.getItem("dap_mfa_bounce") || 0);
+  if (Date.now() - last < 20000) return false;
+  sessionStorage.setItem("dap_mfa_bounce", String(Date.now()));
+  return true;
+}
+
 // For protected pages: resolves true if the page may show, otherwise redirects to the code step.
 export async function requireSecondFactor(user, next) {
   const r = await getStatus(user);
@@ -44,6 +52,7 @@ export async function requireSecondFactor(user, next) {
     const e = new Error("status"); e.code = r.data.error || "network"; throw e;
   }
   if (r.data.enabled && !(r.data.session && r.data.session.valid)) {
+    if (!bounceAllowed()) { const e = new Error("loop"); e.code = "mfa_loop"; throw e; }
     window.location.replace("signin.html?mfa=1&next=" + encodeURIComponent(next));
     return false;
   }

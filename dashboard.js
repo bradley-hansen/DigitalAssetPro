@@ -1,7 +1,7 @@
 // AI Invest dashboard. Protected: signed-out visitors are sent to signin.html.
 // ALL market data below is clearly-labeled SAMPLE data. No brokerage is connected.
-import { watchUser, signOutUser } from "./auth.js?v=7";
-import { requireSecondFactor, getMfaToken } from "./twofa.js?v=7";
+import { watchUser, signOutUser } from "./auth.js?v=8";
+import { requireSecondFactor, getMfaToken, bounceAllowed } from "./twofa.js?v=8";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -246,7 +246,10 @@ async function loadBalance() {
     const r = await fetch(API + "/rh/balance", { headers });
     if (r.status === 401) {
       const e = await r.json().catch(() => ({}));
-      if (e.error === "mfa_required") { window.location.replace("signin.html?mfa=1&next=dashboard.html"); return; }
+      if (e.error === "mfa_required") {
+        if (bounceAllowed()) { window.location.replace("signin.html?mfa=1&next=dashboard.html"); return; }
+        return showNotSynced("Two-factor check failed. Sign out and sign back in.");
+      }
     }
     if (r.status === 404 || r.status === 401 || r.status === 403) return showNotSynced("Not synced yet");
     if (!r.ok) return showNotSynced("Couldn't load your Robinhood balance.");
