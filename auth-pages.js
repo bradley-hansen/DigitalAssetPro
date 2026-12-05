@@ -130,8 +130,10 @@ if (mode === "signin") form.addEventListener("submit", async (e) => {
   e.preventDefault();
   show(errorBox, "");
   show(infoBox, "");
-  const email = form.email.value.trim();
-  const password = form.password.value;
+  // Read straight from the DOM at submit time (password-manager autofill may not fire input events).
+  const email = document.getElementById("email").value.trim();
+  const password = document.getElementById("password").value;
+  if (!email || !password) { show(errorBox, "Enter your email and password."); return; }
 
   setBusy(true);
   try {
@@ -143,13 +145,16 @@ if (mode === "signin") form.addEventListener("submit", async (e) => {
   }
 });
 
+// Autofill can set values without an 'input' event; clear stale errors on either event.
+["input", "change"].forEach((ev) => form.addEventListener(ev, () => show(errorBox, "")));
+
 const forgot = document.getElementById("forgot-link");
 if (forgot) {
   forgot.addEventListener("click", async (e) => {
     e.preventDefault();
     show(errorBox, "");
     show(infoBox, "");
-    const email = form.email.value.trim();
+    const email = document.getElementById("email").value.trim();
     if (!email) return show(errorBox, "Enter your email above first, then click “Forgot password?”.");
     try {
       await resetPassword(email);
