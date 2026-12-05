@@ -57,14 +57,15 @@ button{font:inherit;cursor:pointer}
 
 .demo-banner{margin:14px 18px 0;padding:8px 12px;border-radius:10px;font-size:.8rem;color:#f6d99b;background:rgba(242,184,75,.08);border:1px solid rgba(242,184,75,.35)}
 .grid{display:grid;grid-template-columns:1fr;gap:16px;padding:16px 18px 28px;max-width:1280px;margin:0 auto}
-.left{display:flex;flex-direction:column;gap:16px;min-width:0}
-/* Phone / tablet: keep the original stack (balance, chart, orders, trade, watchlist, auto). */
-.rail{display:contents}
-.left{order:1}
-#orders-card{order:2}
-#ticket{order:3}
-.watch{order:4}
-.auto{order:5;margin-top:0}
+/* Phone / tablet: original stack (balance+PM, chart, orders, trade, watchlist, auto). */
+.overview{order:1}
+#chart-card{order:2}
+#orders-card{order:3}
+.trade-drawer{display:contents}
+#ticket{order:4}
+.watch{order:5}
+.auto{order:6;margin-top:0}
+#trade-tab,.trade-backdrop,#trade-close{display:none}
 .card{background:linear-gradient(180deg,var(--panel),#0b1629);border:1px solid var(--line);border-radius:14px;padding:18px;min-width:0}
 .top-row{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,1.1fr);gap:0;padding:0;overflow:hidden;border-color:rgba(56,189,248,.4);box-shadow:0 0 30px -12px rgba(56,189,248,.5)}
 .balance{padding:20px;background:linear-gradient(160deg,rgba(56,189,248,.16),transparent 70%)}
@@ -117,7 +118,7 @@ button{font:inherit;cursor:pointer}
 .badge.HOLD{color:var(--amber);border-color:rgba(242,184,75,.4);background:rgba(242,184,75,.08)}
 .badge.SELL{color:var(--red);border-color:rgba(255,93,108,.4);background:rgba(255,93,108,.08)}
 .empty{padding:22px;text-align:center;color:var(--muted);font-size:.9rem}
-.auto{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:16px;padding:14px 16px;border-radius:12px;border:1px solid #1f5a7a;background:linear-gradient(90deg,#0d2a44,#0e2237)}
+.auto{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:0;padding:14px 16px;border-radius:12px;border:1px solid #1f5a7a;background:linear-gradient(90deg,#0d2a44,#0e2237)}
 .auto small{display:block;color:var(--muted);font-size:.72rem;margin-top:2px}
 .switch{position:relative;width:52px;height:28px;border-radius:999px;border:0;background:#33445e;flex:none;padding:0}
 .switch::after{content:"";position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:#fff;transition:transform .18s}
@@ -131,28 +132,96 @@ button{font:inherit;cursor:pointer}
 }
 @media (min-width:1024px){
   .grid{
-    grid-template-columns:minmax(0,1fr) 340px;
+    grid-template-columns:minmax(0,1fr) minmax(280px, 360px);
     grid-template-areas:
-      "watch rail"
-      "main  rail"
-      "auto  rail";
+      "balance rail"
+      "orders  rail"
+      "pm      rail"
+      "chart   rail"
+      "auto    rail";
     align-items:start;
-    max-width:1400px;
+    max-width:1440px;
+    /* Right gutter so the Trade tab never covers the watchlist scrollbar or buttons. */
+    padding:16px 52px 28px 18px;
   }
-  .watch{grid-area:watch;order:initial}
-  .left{grid-area:main;order:initial}
+  .overview{display:contents;order:initial}
+  #balance-card{
+    grid-area:balance;order:initial;
+    background:linear-gradient(180deg,var(--panel),#0b1629);
+    border:1px solid rgba(56,189,248,.4);border-radius:14px;
+    box-shadow:0 0 30px -12px rgba(56,189,248,.5);
+  }
+  #pm-card{
+    grid-area:pm;order:initial;
+    background:linear-gradient(180deg,var(--panel),#0b1629);
+    border:1px solid var(--line);border-radius:14px;
+    border-left:1px solid var(--line);min-height:0;
+  }
+  #orders-card{grid-area:orders;order:initial}
+  #chart-card{grid-area:chart;order:initial}
   .auto{grid-area:auto;order:initial}
-  #ticket,#orders-card{order:initial}
-  .rail{
-    display:flex;flex-direction:column;gap:16px;grid-area:rail;order:initial;
+  .watch{
+    grid-area:rail;order:initial;
     position:sticky;top:var(--topbar-offset);
     max-height:calc(100vh - var(--topbar-offset) - 12px);
-    overflow-y:auto;align-self:start;min-width:0;
-    /* hide scrollbar gutter jump; keep scroll */
-    scrollbar-width:thin;
+    overflow:hidden;align-self:start;min-width:0;
+    display:flex;flex-direction:column;
   }
+  .watch .rows{flex:1;max-height:none;overflow-y:auto;scrollbar-width:thin}
   .ticket{margin-bottom:0;scroll-margin-top:var(--topbar-offset)}
-  .rows{max-height:min(560px, calc(100vh - 240px))}
+.ticket-head{margin-bottom:12px}
+.ticket-head h3{margin:0 0 0}
+
+  /* Trade: vertical tab on the viewport edge; drawer slides out to the left. */
+  .trade-drawer{
+    display:block;
+    position:fixed;inset:0;z-index:40;
+    pointer-events:none;
+    width:auto;height:auto;margin:0;padding:0;border:0;background:transparent;
+    grid-area:1/1;min-width:0;min-height:0;overflow:visible;
+  }
+  #trade-tab{
+    display:flex;align-items:center;justify-content:center;
+    pointer-events:auto;
+    position:fixed;right:0;top:50%;transform:translateY(-50%);
+    z-index:43;
+    writing-mode:vertical-rl;text-orientation:mixed;
+    letter-spacing:.12em;
+    margin:0;padding:18px 10px;
+    border:1px solid #2a7aa3;border-right:0;
+    border-radius:10px 0 0 10px;
+    background:#18506e;color:#fff;font-weight:700;font-size:.9rem;
+    box-shadow:-4px 0 18px rgba(0,0,0,.35);
+  }
+  #trade-tab:hover,#trade-tab:focus-visible{background:#1c6288;outline:none}
+  #trade-tab[aria-expanded="true"]{visibility:hidden}
+  .trade-backdrop{
+    display:block;pointer-events:auto;
+    position:fixed;inset:0;z-index:41;
+    background:rgba(2,6,14,.5);
+    opacity:0;visibility:hidden;
+    transition:opacity .28s ease,visibility .28s ease;
+  }
+  .trade-drawer.open .trade-backdrop{opacity:1;visibility:visible}
+  #ticket{
+    position:fixed;top:0;right:0;bottom:0;z-index:42;
+    width:400px;max-width:calc(100vw - 24px);
+    margin:0;border-radius:0;border-right:0;
+    overflow-y:auto;pointer-events:auto;
+    transform:translateX(100%);
+    transition:transform .28s ease;
+    box-shadow:-16px 0 40px rgba(0,0,0,.45);
+  }
+  .trade-drawer.open #ticket{transform:translateX(0)}
+  #trade-close{
+    display:inline-flex;align-items:center;justify-content:center;
+    background:transparent;border:1px solid var(--line);color:var(--text);
+    border-radius:8px;padding:0;width:32px;height:32px;font-size:1.35rem;line-height:1;
+  }
+  #trade-close:hover{border-color:var(--cyan)}
+  .ticket-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
+  .ticket-head h3{margin:0}
+  body.trade-open{overflow:hidden}
 }
 @media (max-width:640px){
   .top-row{grid-template-columns:1fr}
@@ -250,6 +319,7 @@ button{font:inherit;cursor:pointer}
 .t-review{background:var(--panel2);border:1px solid rgba(56,189,248,.4);border-radius:10px;padding:12px;font-size:.86rem;line-height:1.5;margin:8px 0}
 .t-review b{color:var(--text)}
 .t-review .warn{color:var(--amber);font-size:.78rem;margin-top:6px}
+.t-success{background:rgba(34,227,160,.1);border:1px solid rgba(34,227,160,.4);border-radius:10px;padding:12px;font-size:.86rem;line-height:1.5;margin:8px 0;color:#a6f3d4}
 .t-actions{display:flex;gap:8px;margin-top:6px}
 .t-primary{flex:1;background:#18506e;border:1px solid #2a7aa3;color:#fff;border-radius:9px;padding:11px 14px;font-weight:600;font-size:.92rem}
 .t-primary:disabled{opacity:.6}

@@ -2,8 +2,8 @@
 // Stock watchlist, chart and AI chat are clearly-labeled SAMPLE data. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=16";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=16";
+import { watchUser, signOutUser } from "./auth.js?v=17";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=17";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -430,6 +430,7 @@ function showTicketError(msg) { const e = $("t-error"); e.textContent = msg || "
 function resetReview() {
   ticket.pending = null;
   $("t-review").hidden = true;
+  if ($("t-success")) $("t-success").hidden = true;
   $("t-submit").hidden = true;
   $("t-back").hidden = true;
   $("t-review-btn").hidden = false;
@@ -480,12 +481,51 @@ async function submitTicket() {
     addMsg(`Order request: ${describe(d.order)}. Waiting for your approval in the Grok Bot chat.`, "ai", "order queued");
     resetReview();
     $("t-amount").value = ""; $("t-limit").value = ""; $("t-note").value = "";
+    const ok = $("t-success");
+    if (ok) {
+      ok.textContent = "Request sent: " + describe(d.order) + ". Approve it in the Grok Bot chat. It also appears in your Orders list.";
+      ok.hidden = false;
+    }
     loadOrders();
+    /* Drawer stays open on desktop so the confirmation remains visible. */
   } catch {
     resetReview();
     showTicketError("Network error. The order was not sent.");
   } finally {
     btn.disabled = false; btn.textContent = "Send for approval";
+  }
+}
+
+function isWide() { return window.matchMedia("(min-width: 1024px)").matches; }
+
+let tradeLastFocus = null;
+function openTradeDrawer() {
+  if (!isWide()) return;
+  const d = $("trade-drawer");
+  if (!d) return;
+  if (!d.classList.contains("open")) tradeLastFocus = document.activeElement;
+  d.classList.add("open");
+  $("trade-tab").setAttribute("aria-expanded", "true");
+  const back = $("trade-backdrop");
+  if (back) back.hidden = false;
+  document.body.classList.add("trade-open");
+  const el = $("ticket");
+  el.classList.remove("flash");
+  void el.offsetWidth;
+  el.classList.add("flash");
+  clearTimeout(openTradeDrawer._flash);
+  openTradeDrawer._flash = setTimeout(() => el.classList.remove("flash"), 1400);
+}
+function closeTradeDrawer() {
+  const d = $("trade-drawer");
+  if (!d) return;
+  d.classList.remove("open");
+  $("trade-tab").setAttribute("aria-expanded", "false");
+  const back = $("trade-backdrop");
+  if (back) back.hidden = true;
+  document.body.classList.remove("trade-open");
+  if (tradeLastFocus && typeof tradeLastFocus.focus === "function") {
+    try { tradeLastFocus.focus({ preventScroll: true }); } catch (_) { /* ignore */ }
   }
 }
 
@@ -495,17 +535,12 @@ function prefillTicket(side, sym, asset) {
   $("t-symbol").value = sym;
   syncTicketUi();
   const el = $("ticket");
-  const wide = window.matchMedia("(min-width: 1024px)").matches;
-  if (wide) {
-    el.classList.remove("flash");
-    void el.offsetWidth;
-    el.classList.add("flash");
-    clearTimeout(prefillTicket._flash);
-    prefillTicket._flash = setTimeout(() => el.classList.remove("flash"), 1400);
+  if (isWide()) {
+    openTradeDrawer();
   } else {
     el.scrollIntoView({ behavior: "smooth", block: "start" });
   }
-  setTimeout(() => $("t-amount").focus({ preventScroll: wide }), 300);
+  setTimeout(() => $("t-amount").focus({ preventScroll: isWide() }), 300);
 }
 
 function syncTopbarOffset() {
@@ -604,6 +639,18 @@ function initTrading() {
   $("t-submit").addEventListener("click", submitTicket);
   $("orders-refresh").addEventListener("click", loadOrders);
   $("orders-list").addEventListener("click", (e) => { const b = e.target.closest("button[data-cancel]"); if (b) cancelOrder(b.dataset.cancel, b); });
+  $("trade-tab").addEventListener("click", () => openTradeDrawer());
+  $("trade-close").addEventListener("click", () => closeTradeDrawer());
+  $("trade-backdrop").addEventListener("click", () => closeTradeDrawer());
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && $("trade-drawer") && $("trade-drawer").classList.contains("open")) {
+      e.preventDefault();
+      closeTradeDrawer();
+    }
+  });
+  window.matchMedia("(min-width: 1024px)").addEventListener("change", (ev) => {
+    if (!ev.matches) closeTradeDrawer();
+  });
   syncTicketUi();
   loadOrders();
   setInterval(() => { if (!document.hidden) loadOrders(); }, 30000);
