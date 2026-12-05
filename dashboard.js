@@ -2,8 +2,8 @@
 // Stock watchlist, chart and AI chat are clearly-labeled SAMPLE data. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=17";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=17";
+import { watchUser, signOutUser } from "./auth.js?v=18";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=18";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;

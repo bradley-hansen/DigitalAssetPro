@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=17" />
+  <link rel="stylesheet" href="styles.css?v=18" />
 </head>
 <body>
   <div id="loading" class="loading">Checking your session…</div>
@@ -34,44 +34,64 @@
     <div class="demo-banner">Your balance is from the <b>Robinhood MCP account</b> when a sync is available. The stock watchlist, growth chart and AI recommendations are <b>clearly labeled sample data</b>. Crypto watchlist prices are <b>live indicative USD quotes</b> (not from Robinhood — Robinhood's price at order time is what counts). Trades you request below <b>wait for your approval in the Grok Bot chat</b> before anything is placed in Robinhood.</div>
 
     <main class="grid">
-      <div class="overview card top-row">
-        <section class="balance" id="balance-card" aria-label="My Balance">
-          <div class="label">My Balance <small id="balance-source">Robinhood MCP account</small></div>
-          <div class="amount" id="balance">—</div>
-          <div id="balance-status" class="muted">Loading…</div>
-          <div class="avail">Buying power<div id="available">—</div></div>
-          <ul id="holdings" class="holdings" hidden></ul>
-          <div id="balance-updated" class="muted"></div>
+      <div class="left">
+        <section class="card top-row" aria-label="Balance and AI Portfolio Manager">
+          <div class="balance">
+            <div class="label">My Balance <small id="balance-source">Robinhood MCP account</small></div>
+            <div class="amount" id="balance">—</div>
+            <div id="balance-status" class="muted">Loading…</div>
+            <div class="avail">Buying power<div id="available">—</div></div>
+            <ul id="holdings" class="holdings" hidden></ul>
+            <div id="balance-updated" class="muted"></div>
+          </div>
+          <div class="pm">
+            <h3>✦ AI Portfolio Manager</h3>
+            <div class="chat" id="chat" aria-live="polite"></div>
+            <form class="ask" id="ask-form">
+              <input id="ask-input" type="text" placeholder="Ask AI to buy/sell or adjust risk…" aria-label="Ask AI" autocomplete="off" />
+              <button type="submit">Ask AI</button>
+            </form>
+          </div>
         </section>
-        <section class="pm" id="pm-card" aria-label="AI Portfolio Manager">
-          <h3>✦ AI Portfolio Manager</h3>
-          <div class="chat" id="chat" aria-live="polite"></div>
-          <form class="ask" id="ask-form">
-            <input id="ask-input" type="text" placeholder="Ask AI to buy/sell or adjust risk…" aria-label="Ask AI" autocomplete="off" />
-            <button type="submit">Ask AI</button>
-          </form>
+
+        <section class="card" id="chart-card" aria-label="Balance growth">
+          <div class="chart-head">
+            <h3>Balance Growth <span class="range">6 month</span></h3>
+            <span class="legend">┄┄ AI Predicted Growth (sample)</span>
+          </div>
+          <div class="chart-box" id="chart-box">
+            <svg id="growth-chart" viewBox="0 0 640 300" role="img" aria-label="Balance growth chart with AI predicted growth (sample data)"></svg>
+            <div class="tip" id="tip" hidden></div>
+          </div>
+        </section>
+
+        <section class="card" id="orders-card" aria-label="Orders">
+          <div class="chart-head">
+            <h3>Orders <span class="range">Robinhood MCP account</span></h3>
+            <button id="orders-refresh" class="btn-ghost" type="button">Refresh</button>
+          </div>
+          <div id="orders-status" class="muted">Loading…</div>
+          <ul id="orders-list" class="orders"></ul>
         </section>
       </div>
 
-      <section class="card" id="chart-card" aria-label="Balance growth">
-        <div class="chart-head">
-          <h3>Balance Growth <span class="range">6 month</span></h3>
-          <span class="legend">┄┄ AI Predicted Growth (sample)</span>
+      <aside class="right">
+        <section class="card watch" aria-label="Watchlist">
+          <div class="watch-top">
+            <div class="seg" id="watch-tabs" role="group" aria-label="Watchlist type">
+              <button type="button" data-watch="stock" class="on" aria-pressed="true">Stocks</button>
+              <button type="button" data-watch="crypto" aria-pressed="false">Crypto</button>
+            </div>
+            <p id="watch-note" class="muted small watch-note">Sample prices and AI ratings. Not live market data.</p>
+          </div>
+          <div class="watch-head"><span id="watch-col1">Stock</span><span>Price</span><span>24h change</span></div>
+          <div class="rows" id="rows"></div>
+        </section>
+        <div class="auto">
+          <div>AI Auto-Trader<small id="auto-note">Simulated — no real orders are sent</small></div>
+          <button id="auto-toggle" class="switch" type="button" role="switch" aria-checked="true" aria-label="AI Auto-Trader"></button>
         </div>
-        <div class="chart-box" id="chart-box">
-          <svg id="growth-chart" viewBox="0 0 640 300" role="img" aria-label="Balance growth chart with AI predicted growth (sample data)"></svg>
-          <div class="tip" id="tip" hidden></div>
-        </div>
-      </section>
-
-      <section class="card" id="orders-card" aria-label="Orders">
-        <div class="chart-head">
-          <h3>Orders <span class="range">Robinhood MCP account</span></h3>
-          <button id="orders-refresh" class="btn-ghost" type="button">Refresh</button>
-        </div>
-        <div id="orders-status" class="muted">Loading…</div>
-        <ul id="orders-list" class="orders"></ul>
-      </section>
+      </aside>
 
       <aside class="trade-drawer" id="trade-drawer">
         <button type="button" id="trade-tab" class="trade-tab" aria-expanded="false" aria-controls="ticket">Trade</button>
@@ -125,27 +145,10 @@
           </form>
         </section>
       </aside>
-
-      <section class="card watch" aria-label="Watchlist">
-        <div class="watch-top">
-          <div class="seg" id="watch-tabs" role="group" aria-label="Watchlist type">
-            <button type="button" data-watch="stock" class="on" aria-pressed="true">Stocks</button>
-            <button type="button" data-watch="crypto" aria-pressed="false">Crypto</button>
-          </div>
-          <p id="watch-note" class="muted small watch-note">Sample prices and AI ratings. Not live market data.</p>
-        </div>
-        <div class="watch-head"><span id="watch-col1">Stock</span><span>Price</span><span>24h change</span></div>
-        <div class="rows" id="rows"></div>
-      </section>
-
-      <div class="auto">
-        <div>AI Auto-Trader<small id="auto-note">Simulated — no real orders are sent</small></div>
-        <button id="auto-toggle" class="switch" type="button" role="switch" aria-checked="true" aria-label="AI Auto-Trader"></button>
-      </div>
     </main>
   </div>
 
   <div class="toast" id="toast" role="status" hidden></div>
-  <script type="module" src="dashboard.js?v=17"></script>
+  <script type="module" src="dashboard.js?v=18"></script>
 </body>
 </html>
