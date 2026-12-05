@@ -1,35 +1,37 @@
 // Security page: Google account (link / change / remove), account info,
-// and two-factor switches (SMS + authenticator app) using Firebase multiFactor.
-import { watchUser, signOutUser, getAuthInstance } from "./auth.js?v=6";
-import {
-  listFactors, sendVerification, startTotpEnrollment, finishTotpEnrollment,
-  startSmsEnrollment, finishSmsEnrollment, unenroll,
-} from "./mfa.js?v=6";
+// and custom two-factor switches (SMS via Twilio + authenticator app) backed by the dap-otp Worker.
+import { watchUser, signOutUser } from "./auth.js?v=7";
 import {
   googleInfo, canRemoveGoogle, methodsLabel, hasPassword, linkGoogle, finishLinkRedirect, unlinkGoogle,
-  linkError, twoFactorError, isRecent, reauthWithPassword, reauthWithGoogle,
-  isMfaRequired, mfaResolver, hintLabel, isPhoneHint, sendReauthSms, finishReauthMfa, normalizePhone,
-} from "./account.js?v=6";
+  linkError, reauthWithPassword, reauthWithGoogle, normalizePhone,
+} from "./account.js?v=7";
+import { mfaApi, requireSecondFactor, getStatus, mfaMessage } from "./twofa.js?v=7";
 
 const $ = (id) => document.getElementById(id);
 let user = null;
-let totpSecret = null;
-let smsVerificationId = null;
+let status = null;
 let busy = false;
+let started = false;
 
 function show(id, msg) { const b = $(id); b.textContent = msg; b.hidden = !msg; }
 function clear() { show("sec-error", ""); show("sec-info", ""); }
-const fail = (err, fmt = twoFactorError) => {
-  if (err && err.code === "app/reauth-cancelled") return show("sec-error", fmt(err));
-  show("sec-error", fmt(err));
-};
-const isTotp = (f) => f.factorId === "totp";
-const isSms = (f) => f.factorId === "phone";
+const apiFail = (r) => { show("sec-error", mfaMessage(r.data && r.data.error)); };
 
 /* ------------------------------- session ------------------------------- */
-watchUser((u) => {
+watchUser(async (u) => {
   if (!u) { window.location.replace("signin.html"); return; }
   user = u;
+  if (!started) {
+    try {
+      const st = await requireSecondFactor(u, "security.html");
+      if (!st) return; // redirected to the code step
+      status = st;
+    } catch (err) {
+      $("loading").textContent = "Couldn't check your two-factor status (" + (err.code || "network") + "). Reload the page to try again.";
+      return;
+    }
+    started = true;
+  }
   $("loading").hidden = true;
   $("app").hidden = false;
   $("user-email").textContent = u.email || "";
@@ -44,18 +46,18 @@ $("signout").addEventListener("click", async () => {
 // Finish a Google link that fell back to a full-page redirect.
 finishLinkRedirect()
   .then((u) => { if (u) { show("sec-info", "Google account linked."); if (user) render(); } })
-  .catch((err) => fail(err, linkError));
+  .catch((err) => show("sec-error", linkError(err)));
+
+async function refreshStatus() {
+  const r = await getStatus(user);
+  if (r.ok) status = r.data;
+  else apiFail(r);
+  render();
+}
 
 /* ------------------------------- render ------------------------------- */
 function render() {
   if (!user) return;
-  const verified = user.emailVerified;
-  $("verify-card").hidden = verified;
-  document.querySelectorAll(".mfa-gated").forEach((el) => {
-    el.classList.toggle("disabled", !verified);
-    el.querySelectorAll("button,input").forEach((c) => (c.disabled = !verified));
-  });
-
   // Account info + Google
   $("acct-name").textContent = user.displayName || "—";
   $("acct-email").textContent = user.email || "—";
@@ -69,117 +71,107 @@ function render() {
     $("google-remove").title = canRemoveGoogle(user) ? "" : "This is your only sign-in method, so it can't be removed.";
   }
 
-  // 2FA switches reflect what's actually enrolled
-  const factors = listFactors(user);
-  const sms = factors.filter(isSms);
-  const totp = factors.filter(isTotp);
-  const settingUpSms = !$("sms-setup").hidden;
-  const settingUpTotp = !$("totp-setup").hidden;
-  $("sms-toggle").checked = sms.length > 0 || settingUpSms;
-  $("totp-toggle").checked = totp.length > 0 || settingUpTotp;
-  $("sms-status").textContent = sms.length ? `On · ${sms[0].phoneNumber || "your phone"}` : settingUpSms ? "Setting up…" : "Off";
-  $("totp-status").textContent = totp.length ? "On" : settingUpTotp ? "Setting up…" : "Off";
+  // 2FA
+  $("twofa-loading").hidden = !!status;
+  if (!status) return;
+  const smsOn = status.sms.enabled, totpOn = status.totp.enabled;
+  const settingUpSms = !$("sms-setup").hidden, settingUpTotp = !$("totp-setup").hidden;
+  $("sms-toggle").disabled = false;
+  $("totp-toggle").disabled = false;
+  $("sms-toggle").checked = smsOn || settingUpSms;
+  $("totp-toggle").checked = totpOn || settingUpTotp;
+  $("sms-status").textContent = smsOn ? `On · ${status.sms.phone}` : settingUpSms ? "Setting up…" : "Off";
+  $("totp-status").textContent = totpOn ? "On" : settingUpTotp ? "Setting up…" : "Off";
 
   const list = $("factor-list");
   list.innerHTML = "";
-  if (!factors.length) {
+  const items = [];
+  if (totpOn) items.push(["totp", "Authenticator app"]);
+  if (smsOn) items.push(["sms", `Text message · ${status.sms.phone}`]);
+  if (!items.length) {
     const li = document.createElement("li");
     li.className = "muted";
     li.textContent = "No two-factor methods are on yet.";
     list.appendChild(li);
   }
-  factors.forEach((f) => {
+  items.forEach(([kind, text]) => {
     const li = document.createElement("li");
     const label = document.createElement("span");
-    const kind = isTotp(f) ? "Authenticator app" : isSms(f) ? `SMS ${f.phoneNumber || ""}`.trim() : f.factorId;
-    label.textContent = `${kind} · added ${new Date(f.enrollmentTime).toLocaleDateString()}`;
+    label.textContent = text;
     const btn = document.createElement("button");
     btn.className = "btn-ghost";
     btn.type = "button";
     btn.textContent = "Turn off";
-    btn.addEventListener("click", () => turnOff(f));
+    btn.addEventListener("click", () => turnOff(kind));
     li.append(label, btn);
     list.appendChild(li);
   });
+  const rl = $("recovery-left");
+  rl.hidden = !status.enabled;
+  rl.textContent = `Recovery codes left: ${status.recoveryLeft}`;
 }
 
-/* ------------------------- re-authentication ------------------------- */
-// Resolves when the user has freshly signed in again; rejects (app/reauth-cancelled) if they cancel.
+function showRecoveryCodes(codes) {
+  if (!codes || !codes.length) return;
+  const ul = $("recovery-list");
+  ul.innerHTML = "";
+  codes.forEach((c) => { const li = document.createElement("li"); li.textContent = c; ul.appendChild(li); });
+  $("recovery-card").hidden = false;
+  $("recovery-card").scrollIntoView({ behavior: "smooth", block: "center" });
+}
+$("recovery-copy").addEventListener("click", async () => {
+  const text = [...$("recovery-list").children].map((li) => li.textContent).join("\n");
+  try { await navigator.clipboard.writeText(text); show("sec-info", "Recovery codes copied."); }
+  catch (_) { show("sec-error", "Couldn't copy automatically. Select and copy them by hand."); }
+});
+$("recovery-done").addEventListener("click", () => {
+  if (!confirm("Did you save your recovery codes? They won't be shown again.")) return;
+  $("recovery-list").innerHTML = "";
+  $("recovery-card").hidden = true;
+});
+
+async function guarded(fn) {
+  if (busy) return;
+  busy = true;
+  try { await fn(); } catch (err) { show("sec-error", linkError(err)); } finally { busy = false; }
+}
+
+/* ------------------------- Firebase re-authentication (Google link/unlink) ------------------------- */
 function reauthenticate() {
   return new Promise((resolve, reject) => {
     const dlg = $("reauth-dialog");
-    const pwStep = $("reauth-pw-step"), mfaStep = $("reauth-mfa-step");
     const err = (m) => { $("reauth-error").textContent = m; $("reauth-error").hidden = !m; };
-    let resolver = null, verificationId = null;
     const hasPw = hasPassword(user), hasG = !!googleInfo(user);
-
-    const cleanup = () => { dlg.hidden = true; $("reauth-pw").value = ""; $("reauth-code").value = ""; err(""); };
-    const done = () => { cleanup(); resolve(); };
-    const cancel = () => { cleanup(); const e = new Error("cancelled"); e.code = "app/reauth-cancelled"; reject(e); };
-
-    pwStep.hidden = false; mfaStep.hidden = true;
+    const cleanup = () => { dlg.hidden = true; $("reauth-pw").value = ""; err(""); };
     $("reauth-pw-field").hidden = !hasPw;
     $("reauth-pw-btn").hidden = !hasPw;
     $("reauth-google-btn").hidden = !hasG;
     err("");
     dlg.hidden = false;
     (hasPw ? $("reauth-pw") : $("reauth-google-btn")).focus();
-
     const handle = async (fn) => {
       err("");
-      try { await fn(); done(); }
+      try { await fn(); cleanup(); resolve(); }
       catch (e) {
-        if (isMfaRequired(e)) return startMfaStep(e);
-        err(e.code === "auth/wrong-password" || e.code === "auth/invalid-credential"
-          ? "Incorrect password." : e.code === "auth/popup-closed-by-user" ? "Google window closed." : twoFactorError(e));
+        err(e.code === "auth/wrong-password" || e.code === "auth/invalid-credential" ? "Incorrect password."
+          : e.code === "auth/popup-closed-by-user" ? "Google window closed." : linkError(e));
       }
     };
-    const startMfaStep = (e) => {
-      try { resolver = mfaResolver(e); } catch (x) { return err(twoFactorError(x)); }
-      pwStep.hidden = true; mfaStep.hidden = false;
-      const sel = $("reauth-factor");
-      sel.innerHTML = "";
-      resolver.hints.forEach((h, i) => { const o = document.createElement("option"); o.value = i; o.textContent = hintLabel(h); sel.appendChild(o); });
-      const sync = () => { verificationId = null; $("reauth-sms-btn").hidden = !isPhoneHint(resolver.hints[Number(sel.value)]); };
-      sel.onchange = sync; sync();
-      $("reauth-code").focus();
-    };
-
     $("reauth-pw-btn").onclick = () => handle(() => reauthWithPassword(user, $("reauth-pw").value));
     $("reauth-pw").onkeydown = (ev) => { if (ev.key === "Enter") $("reauth-pw-btn").click(); };
     $("reauth-google-btn").onclick = () => handle(() => reauthWithGoogle(user));
-    $("reauth-sms-btn").onclick = async () => {
-      err("");
-      try { verificationId = await sendReauthSms(resolver, resolver.hints[Number($("reauth-factor").value)], "recaptcha-container"); err(""); $("reauth-sub").textContent = "Code sent. Enter it below."; }
-      catch (e) { err(twoFactorError(e)); }
+    $("reauth-cancel").onclick = (ev) => {
+      ev.preventDefault(); cleanup();
+      reject(Object.assign(new Error("cancelled"), { code: "app/reauth-cancelled" }));
     };
-    $("reauth-code-btn").onclick = async () => {
-      const code = $("reauth-code").value.trim();
-      if (!/^\d{6}$/.test(code)) return err("Enter the 6-digit code.");
-      const hint = resolver.hints[Number($("reauth-factor").value)];
-      if (isPhoneHint(hint) && !verificationId) return err("Tap “Text me a code” first.");
-      try { await finishReauthMfa(resolver, hint, code, verificationId); done(); }
-      catch (e) { err(twoFactorError(e)); }
-    };
-    $("reauth-cancel").onclick = (ev) => { ev.preventDefault(); cancel(); };
   });
 }
-
-// Run a sensitive action with a fresh sign-in: re-auth up front (for 2FA enrollment,
-// whose session is tied to the sign-in) if the last sign-in is old, and again if Firebase still answers requires-recent-login.
-async function sensitive(op, upfront = false) {
-  if (upfront && !(await isRecent(user))) await reauthenticate();
+async function sensitive(op) {
   try { return await op(); }
   catch (err) {
     if (err && err.code === "auth/requires-recent-login") { await reauthenticate(); return op(); }
     throw err;
   }
-}
-
-async function guarded(fn, fmt) {
-  if (busy) return;
-  busy = true;
-  try { await fn(); } catch (err) { fail(err, fmt); } finally { busy = false; }
 }
 
 /* ------------------------- Google link / change / remove ------------------------- */
@@ -189,7 +181,7 @@ $("google-link").addEventListener("click", () => guarded(async () => {
   await user.reload();
   show("sec-info", "Google account linked.");
   render();
-}, linkError));
+}));
 
 $("google-remove").addEventListener("click", () => guarded(async () => {
   clear();
@@ -201,7 +193,7 @@ $("google-remove").addEventListener("click", () => guarded(async () => {
   await user.reload();
   show("sec-info", "Google account removed.");
   render();
-}, linkError));
+}));
 
 $("google-change").addEventListener("click", () => guarded(async () => {
   clear();
@@ -217,53 +209,73 @@ $("google-change").addEventListener("click", () => guarded(async () => {
     await user.reload();
     show("sec-info", `Google account changed to ${googleInfo(user)?.email || "your new account"}.`);
   } catch (err) {
-    // The old link is already gone; say so plainly.
     show("sec-error", `${linkError(err)} Your previous Google account was unlinked; use “Link Google account” to link one.`);
   }
   render();
-}, linkError));
+}));
 
-/* ------------------------- email verification ------------------------- */
-$("send-verify").addEventListener("click", async () => {
-  clear();
-  try {
-    await sendVerification(user);
-    show("sec-info", `Verification email sent to ${user.email}. Click the link, then press “I've verified, check again”.`);
-  } catch (err) { fail(err); }
-});
-$("recheck-verify").addEventListener("click", async () => {
-  clear();
-  await user.reload();
-  if (user.emailVerified) {
-    await user.getIdToken(true);
-    show("sec-info", "Email verified. You can now turn on two-factor.");
-  } else {
-    show("sec-error", "Still not verified. Check your inbox (and spam) for the link.");
-  }
-  render();
-});
-
-/* ------------------------- turning methods off ------------------------- */
-async function turnOff(f) {
-  clear();
-  if (!confirm(`Turn off ${isTotp(f) ? "authenticator app" : "text message"} two-factor?`)) return render();
-  await guarded(async () => {
-    await sensitive(() => unenroll(user, f));
-    await user.reload();
-    show("sec-info", "Two-factor method turned off.");
+/* ------------------------- confirm-with-code dialog (turning off) ------------------------- */
+function askForCode() {
+  return new Promise((resolve) => {
+    const dlg = $("code-dialog");
+    const sel = $("code-method");
+    const err = (m) => { $("code-error").textContent = m; $("code-error").hidden = !m; };
+    sel.innerHTML = "";
+    const add = (v, t) => { const o = document.createElement("option"); o.value = v; o.textContent = t; sel.appendChild(o); };
+    if (status.totp.enabled) add("totp", "Authenticator app");
+    if (status.sms.enabled) add("sms", `Text message to ${status.sms.phone}`);
+    add("recovery", "Recovery code");
+    const sync = () => { $("code-send").hidden = sel.value !== "sms"; $("code-input").value = ""; };
+    sel.onchange = sync; sync();
+    err("");
+    dlg.hidden = false;
+    $("code-input").focus();
+    const close = (v) => { dlg.hidden = true; err(""); resolve(v); };
+    $("code-send").onclick = async () => {
+      err("");
+      const r = await mfaApi(user, "/mfa/challenge/send");
+      if (!r.ok) return err(mfaMessage(r.data.error));
+      err(""); $("code-input").focus();
+    };
+    $("code-ok").onclick = () => {
+      const code = $("code-input").value.trim();
+      if (!code) return err("Enter the code.");
+      close({ method: sel.value, code });
+    };
+    $("code-input").onkeydown = (ev) => { if (ev.key === "Enter") $("code-ok").click(); };
+    $("code-cancel").onclick = (ev) => { ev.preventDefault(); close(null); };
   });
-  render();
+}
+
+async function turnOff(kind) {
+  clear();
+  const name = kind === "totp" ? "authenticator app" : "text message";
+  if (!confirm(`Turn off ${name} two-factor?`)) return render();
+  if (busy) return;
+  busy = true;
+  try {
+    const path = `/mfa/${kind}/disable`;
+    let r = await mfaApi(user, path, {});
+    if (!r.ok && r.data.error === "fresh_required") {
+      const c = await askForCode();
+      if (!c) { render(); return; }
+      r = await mfaApi(user, path, c);
+    }
+    if (!r.ok) return apiFail(r);
+    show("sec-info", `${name[0].toUpperCase() + name.slice(1)} two-factor is off.${r.data.enabled ? "" : " Your old recovery codes no longer work."}`);
+  } finally {
+    busy = false;
+    await refreshStatus();
+  }
 }
 
 function closeTotpSetup() {
-  totpSecret = null;
   $("totp-setup").hidden = true;
   $("totp-qr").innerHTML = "";
   $("totp-key").textContent = "";
   $("totp-code").value = "";
 }
 function closeSmsSetup() {
-  smsVerificationId = null;
   $("sms-setup").hidden = true;
   $("sms-verify-box").hidden = true;
   $("sms-code").value = "";
@@ -272,74 +284,80 @@ function closeSmsSetup() {
 /* ------------------------------- TOTP switch ------------------------------- */
 $("totp-toggle").addEventListener("change", async (e) => {
   clear();
-  const on = e.target.checked;
-  const enrolled = listFactors(user).filter(isTotp);
-  if (!on) {
-    if (enrolled.length) { return turnOff(enrolled[0]); }
+  if (!e.target.checked) {
+    if (status.totp.enabled) return turnOff("totp");
     closeTotpSetup(); return render();
   }
-  if (enrolled.length) return render();
-  await guarded(async () => {
-    try {
-      const { secret, qrUrl, key } = await sensitive(() => startTotpEnrollment(user), true);
-      totpSecret = secret;
-      const qr = window.qrcode(0, "M");
-      qr.addData(qrUrl);
-      qr.make();
-      $("totp-qr").innerHTML = qr.createSvgTag({ cellSize: 5, margin: 3, scalable: true });
-      $("totp-key").textContent = key;
-      $("totp-setup").hidden = false;
-      $("totp-code").focus();
-    } catch (err) { closeTotpSetup(); throw err; }
-  });
-  render();
+  if (status.totp.enabled || busy) return render();
+  busy = true;
+  try {
+    const r = await mfaApi(user, "/mfa/totp/setup");
+    if (!r.ok) { closeTotpSetup(); return apiFail(r); }
+    const qr = window.qrcode(0, "M");
+    qr.addData(r.data.otpauth);
+    qr.make();
+    $("totp-qr").innerHTML = qr.createSvgTag({ cellSize: 5, margin: 3, scalable: true });
+    $("totp-key").textContent = r.data.secret.replace(/(.{4})/g, "$1 ").trim();
+    $("totp-setup").hidden = false;
+    $("totp-code").focus();
+  } finally { busy = false; render(); }
 });
 $("totp-cancel").addEventListener("click", () => { clear(); closeTotpSetup(); render(); });
-$("totp-verify").addEventListener("click", () => guarded(async () => {
+$("totp-verify").addEventListener("click", async () => {
   clear();
-  const code = $("totp-code").value.trim();
+  const code = $("totp-code").value.replace(/\s/g, "");
   if (!/^\d{6}$/.test(code)) return show("sec-error", "Enter the 6-digit code from your app.");
-  if (!totpSecret) return show("sec-error", "Start again: flip the switch off and on.");
-  await sensitive(() => finishTotpEnrollment(user, totpSecret, code));
-  await user.reload();
-  closeTotpSetup();
-  show("sec-info", "Authenticator app is on. You'll be asked for a code when you sign in.");
-  render();
-}).then(render));
+  if (busy) return;
+  busy = true;
+  try {
+    const r = await mfaApi(user, "/mfa/totp/enable", { code });
+    if (!r.ok) return apiFail(r);
+    closeTotpSetup();
+    show("sec-info", "Authenticator app is on. You'll be asked for a code when you sign in.");
+    showRecoveryCodes(r.data.recoveryCodes);
+  } finally { busy = false; await refreshStatus(); }
+});
 
 /* ------------------------------- SMS switch ------------------------------- */
-$("sms-toggle").addEventListener("change", async (e) => {
+$("sms-toggle").addEventListener("change", (e) => {
   clear();
-  const on = e.target.checked;
-  const enrolled = listFactors(user).filter(isSms);
-  if (!on) {
-    if (enrolled.length) return turnOff(enrolled[0]);
+  if (!e.target.checked) {
+    if (status.sms.enabled) return turnOff("sms");
     closeSmsSetup(); return render();
   }
-  if (enrolled.length) return render();
+  if (status.sms.enabled) return render();
   $("sms-setup").hidden = false;
   if (!$("sms-phone").value && user.phoneNumber) $("sms-phone").value = user.phoneNumber;
   $("sms-phone").focus();
   render();
 });
 $("sms-cancel").addEventListener("click", () => { clear(); closeSmsSetup(); render(); });
-$("sms-send").addEventListener("click", () => guarded(async () => {
+$("sms-send").addEventListener("click", async () => {
   clear();
   const phone = normalizePhone($("sms-phone").value);
   if (!phone) return show("sec-error", "Enter your mobile number, e.g. +15551234567 (10-digit US numbers get +1 automatically).");
   $("sms-phone").value = phone;
-  smsVerificationId = await sensitive(() => startSmsEnrollment(user, phone, "recaptcha-container"), true);
-  $("sms-verify-box").hidden = false;
-  show("sec-info", `Code sent to ${phone}. Enter it below.`);
-  $("sms-code").focus();
-}));
-$("sms-verify").addEventListener("click", () => guarded(async () => {
+  if (busy) return;
+  busy = true;
+  try {
+    const r = await mfaApi(user, "/mfa/sms/send", { phone });
+    if (!r.ok) return apiFail(r);
+    $("sms-verify-box").hidden = false;
+    show("sec-info", `Code sent to ${r.data.phone}. Enter it below.`);
+    $("sms-code").focus();
+  } finally { busy = false; }
+});
+$("sms-verify").addEventListener("click", async () => {
   clear();
   const code = $("sms-code").value.trim();
   if (!/^\d{6}$/.test(code)) return show("sec-error", "Enter the 6-digit code.");
-  if (!smsVerificationId) return show("sec-error", "Tap “Text me a code” first.");
-  await sensitive(() => finishSmsEnrollment(user, smsVerificationId, code, "Phone"));
-  await user.reload();
-  closeSmsSetup();
-  show("sec-info", "Text-message two-factor is on.");
-}).then(render));
+  if (busy) return;
+  busy = true;
+  try {
+    const r = await mfaApi(user, "/mfa/sms/enable", { code });
+    if (!r.ok) return apiFail(r);
+    closeSmsSetup();
+    show("sec-info", "Text-message two-factor is on.");
+    showRecoveryCodes(r.data.recoveryCodes);
+  } finally { busy = false; await refreshStatus(); }
+});

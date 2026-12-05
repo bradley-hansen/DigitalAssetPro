@@ -1,6 +1,6 @@
 // Logic for signin.html and signup.html
-import { getResolver, factorLabel, isPhone, sendSignInSms, resolveSignIn, mfaError } from "./mfa.js?v=6";
-import { isConfigured, watchUser, signIn, resetPassword, friendlyError, signInWithGoogle, finishRedirectSignIn } from "./auth.js?v=6";
+import { isConfigured, watchUser, signIn, signOutUser, resetPassword, friendlyError, signInWithGoogle, finishRedirectSignIn } from "./auth.js?v=7";
+import { mfaApi, getStatus, mfaMessage } from "./twofa.js?v=7";
 
 const form = document.getElementById("auth-form");
 const mode = form.dataset.mode; // "signin" | "signup"
@@ -21,76 +21,111 @@ function setBusy(busy) {
 
 const googleBtn = document.getElementById("google-btn");
 
-/* ----------------------- two-factor sign-in step ----------------------- */
+/* ----------------------- two-factor code step (custom, dap-otp Worker) ----------------------- */
+const params = new URLSearchParams(location.search);
+const NEXT = (() => {
+  const n = params.get("next") || "dashboard.html";
+  return /^(dashboard|security)\.html(#[\w-]*)?$/.test(n) ? n : "dashboard.html";
+})();
+
 const mfaBox = document.createElement("div");
 mfaBox.id = "mfa-step";
 mfaBox.hidden = true;
 mfaBox.innerHTML = `
   <h2 class="mfa-title">Two-factor verification</h2>
-  <div class="field"><label for="mfa-factor">Verify with</label><select id="mfa-factor"></select></div>
+  <p class="sub" id="mfa-who"></p>
+  <div class="field"><label for="mfa-method">Verify with</label><select id="mfa-method"></select></div>
   <button id="mfa-send" class="btn-google" type="button" hidden>Text me a code</button>
-  <div class="field" style="margin-top:12px"><label for="mfa-code">6-digit code</label><input id="mfa-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" /></div>
-  <button id="mfa-verify" class="btn-primary" type="button">Verify &amp; sign in</button>
-  <div class="auth-links"><a id="mfa-cancel" href="signin.html">Cancel</a></div>
-  <div id="recaptcha-container"></div>`;
+  <div class="field" style="margin-top:12px"><label for="mfa-code" id="mfa-code-label">6-digit code</label><input id="mfa-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="12" autocapitalize="none" spellcheck="false" /></div>
+  <button id="mfa-verify" class="btn-primary" type="button">Verify &amp; continue</button>
+  <div class="auth-links"><a id="mfa-cancel" href="#">Cancel and sign out</a></div>`;
 form.after(mfaBox);
-
-let resolver = null, verificationId = null;
 const $m = (id) => document.getElementById(id);
-const currentHint = () => resolver.hints[Number($m("mfa-factor").value)];
+let mfaUser = null;
+let routing = false;
 
-function startMfa(err) {
-  try {
-    resolver = getResolver(err);
-  } catch (e) {
-    return show(errorBox, mfaError(e));
+function syncMethod() {
+  const m = $m("mfa-method").value;
+  $m("mfa-send").hidden = m !== "sms";
+  const code = $m("mfa-code");
+  code.value = "";
+  if (m === "recovery") {
+    $m("mfa-code-label").textContent = "Recovery code (like abcd-efgh)";
+    code.inputMode = "text"; code.autocomplete = "off";
+  } else {
+    $m("mfa-code-label").textContent = m === "sms" ? "6-digit code from the text" : "6-digit code from your authenticator app";
+    code.inputMode = "numeric"; code.autocomplete = "one-time-code";
   }
+}
+
+function showCodeStep(user, st) {
+  mfaUser = user;
   form.hidden = true;
   mfaBox.hidden = false;
-  const sel = $m("mfa-factor");
+  const sel = $m("mfa-method");
   sel.innerHTML = "";
-  resolver.hints.forEach((h, i) => {
-    const o = document.createElement("option");
-    o.value = String(i);
-    o.textContent = factorLabel(h);
-    sel.appendChild(o);
-  });
-  const sync = () => {
-    verificationId = null;
-    $m("mfa-send").hidden = !isPhone(currentHint());
-  };
-  sel.onchange = sync;
-  sync();
-  show(infoBox, "Enter the code from your authenticator app or text message.");
+  const add = (v, t) => { const o = document.createElement("option"); o.value = v; o.textContent = t; sel.appendChild(o); };
+  if (st.totp && st.totp.enabled) add("totp", "Authenticator app");
+  if (st.sms && st.sms.enabled) add("sms", `Text message to ${st.sms.phone || "your phone"}`);
+  add("recovery", `Recovery code (${st.recoveryLeft || 0} left)`);
+  sel.onchange = syncMethod;
+  syncMethod();
+  $m("mfa-who").textContent = `Signed in as ${user.email || "your account"}. Enter your second factor to continue.`;
+  show(infoBox, "");
   $m("mfa-code").focus();
+}
+
+// After any Firebase sign-in: ask for the second factor if the account has 2FA on.
+async function afterSignIn(user) {
+  if (!user || routing) return;
+  routing = true;
+  const r = await getStatus(user);
+  if (!r.ok) {
+    routing = false;
+    if (r.data.error === "unauthorized") { await signOutUser().catch(() => {}); return show(errorBox, mfaMessage("unauthorized")); }
+    return show(errorBox, "Couldn't check two-factor status: " + mfaMessage(r.data.error) + " Reload to try again.");
+  }
+  if (!r.data.enabled || (r.data.session && r.data.session.valid)) {
+    window.location.replace(NEXT);
+    return;
+  }
+  showCodeStep(user, r.data);
 }
 
 $m("mfa-send").addEventListener("click", async () => {
   show(errorBox, "");
-  try {
-    verificationId = await sendSignInSms(resolver, currentHint(), "recaptcha-container");
-    show(infoBox, "Code sent. Enter it below.");
-  } catch (err) {
-    show(errorBox, mfaError(err));
-  }
+  const btn = $m("mfa-send");
+  btn.disabled = true;
+  const r = await mfaApi(mfaUser, "/mfa/challenge/send");
+  btn.disabled = false;
+  if (!r.ok) return show(errorBox, mfaMessage(r.data.error));
+  show(infoBox, `Code sent to ${r.data.phone || "your phone"}.`);
+  $m("mfa-code").focus();
 });
 
 $m("mfa-verify").addEventListener("click", async () => {
   show(errorBox, "");
+  const method = $m("mfa-method").value;
   const code = $m("mfa-code").value.trim();
-  if (!/^\d{6}$/.test(code)) return show(errorBox, "Enter the 6-digit code.");
-  const hint = currentHint();
-  if (isPhone(hint) && !verificationId) return show(errorBox, "Tap “Text me a code” first.");
-  try {
-    await resolveSignIn(resolver, hint, code, verificationId);
-    window.location.replace("dashboard.html");
-  } catch (err) {
-    show(errorBox, mfaError(err));
-  }
+  if (method !== "recovery" && !/^\d{6}$/.test(code)) return show(errorBox, "Enter the 6-digit code.");
+  if (method === "recovery" && code.replace(/[^a-z0-9]/gi, "").length !== 8) return show(errorBox, "Enter one of your 8-character recovery codes.");
+  const btn = $m("mfa-verify");
+  btn.disabled = true;
+  const r = await mfaApi(mfaUser, "/mfa/verify", { method, code });
+  btn.disabled = false;
+  if (!r.ok) return show(errorBox, mfaMessage(r.data.error));
+  if (method === "recovery") show(infoBox, `Recovery code used. ${r.data.recoveryLeft} left.`);
+  window.location.replace(NEXT);
+});
+$m("mfa-code").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); $m("mfa-verify").click(); } });
+
+$m("mfa-cancel").addEventListener("click", async (e) => {
+  e.preventDefault();
+  await signOutUser().catch(() => {});
+  window.location.replace("signin.html");
 });
 
 function handleAuthError(err) {
-  if (err && err.code === "auth/multi-factor-auth-required") return startMfa(err);
   let msg = friendlyError(err);
   if (msg.startsWith("Something went wrong")) msg += ` (${(err && (err.code || err.message)) || "unknown"})`;
   show(errorBox, msg);
@@ -104,7 +139,7 @@ if (!isConfigured) {
 
 // Finish a Google sign-in that fell back to redirect.
 finishRedirectSignIn()
-  .then((user) => { if (user) window.location.replace("dashboard.html"); })
+  .then((user) => { if (user) afterSignIn(user); })
   .catch(handleAuthError);
 
 if (googleBtn) {
@@ -114,7 +149,7 @@ if (googleBtn) {
     googleBtn.disabled = true;
     try {
       const user = await signInWithGoogle();
-      if (user) window.location.replace("dashboard.html");
+      if (user) await afterSignIn(user);
     } catch (err) {
       handleAuthError(err);
       googleBtn.disabled = false;
@@ -122,9 +157,9 @@ if (googleBtn) {
   });
 }
 
-// Already signed in? Go straight to the dashboard.
+// Already signed in? Ask for the second factor if needed, then continue.
 watchUser((user) => {
-  if (user) window.location.replace("dashboard.html");
+  if (user) afterSignIn(user);
 });
 
 // Sign-in form only. Sign-up is handled by signup.js (server-verified email + phone).
@@ -139,8 +174,9 @@ if (mode === "signin") form.addEventListener("submit", async (e) => {
 
   setBusy(true);
   try {
-    await signIn(email, password);
-    window.location.replace("dashboard.html");
+    const user = await signIn(email, password);
+    await afterSignIn(user);
+    setBusy(false);
   } catch (err) {
     handleAuthError(err);
     setBusy(false);

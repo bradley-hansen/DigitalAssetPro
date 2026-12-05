@@ -14,7 +14,7 @@ import {
   signInWithRedirect,
   getRedirectResult,
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
-import { firebaseConfig, isConfigured } from "./firebase-config.js?v=6";
+import { firebaseConfig, isConfigured } from "./firebase-config.js?v=7";
 
 export { isConfigured };
 
@@ -83,6 +83,8 @@ export async function finishRedirectSignIn() {
 }
 
 export function signOutUser() {
+  // Drop any custom 2FA session tokens (see twofa.js) with the Firebase session.
+  try { Object.keys(sessionStorage).filter((k) => k.startsWith("dap_mfa:")).forEach((k) => sessionStorage.removeItem(k)); } catch (_) {}
   return signOut(requireAuth());
 }
 

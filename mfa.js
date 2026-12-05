@@ -9,7 +9,7 @@ import {
   RecaptchaVerifier,
   sendEmailVerification,
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
-import { getAuthInstance, friendlyError } from "./auth.js?v=6";
+import { getAuthInstance, friendlyError } from "./auth.js?v=7";
 
 export const MFA_UPGRADE_MSG = "Two-factor isn't enabled for this project yet. It needs the Identity Platform upgrade (Blaze plan) in Firebase console → Authentication → Settings, then SMS / authenticator MFA turned on.";
 

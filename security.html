@@ -64,24 +64,15 @@
         </div>
       </section>
 
-      <!-- Email verification (required before enrolling 2FA) -->
-      <section class="card sec-card" id="verify-card" hidden>
-        <h2>Verify your email</h2>
-        <p class="sub">Two-factor enrollment requires a verified email address.</p>
-        <div class="sec-actions">
-          <button id="send-verify" class="btn-primary" type="button">Send verification email</button>
-          <button id="recheck-verify" class="btn-google" type="button">I've verified, check again</button>
-        </div>
-      </section>
-
-      <!-- 2FA switches -->
-      <section class="card sec-card">
+      <!-- 2FA switches (custom 2FA on the dap-otp Worker) -->
+      <section class="card sec-card" id="twofa">
         <h2>Two-factor authentication (2FA)</h2>
-        <p class="sub">Turn on one or both. You'll be asked for a code after your password (or Google sign-in).</p>
+        <p class="sub">Turn on one or both. After your password (or Google sign-in) you'll be asked for a code before the dashboard opens.</p>
+        <div id="twofa-loading" class="sub">Loading your 2FA settings…</div>
 
-        <div class="switch-row mfa-gated">
+        <div class="switch-row">
           <div class="switch-text"><b>Text message (SMS)</b><span id="sms-status" class="muted-s">Off</span></div>
-          <label class="tgl"><input id="sms-toggle" type="checkbox" role="switch" aria-label="Text message two-factor" /><span class="slider"></span></label>
+          <label class="tgl"><input id="sms-toggle" type="checkbox" role="switch" aria-label="Text message two-factor" disabled /><span class="slider"></span></label>
         </div>
         <div id="sms-setup" class="setup" hidden>
           <div class="field"><label for="sms-phone">Mobile number</label><input id="sms-phone" type="tel" autocomplete="tel" placeholder="+15551234567" /></div>
@@ -92,9 +83,9 @@
           </div>
         </div>
 
-        <div class="switch-row mfa-gated">
+        <div class="switch-row">
           <div class="switch-text"><b>Authenticator app (Google Authenticator)</b><span id="totp-status" class="muted-s">Off</span></div>
-          <label class="tgl"><input id="totp-toggle" type="checkbox" role="switch" aria-label="Authenticator app two-factor" /><span class="slider"></span></label>
+          <label class="tgl"><input id="totp-toggle" type="checkbox" role="switch" aria-label="Authenticator app two-factor" disabled /><span class="slider"></span></label>
         </div>
         <div id="totp-setup" class="setup" hidden>
           <p class="sub">1. Open Google Authenticator (or Authy, 1Password…) and scan this QR code, or type the key in by hand.</p>
@@ -106,32 +97,44 @@
 
         <h3 class="sec-sub">Active methods</h3>
         <ul id="factor-list" class="factor-list"></ul>
+        <p class="sub" id="recovery-left" hidden></p>
       </section>
 
-      <!-- Re-authentication dialog -->
+      <!-- Recovery codes, shown once -->
+      <section class="card sec-card" id="recovery-card" hidden>
+        <h2>Save your recovery codes</h2>
+        <p class="sub">Each code works once if you lose your phone. <b>They won't be shown again.</b> Store them in your password manager or print them.</p>
+        <ul id="recovery-list" class="recovery-list"></ul>
+        <div class="sec-actions"><button id="recovery-copy" class="btn-google" type="button">Copy codes</button><button id="recovery-done" class="btn-primary" type="button">I've saved them</button></div>
+      </section>
+
+      <!-- Re-authentication dialog (Firebase recent-login, for Google link/unlink) -->
       <div id="reauth-dialog" class="overlay" hidden role="dialog" aria-modal="true" aria-labelledby="reauth-title"><div class="dlg">
         <div id="reauth-form">
           <h2 class="mfa-title" id="reauth-title">Confirm it's you</h2>
           <p class="sub" id="reauth-sub">For security, confirm your sign-in before making this change.</p>
-          <div id="reauth-pw-step">
-            <div class="field" id="reauth-pw-field"><label for="reauth-pw">Password</label><input id="reauth-pw" type="password" autocomplete="current-password" /></div>
-            <button id="reauth-pw-btn" class="btn-primary" type="button">Confirm</button>
-            <button id="reauth-google-btn" class="btn-google" type="button" style="margin-top:10px" hidden>Confirm with Google</button>
-          </div>
-          <div id="reauth-mfa-step" hidden>
-            <div class="field"><label for="reauth-factor">Verify with</label><select id="reauth-factor"></select></div>
-            <button id="reauth-sms-btn" class="btn-google" type="button" hidden>Text me a code</button>
-            <div class="field" style="margin-top:12px"><label for="reauth-code">6-digit code</label><input id="reauth-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" /></div>
-            <button id="reauth-code-btn" class="btn-primary" type="button">Verify</button>
-          </div>
+          <div class="field" id="reauth-pw-field"><label for="reauth-pw">Password</label><input id="reauth-pw" type="password" autocomplete="current-password" /></div>
+          <button id="reauth-pw-btn" class="btn-primary" type="button">Confirm</button>
+          <button id="reauth-google-btn" class="btn-google" type="button" style="margin-top:10px" hidden>Confirm with Google</button>
           <div id="reauth-error" class="alert error" role="alert" hidden style="margin-top:12px"></div>
           <div class="auth-links"><a id="reauth-cancel" href="#">Cancel</a></div>
-        </div></div>
-      </div>
-      <div id="recaptcha-container"></div>
+        </div>
+      </div></div>
+
+      <!-- Code confirmation dialog (turning a 2FA method off) -->
+      <div id="code-dialog" class="overlay" hidden role="dialog" aria-modal="true" aria-labelledby="code-title"><div class="dlg">
+        <h2 class="mfa-title" id="code-title">Confirm with a code</h2>
+        <p class="sub">To turn off a 2FA method, enter a current code.</p>
+        <div class="field"><label for="code-method">Code from</label><select id="code-method"></select></div>
+        <button id="code-send" class="btn-google" type="button" hidden>Text me a code</button>
+        <div class="field" style="margin-top:12px"><label for="code-input">Code</label><input id="code-input" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="12" autocapitalize="none" spellcheck="false" /></div>
+        <button id="code-ok" class="btn-primary" type="button">Confirm</button>
+        <div id="code-error" class="alert error" role="alert" hidden style="margin-top:12px"></div>
+        <div class="auth-links"><a id="code-cancel" href="#">Cancel</a></div>
+      </div></div>
     </main>
   </div>
 
-  <script type="module" src="security.js?v=6"></script>
+  <script type="module" src="security.js?v=7"></script>
 </body>
 </html>

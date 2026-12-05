@@ -1,0 +1,316 @@
+// Custom two-factor authentication for DigitalAssetPro (runs on the dap-otp Worker).
+// Firebase stays on the free Spark plan; this layer runs AFTER Firebase sign-in.
+//
+// Every endpoint needs  Authorization: Bearer <Firebase ID token>.
+// A verified 2FA session is sent back as  X-DAP-MFA: <token>  (HMAC, ~12h, bound to uid).
+//
+//   GET/POST /mfa/status                      -> {enabled, sms:{enabled,phone}, totp:{enabled}, recoveryLeft, session}
+//   POST /mfa/totp/setup                      -> {otpauth, secret}   (pending 10 min until verified)
+//   POST /mfa/totp/enable   {code}            -> {ok, token, recoveryCodes?}
+//   POST /mfa/totp/disable  {code?}           (fresh code or an MFA session < 15 min old)
+//   POST /mfa/sms/send      {phone?}          -> texts a code (defaults to the account's phone)
+//   POST /mfa/sms/enable    {code}            -> {ok, token, recoveryCodes?}
+//   POST /mfa/sms/disable   {code?}
+//   POST /mfa/challenge/send                  -> texts a sign-in code to the enrolled phone
+//   POST /mfa/verify        {method: "sms"|"totp"|"recovery", code} -> {ok, token, exp}
+//
+// KV: mfa:<uid> (settings; TOTP secret AES-GCM encrypted), mfa:tp:<uid> (pending TOTP),
+//     mfa:sp:<uid> (pending SMS phone), mfa:last:<uid> (last TOTP step, anti-replay), rl:* (rate limits).
+
+const SESSION_TTL = 12 * 3600;
+const FRESH_SEC = 15 * 60;
+const PENDING_TTL = 600;
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+/* ------------------------------ encoding ------------------------------ */
+const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+export function base32Encode(bytes) {
+  let bits = 0, value = 0, out = "";
+  for (const b of bytes) {
+    value = (value << 8) | b; bits += 8;
+    while (bits >= 5) { out += B32[(value >>> (bits - 5)) & 31]; bits -= 5; }
+  }
+  if (bits > 0) out += B32[(value << (5 - bits)) & 31];
+  return out;
+}
+export function base32Decode(s) {
+  const clean = String(s).toUpperCase().replace(/[^A-Z2-7]/g, "");
+  let bits = 0, value = 0; const out = [];
+  for (const c of clean) {
+    value = (value << 5) | B32.indexOf(c); bits += 5;
+    if (bits >= 8) { out.push((value >>> (bits - 8)) & 255); bits -= 8; }
+  }
+  return new Uint8Array(out);
+}
+const b64u = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+function b64uDec(s) {
+  s = s.replace(/-/g, "+").replace(/_/g, "/"); while (s.length % 4) s += "=";
+  return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+}
+const rand = (n) => crypto.getRandomValues(new Uint8Array(n));
+
+/* ------------------------------ TOTP (RFC 6238, SHA-1, 6 digits, 30 s) ------------------------------ */
+export async function hotp(secretBytes, counter) {
+  const key = await crypto.subtle.importKey("raw", secretBytes, { name: "HMAC", hash: "SHA-1" }, false, ["sign"]);
+  const msg = new Uint8Array(8);
+  let c = counter;
+  for (let i = 7; i >= 0; i--) { msg[i] = c & 255; c = Math.floor(c / 256); }
+  const h = new Uint8Array(await crypto.subtle.sign("HMAC", key, msg));
+  const o = h[h.length - 1] & 15;
+  const bin = ((h[o] & 127) << 24) | (h[o + 1] << 16) | (h[o + 2] << 8) | h[o + 3];
+  return String(bin % 1000000).padStart(6, "0");
+}
+// Returns the matching time step (for replay protection) or -1.
+export async function totpMatch(secretBytes, code, nowMs = Date.now(), window = 1) {
+  if (!/^\d{6}$/.test(code)) return -1;
+  const step = Math.floor(nowMs / 1000 / 30);
+  for (let d = -window; d <= window; d++) {
+    if (timingSafeEq(await hotp(secretBytes, step + d), code)) return step + d;
+  }
+  return -1;
+}
+function timingSafeEq(a, b) {
+  if (a.length !== b.length) return false;
+  let r = 0; for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return r === 0;
+}
+
+/* ------------------------------ keys ------------------------------ */
+// Master key name + value: a dedicated DAP_MFA_KEY secret if present, else DAP_OTP_PEPPER, else DAP_SYNC_TOKEN.
+function masterKeys(env) {
+  const out = {};
+  if (env.DAP_MFA_KEY) out.mfa = env.DAP_MFA_KEY;
+  if (env.DAP_OTP_PEPPER) out.pep = env.DAP_OTP_PEPPER;
+  if (env.DAP_SYNC_TOKEN) out.sync = env.DAP_SYNC_TOKEN;
+  return out;
+}
+function primaryKeyName(env) {
+  const k = masterKeys(env);
+  return k.mfa ? "mfa" : k.pep ? "pep" : k.sync ? "sync" : null;
+}
+async function derive(env, name, info, usage) {
+  const master = masterKeys(env)[name];
+  if (!master) throw new Error("mfa_key_missing");
+  const base = await crypto.subtle.importKey("raw", enc.encode(master), "HKDF", false, ["deriveKey"]);
+  const alg = usage === "aes" ? { name: "AES-GCM", length: 256 } : { name: "HMAC", hash: "SHA-256", length: 256 };
+  return crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: enc.encode("dap-mfa-v1"), info: enc.encode(info) },
+    base, alg, false, usage === "aes" ? ["encrypt", "decrypt"] : ["sign", "verify"],
+  );
+}
+export async function encryptSecret(env, uid, plain) {
+  const k = primaryKeyName(env);
+  if (!k) throw new Error("mfa_key_missing");
+  const key = await derive(env, k, "totp-secret", "aes");
+  const iv = rand(12);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: enc.encode(uid) }, key, enc.encode(plain)));
+  return { k, iv: b64u(iv), ct: b64u(ct) };
+}
+export async function decryptSecret(env, uid, box) {
+  const key = await derive(env, box.k, "totp-secret", "aes");
+  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: b64uDec(box.iv), additionalData: enc.encode(uid) }, key, b64uDec(box.ct));
+  return dec.decode(pt);
+}
+
+/* ------------------------------ MFA session token ------------------------------ */
+// token = b64u(JSON{v,uid,iat,exp,k}) + "." + b64u(HMAC)
+export async function signSession(env, uid, nowSec = Math.floor(Date.now() / 1000)) {
+  const k = primaryKeyName(env);
+  if (!k) throw new Error("mfa_key_missing");
+  const body = b64u(enc.encode(JSON.stringify({ v: 1, uid, iat: nowSec, exp: nowSec + SESSION_TTL, k })));
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", await derive(env, k, "mfa-session", "hmac"), enc.encode(body)));
+  return { token: `${body}.${b64u(sig)}`, exp: nowSec + SESSION_TTL };
+}
+export async function readSession(env, uid, token, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!token || typeof token !== "string" || token.length > 600) return null;
+  const [body, sig] = token.split(".");
+  if (!body || !sig) return null;
+  let p;
+  try { p = JSON.parse(dec.decode(b64uDec(body))); } catch { return null; }
+  if (!p || p.v !== 1 || p.uid !== uid || typeof p.exp !== "number" || p.exp < nowSec || !masterKeys(env)[p.k]) return null;
+  let ok = false;
+  try { ok = await crypto.subtle.verify("HMAC", await derive(env, p.k, "mfa-session", "hmac"), b64uDec(sig), enc.encode(body)); } catch { return null; }
+  return ok ? p : null;
+}
+
+/* ------------------------------ handler ------------------------------ */
+export function createMfa(deps) {
+  const { json, verifyIdToken, rateLimit, sha256, pepper, twilioSend, twilioCheck } = deps;
+
+  const load = async (env, uid) => JSON.parse((await env.OTP_KV.get("mfa:" + uid)) || "null") || {};
+  const save = (env, uid, s) => env.OTP_KV.put("mfa:" + uid, JSON.stringify(s));
+  const anyOn = (s) => !!((s.sms && s.sms.enabled) || (s.totp && s.totp.enabled));
+  const mask = (p) => (p ? "••• " + String(p).slice(-4) : "");
+  const mfaHeader = (req) => req.headers.get("X-DAP-MFA") || "";
+
+  async function recoveryHash(env, uid, code) {
+    return sha256(`${await pepper(env)}|rc|${uid}|${String(code).toLowerCase().replace(/[^a-z0-9]/g, "")}`);
+  }
+  async function newRecoveryCodes(env, uid) {
+    const codes = [];
+    for (let i = 0; i < 8; i++) {
+      const raw = base32Encode(rand(5)).toLowerCase().slice(0, 8);
+      codes.push(raw.slice(0, 4) + "-" + raw.slice(4));
+    }
+    const hashes = await Promise.all(codes.map((c) => recoveryHash(env, uid, c)));
+    return { codes, hashes };
+  }
+
+  // Check a code against an enrolled factor. Returns true/false; consumes recovery codes and TOTP steps.
+  async function checkCode(env, uid, s, method, code) {
+    code = String(code || "").trim();
+    if (method === "totp") {
+      if (!(s.totp && s.totp.enabled)) return false;
+      const secret = base32Decode(await decryptSecret(env, uid, s.totp.box));
+      const step = await totpMatch(secret, code.replace(/\s/g, ""));
+      if (step < 0) return false;
+      const last = parseInt((await env.OTP_KV.get("mfa:last:" + uid)) || "-1", 10);
+      if (step <= last) return false; // replay
+      await env.OTP_KV.put("mfa:last:" + uid, String(step), { expirationTtl: 300 });
+      return true;
+    }
+    if (method === "sms") {
+      if (!(s.sms && s.sms.enabled) || !/^\d{4,10}$/.test(code)) return false;
+      return twilioCheck(env, s.sms.phone, code);
+    }
+    if (method === "recovery") {
+      const h = await recoveryHash(env, uid, code);
+      const list = s.recovery || [];
+      const i = list.indexOf(h);
+      if (i < 0) return false;
+      list.splice(i, 1);
+      s.recovery = list;
+      await save(env, uid, s);
+      return true;
+    }
+    return false;
+  }
+
+  async function finishEnable(env, uid, s, cors) {
+    let recoveryCodes;
+    if (!s.recovery || !s.recovery.length) {
+      const r = await newRecoveryCodes(env, uid);
+      s.recovery = r.hashes;
+      recoveryCodes = r.codes;
+    }
+    await save(env, uid, s);
+    const sess = await signSession(env, uid);
+    return json({ ok: true, ...sess, recoveryCodes }, 200, cors);
+  }
+
+  async function handle(request, path, env, cors) {
+    let claims;
+    try { claims = await verifyIdToken(request, env); } catch { return json({ error: "unauthorized" }, 401, cors); }
+    const uid = claims.sub;
+    let body = {};
+    if (request.method === "POST") { try { body = await request.json(); } catch { body = {}; } }
+    const s = await load(env, uid);
+    const session = await readSession(env, uid, mfaHeader(request));
+    const fresh = session && Math.floor(Date.now() / 1000) - session.iat <= FRESH_SEC;
+    // Changing factors while 2FA is on needs a valid 2FA session.
+    const needSession = () => anyOn(s) && !session;
+
+    switch (path) {
+      case "/mfa/status":
+        return json({
+          enabled: anyOn(s),
+          sms: { enabled: !!(s.sms && s.sms.enabled), phone: mask(s.sms && s.sms.phone) },
+          totp: { enabled: !!(s.totp && s.totp.enabled) },
+          recoveryLeft: (s.recovery || []).length,
+          session: session ? { valid: true, exp: session.exp, fresh: !!fresh } : { valid: false },
+          defaultPhone: mask(claims.phone_number || ""),
+        }, 200, cors);
+
+      case "/mfa/totp/setup": {
+        if (needSession()) return json({ error: "mfa_required" }, 401, cors);
+        if (s.totp && s.totp.enabled) return json({ error: "already_enabled" }, 409, cors);
+        if (!(await rateLimit(env, "mfa-setup:" + uid, 10, 3600))) return json({ error: "rate_limited" }, 429, cors);
+        const secret = base32Encode(rand(20));
+        await env.OTP_KV.put("mfa:tp:" + uid, JSON.stringify(await encryptSecret(env, uid, secret)), { expirationTtl: PENDING_TTL });
+        const label = encodeURIComponent(`DigitalAssetPro:${claims.email || uid}`);
+        const otpauth = `otpauth://totp/${label}?secret=${secret}&issuer=DigitalAssetPro&algorithm=SHA1&digits=6&period=30`;
+        return json({ otpauth, secret }, 200, cors);
+      }
+      case "/mfa/totp/enable": {
+        if (needSession()) return json({ error: "mfa_required" }, 401, cors);
+        if (!(await rateLimit(env, "mfa-try:" + uid, 10, 900))) return json({ error: "too_many_attempts" }, 429, cors);
+        const raw = await env.OTP_KV.get("mfa:tp:" + uid);
+        if (!raw) return json({ error: "setup_expired" }, 400, cors);
+        const box = JSON.parse(raw);
+        const secret = base32Decode(await decryptSecret(env, uid, box));
+        const step = await totpMatch(secret, String(body.code || "").replace(/\s/g, ""));
+        if (step < 0) return json({ error: "invalid_code" }, 400, cors);
+        await env.OTP_KV.put("mfa:last:" + uid, String(step), { expirationTtl: 300 });
+        await env.OTP_KV.delete("mfa:tp:" + uid);
+        s.totp = { enabled: true, box, since: new Date().toISOString() };
+        return finishEnable(env, uid, s, cors);
+      }
+      case "/mfa/sms/send": {
+        if (needSession()) return json({ error: "mfa_required" }, 401, cors);
+        if (s.sms && s.sms.enabled) return json({ error: "already_enabled" }, 409, cors);
+        const phone = String(body.phone || claims.phone_number || "").replace(/[\s().-]/g, "");
+        const p = /^\d{10}$/.test(phone) ? "+1" + phone : phone;
+        if (!/^\+[1-9]\d{7,14}$/.test(p)) return json({ error: "invalid_phone" }, 400, cors);
+        if (!(await rateLimit(env, "mfa-sms:" + uid, 5, 3600))) return json({ error: "rate_limited" }, 429, cors);
+        const r = await twilioSend(env, p);
+        if (!r.ok) return json({ error: r.error }, r.status, cors);
+        await env.OTP_KV.put("mfa:sp:" + uid, p, { expirationTtl: PENDING_TTL });
+        return json({ ok: true, phone: mask(p) }, 200, cors);
+      }
+      case "/mfa/sms/enable": {
+        if (needSession()) return json({ error: "mfa_required" }, 401, cors);
+        if (!(await rateLimit(env, "mfa-try:" + uid, 10, 900))) return json({ error: "too_many_attempts" }, 429, cors);
+        const phone = await env.OTP_KV.get("mfa:sp:" + uid);
+        if (!phone) return json({ error: "setup_expired" }, 400, cors);
+        const code = String(body.code || "").trim();
+        if (!/^\d{4,10}$/.test(code) || !(await twilioCheck(env, phone, code))) return json({ error: "invalid_code" }, 400, cors);
+        await env.OTP_KV.delete("mfa:sp:" + uid);
+        s.sms = { enabled: true, phone, since: new Date().toISOString() };
+        return finishEnable(env, uid, s, cors);
+      }
+      case "/mfa/totp/disable":
+      case "/mfa/sms/disable": {
+        const which = path.includes("totp") ? "totp" : "sms";
+        if (!(s[which] && s[which].enabled)) return json({ ok: true, enabled: anyOn(s) }, 200, cors);
+        if (!fresh) {
+          if (!body.code) return json({ error: "fresh_required" }, 401, cors);
+          if (!(await rateLimit(env, "mfa-try:" + uid, 10, 900))) return json({ error: "too_many_attempts" }, 429, cors);
+          const method = body.method || which;
+          if (!(await checkCode(env, uid, s, method, body.code))) return json({ error: "invalid_code" }, 400, cors);
+        }
+        delete s[which];
+        if (!anyOn(s)) delete s.recovery;
+        await save(env, uid, s);
+        return json({ ok: true, enabled: anyOn(s) }, 200, cors);
+      }
+      case "/mfa/challenge/send": {
+        if (!(s.sms && s.sms.enabled)) return json({ error: "sms_not_enabled" }, 400, cors);
+        if (!(await rateLimit(env, "mfa-sms:" + uid, 5, 3600))) return json({ error: "rate_limited" }, 429, cors);
+        const r = await twilioSend(env, s.sms.phone);
+        if (!r.ok) return json({ error: r.error }, r.status, cors);
+        return json({ ok: true, phone: mask(s.sms.phone) }, 200, cors);
+      }
+      case "/mfa/verify": {
+        if (!anyOn(s)) return json({ error: "mfa_not_enabled" }, 400, cors);
+        if (!(await rateLimit(env, "mfa-try:" + uid, 10, 900))) return json({ error: "too_many_attempts" }, 429, cors);
+        const method = String(body.method || "");
+        if (!(await checkCode(env, uid, s, method, body.code))) return json({ error: "invalid_code" }, 400, cors);
+        const sess = await signSession(env, uid);
+        return json({ ok: true, ...sess, recoveryLeft: (s.recovery || []).length }, 200, cors);
+      }
+      default:
+        return json({ error: "not_found" }, 404, cors);
+    }
+  }
+
+  // Server-side enforcement for other APIs: returns null if OK, or an error Response.
+  async function guard(request, env, uid, cors) {
+    const s = await load(env, uid);
+    if (!anyOn(s)) return null;
+    if (await readSession(env, uid, mfaHeader(request))) return null;
+    return json({ error: "mfa_required" }, 401, cors);
+  }
+
+  return { handle, guard };
+}

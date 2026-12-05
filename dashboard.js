@@ -1,6 +1,7 @@
 // AI Invest dashboard. Protected: signed-out visitors are sent to signin.html.
 // ALL market data below is clearly-labeled SAMPLE data. No brokerage is connected.
-import { watchUser, signOutUser } from "./auth.js?v=6";
+import { watchUser, signOutUser } from "./auth.js?v=7";
+import { requireSecondFactor, getMfaToken } from "./twofa.js?v=7";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -9,10 +10,17 @@ const $ = (id) => document.getElementById(id);
 
 /* ------------------------------ auth gate ------------------------------ */
 let started = false;
-watchUser((user) => {
+watchUser(async (user) => {
   if (!user) {
     // Not signed in (or Firebase not configured yet): go to sign-in.
     window.location.replace("signin.html");
+    return;
+  }
+  // Custom 2FA gate: if 2FA is on and this tab has no verified 2FA session, go to the code step.
+  try {
+    if (!(await requireSecondFactor(user, "dashboard.html"))) return;
+  } catch (err) {
+    $("loading").textContent = "Couldn't check your two-factor status (" + (err.code || "network") + "). Reload the page to try again.";
     return;
   }
   currentUser = user;
@@ -232,7 +240,14 @@ async function loadBalance() {
   if (!currentUser || !currentUser.getIdToken) return showNotSynced("Not synced yet");
   try {
     const token = await currentUser.getIdToken();
-    const r = await fetch(API + "/rh/balance", { headers: { Authorization: "Bearer " + token } });
+    const headers = { Authorization: "Bearer " + token };
+    const mfaTok = getMfaToken(currentUser.uid);
+    if (mfaTok) headers["X-DAP-MFA"] = mfaTok;
+    const r = await fetch(API + "/rh/balance", { headers });
+    if (r.status === 401) {
+      const e = await r.json().catch(() => ({}));
+      if (e.error === "mfa_required") { window.location.replace("signin.html?mfa=1&next=dashboard.html"); return; }
+    }
     if (r.status === 404 || r.status === 401 || r.status === 403) return showNotSynced("Not synced yet");
     if (!r.ok) return showNotSynced("Couldn't load your Robinhood balance.");
     const data = await r.json();

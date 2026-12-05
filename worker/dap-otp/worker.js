@@ -17,7 +17,12 @@
 //
 // Robinhood snapshot (MCP account only):
 //   POST /rh/snapshot   Authorization: Bearer DAP_SYNC_TOKEN  {total, buyingPower, holdings, asOf}
-//   GET  /rh/balance    Authorization: Bearer <Firebase ID token>; allowlisted owners only
+//   GET  /rh/balance    Authorization: Bearer <Firebase ID token>; allowlisted owners only;
+//                       plus X-DAP-MFA: <2FA session token> when the user has 2FA on
+//
+// Custom 2FA (SMS via Twilio Verify + TOTP): see mfa.js for the /mfa/* endpoints.
+
+import { createMfa } from "./mfa.js";
 
 const ALLOWED_ORIGINS = ["https://digitalassetpro.io", "https://www.digitalassetpro.io"];
 const OTP_TTL = 600;          // 10 minutes
@@ -31,7 +36,14 @@ export default {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/health") {
-      return json({ ok: true, phone: !!(env.DAP_TWILIO_ACCOUNT_SID && env.DAP_TWILIO_AUTH_TOKEN), email: !!env.DAP_RESEND_API_KEY, admin: !!env.DAP_FIREBASE_SERVICE_ACCOUNT, snapshot: !!env.DAP_SYNC_TOKEN }, 200, cors);
+      return json({ ok: true, phone: !!(env.DAP_TWILIO_ACCOUNT_SID && env.DAP_TWILIO_AUTH_TOKEN), email: !!env.DAP_RESEND_API_KEY, admin: !!env.DAP_FIREBASE_SERVICE_ACCOUNT, snapshot: !!env.DAP_SYNC_TOKEN, mfa: !!(env.DAP_MFA_KEY || env.DAP_OTP_PEPPER || env.DAP_SYNC_TOKEN), mfaKey: env.DAP_MFA_KEY ? "dedicated" : env.DAP_OTP_PEPPER ? "pepper" : env.DAP_SYNC_TOKEN ? "sync" : "none" }, 200, cors);
+    }
+
+    if (url.pathname.startsWith("/mfa/")) {
+      if (!ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
+      if (request.method !== "POST" && !(request.method === "GET" && url.pathname === "/mfa/status")) return json({ error: "not_found" }, 404, cors);
+      try { return await mfa.handle(request, url.pathname, env, cors); }
+      catch (err) { console.error(err && err.stack || err); return json({ error: String(err && err.message) === "mfa_key_missing" ? "mfa_setup" : "server_error" }, 500, cors); }
     }
 
     if (request.method === "GET" && url.pathname === "/rh/balance") {
@@ -73,7 +85,7 @@ export default {
 
 /* ------------------------------ helpers ------------------------------ */
 function corsHeaders(origin) {
-  const h = { "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, Authorization", "Access-Control-Max-Age": "86400", "Vary": "Origin" };
+  const h = { "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, Authorization, X-DAP-MFA", "Access-Control-Max-Age": "86400", "Vary": "Origin" };
   if (ALLOWED_ORIGINS.includes(origin)) h["Access-Control-Allow-Origin"] = origin;
   return h;
 }
@@ -398,6 +410,8 @@ async function rhBalance(request, env, cors) {
     return json({ error: code }, 401, cors);
   }
   if (!isOwner(env, payload)) return json({ error: "forbidden" }, 403, cors);
+  const blocked = await mfa.guard(request, env, payload.sub, cors);
+  if (blocked) return blocked;
   const raw = await env.OTP_KV.get(RH_KV_KEY);
   if (!raw) return json({ error: "not_synced" }, 404, cors);
   return json(JSON.parse(raw), 200, cors);
@@ -461,3 +475,37 @@ async function verifyFirebaseIdToken(token, env) {
   if (!ok) throw new Error("unauthorized");
   return payload;
 }
+
+/* ------------------------------ custom 2FA wiring ------------------------------ */
+async function twilioSend(env, phone) {
+  if (!env.DAP_TWILIO_ACCOUNT_SID || !env.DAP_TWILIO_AUTH_TOKEN) return { ok: false, error: "phone_setup", status: 503 };
+  const sid = await verifyServiceSid(env);
+  const r = await fetch(`https://verify.twilio.com/v2/Services/${sid}/Verifications`, {
+    method: "POST",
+    headers: { Authorization: twilioAuth(env), "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ To: phone, Channel: "sms" }),
+  });
+  if (!r.ok) {
+    console.error("twilio mfa send", r.status, await r.text());
+    return r.status === 400 ? { ok: false, error: "invalid_phone", status: 400 } : { ok: false, error: "sms_send_failed", status: 502 };
+  }
+  return { ok: true };
+}
+async function twilioCheck(env, phone, code) {
+  if (!env.DAP_TWILIO_ACCOUNT_SID || !env.DAP_TWILIO_AUTH_TOKEN) return false;
+  const sid = await verifyServiceSid(env);
+  const r = await fetch(`https://verify.twilio.com/v2/Services/${sid}/VerificationCheck`, {
+    method: "POST",
+    headers: { Authorization: twilioAuth(env), "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ To: phone, Code: code }),
+  });
+  if (!r.ok) return false;
+  const d = await r.json();
+  return d.status === "approved";
+}
+async function verifyIdTokenFromRequest(request, env) {
+  const t = bearer(request);
+  if (!t) throw new Error("unauthorized");
+  return verifyFirebaseIdToken(t, env);
+}
+const mfa = createMfa({ json, verifyIdToken: verifyIdTokenFromRequest, rateLimit, sha256, pepper, twilioSend, twilioCheck });

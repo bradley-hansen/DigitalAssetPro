@@ -1,5 +1,5 @@
 // Account helpers: linked Google account (link / unlink), re-authentication,
-// and friendly error messages for linking + two-factor.
+// and friendly error messages for linking.
 import {
   GoogleAuthProvider,
   EmailAuthProvider,
@@ -9,13 +9,8 @@ import {
   unlink,
   reauthenticateWithCredential,
   reauthenticateWithPopup,
-  getMultiFactorResolver,
-  PhoneAuthProvider,
-  PhoneMultiFactorGenerator,
-  TotpMultiFactorGenerator,
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
-import { getAuthInstance, friendlyError } from "./auth.js?v=6";
-import { getRecaptcha, resetRecaptcha } from "./mfa.js?v=6";
+import { getAuthInstance, friendlyError } from "./auth.js?v=7";
 
 /* ------------------------------ providers ------------------------------ */
 export function googleInfo(user) {
@@ -63,31 +58,6 @@ export async function unlinkGoogle(user) {
 }
 
 /* ------------------------------ errors ------------------------------ */
-export const MFA_BLOCKED_MSG =
-  "Two-factor isn't enabled for this project yet. It needs the Identity Platform upgrade (Blaze plan) in Firebase console → Authentication → Settings, then SMS / authenticator MFA turned on. Ask your admin to finish that setup, then try again.";
-
-export function twoFactorError(err) {
-  const code = (err && err.code) || "";
-  const msg = ((err && err.message) || "").toUpperCase();
-  if (
-    code === "auth/operation-not-allowed" ||
-    code === "auth/admin-restricted-operation" ||
-    /IDENTITY.?PLATFORM|MFA|MULTI.?FACTOR|TOTP|BILLING|NOT.?ENABLED/.test(code.toUpperCase()) ||
-    (code === "auth/internal-error" && /MFA|TOTP|MULTI|NOT.?ENABLED|IDENTITY|BILLING/.test(msg))
-  ) return MFA_BLOCKED_MSG;
-  switch (code) {
-    case "auth/unverified-email": return "Verify your email address first (use “Verify your email” above), then try again.";
-    case "auth/second-factor-already-in-use": return "That method is already turned on.";
-    case "auth/maximum-second-factor-count-exceeded": return "You've reached the maximum number of two-factor methods.";
-    case "auth/invalid-verification-code":
-    case "auth/invalid-totp-code": return "That code isn't right. Check it and try again.";
-    case "auth/missing-verification-code": return "Enter the 6-digit code.";
-    case "auth/code-expired": return "That code expired. Request a new one.";
-    case "app/reauth-cancelled": return "Cancelled. No changes were made.";
-    default: return friendlyError(err);
-  }
-}
-
 export function linkError(err) {
   const code = (err && err.code) || "";
   switch (code) {
@@ -127,26 +97,6 @@ export async function isRecent(user, maxMs = 4 * 60 * 1000) {
 export const reauthWithPassword = (user, password) =>
   reauthenticateWithCredential(user, EmailAuthProvider.credential(user.email, password));
 export const reauthWithGoogle = (user) => reauthenticateWithPopup(user, googleProvider());
-
-// Second step when the account already has 2FA and re-auth asks for it.
-export const mfaResolver = (err) => getMultiFactorResolver(getAuthInstance(), err);
-export const isMfaRequired = (err) => err && err.code === "auth/multi-factor-auth-required";
-export const isPhoneHint = (h) => h.factorId === PhoneMultiFactorGenerator.FACTOR_ID;
-export function hintLabel(h) {
-  return isPhoneHint(h) ? `SMS to ${h.phoneNumber || "your phone"}` : `Authenticator app${h.displayName ? " (" + h.displayName + ")" : ""}`;
-}
-export async function sendReauthSms(resolver, hint, containerId) {
-  const provider = new PhoneAuthProvider(getAuthInstance());
-  try {
-    return await provider.verifyPhoneNumber({ multiFactorHint: hint, session: resolver.session }, getRecaptcha(containerId));
-  } catch (e) { resetRecaptcha(); throw e; }
-}
-export async function finishReauthMfa(resolver, hint, code, verificationId) {
-  const assertion = isPhoneHint(hint)
-    ? PhoneMultiFactorGenerator.assertion(PhoneAuthProvider.credential(verificationId, code))
-    : TotpMultiFactorGenerator.assertionForSignIn(hint.uid, code);
-  return resolver.resolveSignIn(assertion);
-}
 
 // "+1" default for 10-digit US numbers, same rule as sign-up.
 export function normalizePhone(raw) {
