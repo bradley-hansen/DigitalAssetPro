@@ -33,6 +33,8 @@
 //                       Returns {ok, requestId, cooldownSec}. 429 {error:"cooldown", retryAfterSec, cooldownSec}.
 //   GET  /rh/history    same gate as /rh/balance; ?range=1w|1m|3m|6m|1y|all
 //                       Each accepted POST /rh/snapshot also appends to KV rh:history.
+//                       Snapshot reads use KV cacheTtl 30s (the minimum): KV always caches at the edge
+//                       (default 60s), so a colo that already served the previous snap can lag a write.
 //                       If the bot includes requestId on the snapshot, it is stored and returned on GET /rh/balance.
 //
 // Custom 2FA (SMS via Twilio Verify + TOTP): see mfa.js for the /mfa/* endpoints.
@@ -140,7 +142,7 @@ export default {
       if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
       try {
         if (!(await syncAuth(request, env))) return json({ error: "unauthorized" }, 401, cors);
-        const raw = await env.OTP_KV.get(RH_KV_KEY);
+        const raw = await env.OTP_KV.get(RH_KV_KEY, { cacheTtl: 30 });
         if (!raw) return json({ error: "no_snapshot" }, 404, cors);
         return new Response(raw, { status: 200, headers: { ...cors, "Content-Type": "application/json", "Cache-Control": "no-store" } });
       } catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
@@ -501,7 +503,7 @@ async function writeHistory(env, points) {
 async function seedHistoryIfEmpty(env) {
   const hist = await readHistory(env);
   if (hist.points.length) return hist;
-  const raw = await env.OTP_KV.get(RH_KV_KEY);
+  const raw = await env.OTP_KV.get(RH_KV_KEY, { cacheTtl: 30 });
   if (!raw) return hist;
   let snap;
   try { snap = JSON.parse(raw); } catch { return hist; }
@@ -681,7 +683,7 @@ async function rhBalance(request, env, cors) {
   if (!isOwner(env, payload)) return json({ error: "forbidden" }, 403, cors);
   const blocked = await mfa.guard(request, env, payload.sub, cors);
   if (blocked) return blocked;
-  const raw = await env.OTP_KV.get(RH_KV_KEY);
+  const raw = await env.OTP_KV.get(RH_KV_KEY, { cacheTtl: 30 });
   if (!raw) return json({ error: "not_synced" }, 404, cors);
   return json(JSON.parse(raw), 200, cors);
 }

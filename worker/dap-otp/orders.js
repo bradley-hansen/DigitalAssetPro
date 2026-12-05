@@ -37,7 +37,7 @@ export function maxBuyUsd(buyingPower, assetClass) {
 
 async function buyingPowerFromSnap(env) {
   try {
-    const snap = JSON.parse((await env.OTP_KV.get(RH_SNAP_KEY)) || "null");
+    const snap = JSON.parse((await env.OTP_KV.get(RH_SNAP_KEY, { cacheTtl: 30 })) || "null");
     if (!snap || !Number.isFinite(Number(snap.buyingPower))) return null;
     return Number(snap.buyingPower);
   } catch {

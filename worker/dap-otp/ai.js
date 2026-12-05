@@ -112,7 +112,7 @@ export function createAi(deps) {
   async function loadCtx(env) {
     let recs = null, snap = null;
     try { recs = JSON.parse((await env.OTP_KV.get("recs:latest")) || "null"); } catch { /* none */ }
-    try { snap = JSON.parse((await env.OTP_KV.get("rh:snapshot")) || "null"); } catch { /* none */ }
+    try { snap = JSON.parse((await env.OTP_KV.get("rh:snapshot", { cacheTtl: 30 })) || "null"); } catch { /* none */ }
     const orders = await loadOrders(env);
     return { recs, snap, orders };
   }

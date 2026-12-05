@@ -3,8 +3,8 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=31";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=31";
+import { watchUser, signOutUser } from "./auth.js?v=32";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=32";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -756,6 +756,13 @@ async function loadBalance() {
   try {
     const res = await fetchBalanceJson();
     if (res.error) return applyBalanceError(res.error);
+    const pending = loadPending();
+    if (pending && snapshotIsFresh(res.data, pending.beforeAsOf, pending.requestId)) {
+      finishRefreshSuccess(res.data);
+      return;
+    }
+    // Don't overwrite "Updated just now" if a concurrent resume already landed this snap.
+    if (alreadyShowingSnapshot(res.data)) return;
     applyBalanceData(res.data);
   } catch {
     showNotSynced("Couldn't load your Robinhood balance.");
@@ -841,6 +848,47 @@ function refreshTiming() {
   return { pollMs, timeoutMs };
 }
 
+// Cloudflare KV caches each edge's reads for 30–60s, so a reload just after a bot push can
+// still get the previous snapshot. Quietly re-fetch and apply only if asOf is newer.
+const REVALIDATE_MS = [2000, 8000, 20000, 40000, 70000];
+let revalidateTimers = [];
+let balanceRevalidateReady = false;
+function revalidateDelays() {
+  let raw = $("bal-refresh") && $("bal-refresh").dataset.revalidateMs;
+  if (!raw) {
+    try { raw = sessionStorage.getItem("dap-bal-revalidate-ms") || ""; } catch { raw = ""; }
+  }
+  if (raw) return raw.split(",").map(Number).filter((n) => Number.isFinite(n) && n >= 50);
+  return REVALIDATE_MS;
+}
+function stopBalanceRevalidate() {
+  revalidateTimers.forEach(clearTimeout);
+  revalidateTimers = [];
+}
+async function revalidateBalance() {
+  if (refreshBusy) return;
+  try {
+    const res = await fetchBalanceJson();
+    if (!res.data) return;
+    const pending = loadPending();
+    if (pending && snapshotIsFresh(res.data, pending.beforeAsOf, pending.requestId)) {
+      finishRefreshSuccess(res.data);
+      return;
+    }
+    const next = res.data.asOf && Date.parse(res.data.asOf);
+    const prev = lastBalanceAsOf && Date.parse(lastBalanceAsOf);
+    if (Number.isFinite(next) && Number.isFinite(prev) && next > prev) {
+      applyBalanceData(res.data);
+      loadHistory();
+    }
+  } catch { /* keep what's on screen */ }
+}
+function scheduleBalanceRevalidate() {
+  balanceRevalidateReady = true;
+  stopBalanceRevalidate();
+  revalidateDelays().forEach((ms) => revalidateTimers.push(setTimeout(() => revalidateBalance(), ms)));
+}
+
 function formatElapsed(ms) {
   const s = Math.max(0, Math.floor(ms / 1000));
   return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
@@ -871,6 +919,14 @@ function snapshotIsFresh(data, beforeAsOf, requestId) {
   const prev = beforeAsOf && Date.parse(beforeAsOf);
   if (Number.isFinite(next) && Number.isFinite(prev) && next > prev) return true;
   return false;
+}
+
+function alreadyShowingSnapshot(data) {
+  if (!data) return false;
+  if (lastBalanceRequestId && data.requestId && data.requestId === lastBalanceRequestId) return true;
+  const next = data.asOf && Date.parse(data.asOf);
+  const prev = lastBalanceAsOf && Date.parse(lastBalanceAsOf);
+  return Number.isFinite(next) && Number.isFinite(prev) && next <= prev;
 }
 
 function setRefreshingUi(on, startedAt) {
@@ -1063,6 +1119,7 @@ function initBalanceRefresh() {
     if (document.hidden) return;
     const p = loadPending();
     if (p && refreshBusy) pollRefreshOnce(p);
+    else if (balanceRevalidateReady) revalidateBalance();
   });
   window.addEventListener("pageshow", () => {
     if (!refreshBusy) resumePendingRefresh();
@@ -1074,7 +1131,10 @@ function init() {
   syncTopbarOffset();
   window.addEventListener("resize", syncTopbarOffset);
   initBalanceRefresh();
-  loadBalance().then(() => resumePendingRefresh());
+  loadBalance().then(() => {
+    scheduleBalanceRevalidate();
+    resumePendingRefresh();
+  });
   initTrading();
   initAi();
   initWatchlist();
