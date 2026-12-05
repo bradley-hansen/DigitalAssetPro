@@ -54,24 +54,15 @@ GitHub Pages: repo Settings → Pages → *Deploy from a branch* → `main` / ro
 
 ## Two-factor authentication (2FA) and Google account
 
-**Security** (`security.html`, linked from the dashboard header) has:
+Firebase stays on the free **Spark** plan (no Identity Platform). 2FA is a custom layer on the **dap-otp Worker** (`worker/dap-otp/mfa.js`) that runs **after** Firebase sign-in:
 
-- **Account info**: name, email, sign-in methods, and the linked **Google account** (shown from `providerData`). **Change** unlinks it and lets you pick another Google account (a Google address can't be edited in place). **Remove** unlinks after a confirm. Removal/change is blocked if Google is the only sign-in method left. Linking uses `linkWithPopup(GoogleAuthProvider)` with clear messages for `credential-already-in-use` and `account-exists-with-different-credential`. Google linking does **not** need Identity Platform.
-- **Two switches**: Text message (SMS) and Authenticator app (TOTP / Google Authenticator), using Firebase `multiFactor`. Sensitive steps re-authenticate (password, Google, or an existing 2FA code) and handle `auth/requires-recent-login`. Sign-in (`auth-pages.js` + `mfa.js`) handles `auth/multi-factor-auth-required` for both factor types.
+- **Methods:** text message (Twilio Verify, same service as sign-up) and authenticator app (TOTP, SHA-1/6 digits/30 s, +/-1 step, replay-protected). 8 one-time **recovery codes** (stored hashed) are shown once when the first method is turned on.
+- **Endpoints** (all need `Authorization: Bearer <Firebase ID token>`, same CORS as the rest): `/mfa/status`, `/mfa/totp/setup|enable|disable`, `/mfa/sms/send|enable|disable`, `/mfa/challenge/send`, `/mfa/verify`. `/mfa/verify` returns an HMAC-signed 2FA session token (~12 h, bound to the uid) that the site keeps in `sessionStorage` and sends as `X-DAP-MFA`.
+- **Storage:** KV `mfa:<uid>`; the TOTP secret is AES-GCM encrypted with a key derived (HKDF) from the `DAP_MFA_KEY` Worker secret. Codes and sends are rate-limited in KV.
+- **Rules:** changing methods while 2FA is on needs a valid 2FA session; turning one off needs a fresh code (or a 2FA session < 15 min old).
+- **Enforcement:** `signin.html` asks for the code after email/password or Google sign-in; `dashboard.html` and `security.html` send you back to the code step without a valid 2FA session; `GET /rh/balance` refuses (`mfa_required`) without one. Firebase itself still accepts the password alone, so anything that talks to Firebase directly isn't covered by this layer.
 
-2FA requires **Firebase Authentication with Identity Platform** (needs the Blaze pay-as-you-go plan; free up to 50k monthly active users, SMS billed per message). Until that's done the switches show "Two-factor isn't enabled for this project yet".
-
-1. Firebase console -> Authentication -> Settings -> **Upgrade to Firebase Authentication with Identity Platform** (accept billing / Blaze when prompted).
-2. **SMS:** Authentication -> Sign-in method -> Advanced -> **SMS Multi-factor Authentication** -> Enable. Optionally set an SMS region policy (e.g. allow only US).
-3. **TOTP (authenticator app):** not a console toggle; enable it once with the Identity Toolkit API (project owner):
-
-   ```bash
-   curl -X PATCH "https://identitytoolkit.googleapis.com/admin/v2/projects/digitalassetpro/config?updateMask=mfa" \
-     -H "Authorization: Bearer $(gcloud auth print-access-token)" \
-     -H "X-Goog-User-Project: digitalassetpro" -H "Content-Type: application/json" \
-     -d '{"mfa":{"state":"ENABLED","enabledProviders":["PHONE_SMS"],"providerConfigs":[{"state":"ENABLED","totpProviderConfig":{"adjacentIntervals":5}}]}}'
-   ```
-4. Sign in, open **Security**, flip the switches.
+**Security** (`security.html`) also has **Account info** with the linked **Google account**: Change (unlink, then pick another; a Google address can't be edited in place) and Remove (blocked if it's the only sign-in method).
 
 ## Verified sign-up (email code + SMS code)
 
