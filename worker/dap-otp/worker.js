@@ -21,6 +21,8 @@
 //                       plus X-DAP-MFA: <2FA session token> when the user has 2FA on
 //
 // Custom 2FA (SMS via Twilio Verify + TOTP): see mfa.js for the /mfa/* endpoints.
+// Recommendations: POST /bot/recs (Bearer DAP_SYNC_TOKEN) stores the value engine's JSON;
+//   GET /recs (owner + 2FA, same gate as /orders) returns it.
 // Order queue (approval-based, KV only): see orders.js for /orders, /bot/orders, and GET /bot/webhook-secret.
 
 import { createMfa } from "./mfa.js";
@@ -38,7 +40,7 @@ export default {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/health") {
-      return json({ ok: true, phone: !!(env.DAP_TWILIO_ACCOUNT_SID && env.DAP_TWILIO_AUTH_TOKEN), email: !!env.DAP_RESEND_API_KEY, admin: !!env.DAP_FIREBASE_SERVICE_ACCOUNT, snapshot: !!env.DAP_SYNC_TOKEN, mfa: !!(env.DAP_MFA_KEY || env.DAP_OTP_PEPPER || env.DAP_SYNC_TOKEN), orders: true, orderWebhook: !!env.DAP_ORDER_WEBHOOK_URL, mfaKey: env.DAP_MFA_KEY ? "dedicated" : env.DAP_OTP_PEPPER ? "pepper" : env.DAP_SYNC_TOKEN ? "sync" : "none" }, 200, cors);
+      return json({ ok: true, phone: !!(env.DAP_TWILIO_ACCOUNT_SID && env.DAP_TWILIO_AUTH_TOKEN), email: !!env.DAP_RESEND_API_KEY, admin: !!env.DAP_FIREBASE_SERVICE_ACCOUNT, snapshot: !!env.DAP_SYNC_TOKEN, mfa: !!(env.DAP_MFA_KEY || env.DAP_OTP_PEPPER || env.DAP_SYNC_TOKEN), orders: true, recs: true, orderWebhook: !!env.DAP_ORDER_WEBHOOK_URL, mfaKey: env.DAP_MFA_KEY ? "dedicated" : env.DAP_OTP_PEPPER ? "pepper" : env.DAP_SYNC_TOKEN ? "sync" : "none" }, 200, cors);
     }
 
     if (url.pathname.startsWith("/passkey/")) {
@@ -74,6 +76,23 @@ export default {
       if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
       try { return await orders.handle(request, url, env, ctx, cors, { user: (r) => ownerAuth(r, env, cors), bot: (r) => syncAuth(r, env) }); }
       catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
+    }
+
+    if (url.pathname === "/bot/recs" || url.pathname === "/recs") {
+      if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
+      try {
+        if (url.pathname === "/bot/recs") {
+          if (request.method !== "POST") return json({ error: "not_found" }, 404, cors);
+          if (!(await syncAuth(request, env))) return json({ error: "unauthorized" }, 401, cors);
+          return await recsPut(request, env, cors);
+        }
+        if (request.method !== "GET") return json({ error: "not_found" }, 404, cors);
+        const a = await ownerAuth(request, env, cors);
+        if (a.response) return a.response;
+        const raw = await env.OTP_KV.get(RECS_KV_KEY);
+        if (!raw) return json({ error: "no_recs" }, 404, cors);
+        return new Response(raw, { status: 200, headers: { ...cors, "Content-Type": "application/json", "Cache-Control": "no-store" } });
+      } catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
     }
 
     if (request.method === "POST" && url.pathname === "/rh/snapshot") {
@@ -376,6 +395,29 @@ async function googleAccessToken(env) {
 
 /* ------------------------------ Robinhood snapshot ------------------------------ */
 const RH_KV_KEY = "rh:snapshot";
+const RECS_KV_KEY = "recs:latest";
+const RECS_MAX_BYTES = 600000;
+
+// POST /bot/recs (Bearer DAP_SYNC_TOKEN): store the engine's recommendation document.
+async function recsPut(request, env, cors) {
+  const text = await request.text();
+  if (text.length > RECS_MAX_BYTES) return json({ error: "too_large" }, 413, cors);
+  let doc;
+  try { doc = JSON.parse(text); } catch { return json({ error: "bad_json" }, 400, cors); }
+  if (!doc || !Array.isArray(doc.recs) || !doc.recs.length || doc.recs.length > 200) return json({ error: "invalid_recs" }, 400, cors);
+  const gen = new Date(doc.generatedAt || "");
+  if (Number.isNaN(gen.getTime())) return json({ error: "invalid_generatedAt" }, 400, cors);
+  for (const r of doc.recs) {
+    if (!r || typeof r.symbol !== "string" || !/^[A-Z0-9.\-]{1,12}$/.test(r.symbol) || typeof r.verdict !== "string") {
+      return json({ error: "invalid_rec" }, 400, cors);
+    }
+  }
+  doc.receivedAt = new Date().toISOString();
+  const prev = await env.OTP_KV.get(RECS_KV_KEY);
+  if (prev) await env.OTP_KV.put("recs:previous", prev);
+  await env.OTP_KV.put(RECS_KV_KEY, JSON.stringify(doc));
+  return json({ ok: true, count: doc.recs.length, generatedAt: gen.toISOString() }, 200, cors);
+}
 const JWKS_URL = "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
 
 function bearer(request) {

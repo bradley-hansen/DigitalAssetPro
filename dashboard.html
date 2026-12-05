@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=19" />
+  <link rel="stylesheet" href="styles.css?v=20" />
 </head>
 <body>
   <div id="loading" class="loading">Checking your session…</div>
@@ -31,7 +31,7 @@
       </div>
     </header>
 
-    <div class="demo-banner">Your balance is from the <b>Robinhood MCP account</b> when a sync is available. The stock watchlist, growth chart and AI recommendations are <b>clearly labeled sample data</b>. Crypto watchlist prices are <b>live indicative USD quotes</b> (not from Robinhood — Robinhood's price at order time is what counts). Trades you request below <b>wait for your approval in the Grok Bot chat</b> before anything is placed in Robinhood.</div>
+    <div class="demo-banner">Your balance is from the <b>Robinhood MCP account</b> when a sync is available. Stock calls come from a <b>value engine</b> (SEC filings + daily closes; stock prices are the last close, not live). The <b>Balance Growth chart is still sample data</b>. Crypto prices are <b>live indicative USD quotes</b> (not Robinhood's order price) and crypto setups are speculative. Trades you request below <b>wait for your approval in the Grok Bot chat</b> before anything is placed in Robinhood. Not financial advice.</div>
 
     <main class="grid">
       <div class="left">
@@ -82,7 +82,7 @@
               <button type="button" data-watch="stock" class="on" aria-pressed="true">Stocks</button>
               <button type="button" data-watch="crypto" aria-pressed="false">Crypto</button>
             </div>
-            <p id="watch-note" class="muted small watch-note">Sample prices and AI ratings. Not live market data.</p>
+            <p id="watch-note" class="muted small watch-note">Loading value-engine calls…</p>
           </div>
           <div class="watch-head"><span id="watch-col1">Stock</span><span>Price</span><span>24h change</span></div>
           <div class="rows" id="rows"></div>
@@ -149,6 +149,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" hidden></div>
-  <script type="module" src="dashboard.js?v=19"></script>
+  <script type="module" src="dashboard.js?v=20"></script>
 </body>
 </html>

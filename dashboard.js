@@ -1,9 +1,10 @@
 // AI Invest dashboard. Protected: signed-out visitors are sent to signin.html.
-// Stock watchlist, chart and AI chat are clearly-labeled SAMPLE data. Crypto watchlist prices are live
+// Watchlist calls come from the value engine (GET /recs): SEC EDGAR fundamentals + daily prices, run on the box.
+// The Balance Growth chart is still clearly-labeled SAMPLE data. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=19";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=19";
+import { watchUser, signOutUser } from "./auth.js?v=20";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=20";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -39,33 +40,12 @@ $("signout").addEventListener("click", async () => {
   window.location.replace("signin.html");
 });
 
-/* ------------------------------ sample data ------------------------------ */
-// Deterministic pseudo-random so the sample charts look the same every visit.
-function rng(seed) { let s = seed; return () => (s = (s * 16807) % 2147483647) / 2147483647; }
+/* ------------------------------ data ------------------------------ */
 
-const STOCKS = [
-  { sym: "AAPL",  name: "Apple Inc.",        price: 296.85, chg: 1.8,  rec: "BUY",  seed: 11 },
-  { sym: "NVDA",  name: "NVIDIA Corp.",      price: 392.00, chg: 2.4,  rec: "BUY",  seed: 23 },
-  { sym: "MSFT",  name: "Microsoft Corp.",   price: 134.75, chg: 0.9,  rec: "BUY",  seed: 37 },
-  { sym: "AMZN",  name: "Amazon.com Inc.",   price: 275.90, chg: 1.2,  rec: "BUY",  seed: 41 },
-  { sym: "GOOGL", name: "Alphabet Inc.",     price: 181.40, chg: 0.4,  rec: "HOLD", seed: 53 },
-  { sym: "META",  name: "Meta Platforms",    price: 612.10, chg: -0.7, rec: "HOLD", seed: 67 },
-  { sym: "TSLA",  name: "Tesla Inc.",        price: 248.30, chg: -3.9, rec: "SELL", seed: 79 },
-];
-
-STOCKS.forEach((s) => {
-  const r = rng(s.seed);
-  const pts = [];
-  let v = 50;
-  const drift = s.chg >= 0 ? 0.9 : -0.9;
-  for (let i = 0; i < 24; i++) { v += (r() - 0.5) * 8 + drift; pts.push(v); }
-  s.spark = pts;
-});
-
-const CHAT_SEED = [
-  { who: "ai", text: "AI recommendation: Hold AAPL, Sell TSLA", meta: "sample" },
-  { who: "ai", text: "AI auto-optimized portfolio", meta: "2 hours ago · sample" },
-];
+// Recommendation engine output (GET /recs). Never fall back to sample numbers.
+let recsDoc = null;
+let recsState = "loading"; // loading | ok | error
+const openDetail = new Set();
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug"];
 // Sample balance history (Jan..Jun) and AI predicted growth (Jun..Aug).
@@ -104,56 +84,200 @@ function sparkSvg(pts, up) {
   return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true"><path d="${d}" fill="none" stroke="${c}" stroke-width="1.6" vector-effect="non-scaling-stroke"/></svg>`;
 }
 
-function renderRows(filter = "") {
-  const q = filter.trim().toLowerCase();
-  const list = STOCKS.filter((s) => !q || s.sym.toLowerCase().includes(q) || s.name.toLowerCase().includes(q));
-  const box = $("rows");
-  box.innerHTML = "";
-  if (!list.length) {
-    const e = document.createElement("div");
-    e.className = "empty";
-    e.textContent = "No sample stocks match your search.";
-    box.appendChild(e);
-    return;
+const recFor = (sym) => (recsDoc && Array.isArray(recsDoc.recs) ? recsDoc.recs.find((r) => r.symbol === sym) : null);
+const stockRecs = () => (recsDoc && Array.isArray(recsDoc.recs) ? recsDoc.recs.filter((r) => r.assetClass === "stock") : []);
+const pctTxt = (x, d = 0) => (x == null || !Number.isFinite(x) ? "—" : (x * 100).toFixed(d) + "%");
+
+function etShort(iso) {
+  try {
+    return new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(new Date(iso)) + " ET";
+  } catch { return ""; }
+}
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function verdictClass(v) {
+  if (v === "BUY" || v === "HOLD" || v === "SELL") return v;
+  if (v === "Bullish setup") return "BULL";
+  if (v === "Bearish setup") return "BEAR";
+  if (v === "Neutral") return "NEUTRAL";
+  return "NA";
+}
+
+function badgeText(rec) {
+  if (!rec) return "Recommendations unavailable";
+  if (rec.assetClass === "crypto") return rec.verdict === "Insufficient data" ? "Speculative: Insufficient data" : `Speculative: ${rec.verdict}`;
+  return `AI recommendation: ${rec.verdict}`;
+}
+
+function recBadge(rec, sym) {
+  const b = el("button", "badge rec-badge " + (rec ? verdictClass(rec.verdict) : "soon"), badgeText(rec));
+  b.type = "button";
+  if (rec) {
+    b.dataset.detail = sym;
+    b.setAttribute("aria-expanded", String(openDetail.has(sym)));
+    b.title = "Show the reasoning";
+  } else {
+    b.disabled = true;
   }
-  list.forEach((s) => {
-    const up = s.chg >= 0;
-    const row = document.createElement("div");
-    row.className = "row";
-    row.innerHTML = `
-      <div class="row-main">
-        <div class="sym"><span class="ico">${s.sym.slice(0, 2)}</span><div><b>${s.sym}</b><small>${s.name}</small></div></div>
-        <div class="price">${money(s.price)}<small class="${up ? "up" : "down"}">${up ? "▲" : "▼"} ${Math.abs(s.chg).toFixed(1)}%</small></div>
-        <div>${sparkSvg(s.spark, up)}</div>
-      </div>
-      <div class="row-actions">
-        <button class="buy" type="button" data-act="buy" data-sym="${s.sym}">Buy</button>
-        <button class="sell" type="button" data-act="sell" data-sym="${s.sym}">Sell</button>
-        <span class="badge ${s.rec}">AI recommendation: ${s.rec}</span>
-      </div>`;
+  return b;
+}
+
+// Expanded reasoning panel (all text via textContent).
+function recDetail(rec) {
+  const d = el("div", "rec-detail");
+  const head = el("div", "rec-head");
+  const when = recsDoc && recsDoc.generatedAt ? `Engine run ${etShort(recsDoc.generatedAt)}` : "";
+  head.append(el("b", null, badgeText(rec)));
+  if (rec.confidence) head.append(el("span", "rec-conf", `${rec.confidence} confidence`));
+  if (rec.timing) head.append(el("span", "rec-timing", rec.timing));
+  d.append(head);
+  if (rec.assetClass === "stock") {
+    const kv = el("dl", "rec-kv");
+    const add = (k, v) => { kv.append(el("dt", null, k), el("dd", null, v)); };
+    add("Price", rec.price != null ? money(rec.price) + (rec.priceDate ? ` (close ${rec.priceDate})` : "") : "—");
+    add("Intrinsic value", rec.intrinsicValue != null ? money(rec.intrinsicValue) : "Insufficient data");
+    add("Margin of safety", rec.marginOfSafety != null ? pctTxt(rec.marginOfSafety) : "—");
+    if (rec.method) add("Method", rec.method);
+    d.append(kv);
+  }
+  const sec = (title, items) => {
+    if (!items || !items.length) return;
+    d.append(el("div", "rec-sub", title));
+    const ul = el("ul", "rec-list");
+    items.forEach((t) => ul.append(el("li", null, t)));
+    d.append(ul);
+  };
+  sec("Why", rec.reasons || []);
+  sec("Quality checks" + (rec.quality && rec.quality.passed === true ? " (passed)" : rec.quality && rec.quality.passed === false && rec.assetClass === "stock" && rec.intrinsicValue != null ? " (not all passed)" : ""), (rec.quality && rec.quality.notes) || []);
+  sec("Candlesticks (last 3 sessions)", (rec.candles || []).length ? rec.candles.map((c) => `${c.pattern} — ${c.bias}, ${c.date}`) : ["No classic pattern"]);
+  if (rec.trend && (rec.trend.ma50 || rec.trend.ma200)) {
+    const t = rec.trend;
+    const f = rec.assetClass === "crypto" ? moneyCrypto : money;
+    sec("Trend", [`${t.trend}${t.ma50 ? ` · 50-day ${f(t.ma50)}` : ""}${t.ma200 ? ` · 200-day ${f(t.ma200)}` : ""}`]);
+  }
+  const asOf = rec.dataAsOf || {};
+  const bits = [];
+  if (asOf.prices) bits.push(`prices through ${asOf.prices}`);
+  if (asOf.fundamentals) bits.push(`fiscal year ending ${asOf.fundamentals}`);
+  if (asOf.lastFiling) bits.push(`latest 10-K filed ${asOf.lastFiling}`);
+  if (when) bits.push(when);
+  d.append(el("p", "rec-foot", "Data: " + (bits.join(" · ") || "—") + ((rec.sources || []).length ? ". Sources: " + rec.sources.join("; ") + "." : "")));
+  d.append(el("p", "rec-foot", "Not financial advice. A conservative value model; it can be wrong."));
+  return d;
+}
+
+function unavailableBox(box, text) {
+  const e = el("div", "empty", text);
+  box.appendChild(e);
+}
+
+function renderRows(filter = "") {
+  const q = (filter || "").trim().toLowerCase();
+  const box = $("rows");
+  box.replaceChildren();
+  if (recsState === "loading") return unavailableBox(box, "Loading recommendations…");
+  const all = stockRecs();
+  if (recsState === "error" || !all.length) return unavailableBox(box, "Recommendations unavailable. The value engine hasn't published a run yet or it couldn't be loaded.");
+  const list = all.filter((r) => !q || r.symbol.toLowerCase().includes(q) || String(r.name || "").toLowerCase().includes(q));
+  if (!list.length) return unavailableBox(box, "No stocks match your search.");
+  list.forEach((r) => {
+    const up = (r.change24h || 0) >= 0;
+    const row = el("div", "row rec-row");
+    row.dataset.detailRow = r.symbol;
+    const main = el("div", "row-main");
+    const sym = el("div", "sym");
+    sym.append(el("span", "ico", r.symbol.replace(".", "").slice(0, 2)));
+    const ident = el("div");
+    ident.append(el("b", null, r.symbol), el("small", null, r.name || ""));
+    sym.append(ident);
+    const price = el("div", "price");
+    if (r.price != null) {
+      price.append(document.createTextNode(money(r.price)));
+      if (r.change24h != null) price.append(el("small", up ? "up" : "down", `${up ? "▲" : "▼"} ${Math.abs(r.change24h).toFixed(1)}%`));
+    } else {
+      price.append(document.createTextNode("—"), el("small", "unavail", "Price unavailable"));
+    }
+    const spark = el("div");
+    if (Array.isArray(r.sparkline) && r.sparkline.length >= 2) spark.innerHTML = sparkSvg(r.sparkline, r.sparkline[r.sparkline.length - 1] >= r.sparkline[0]);
+    main.append(sym, price, spark);
+    const actions = el("div", "row-actions");
+    const buy = el("button", "buy", "Buy"); buy.type = "button"; buy.dataset.act = "buy"; buy.dataset.sym = r.symbol;
+    const sell = el("button", "sell", "Sell"); sell.type = "button"; sell.dataset.act = "sell"; sell.dataset.sym = r.symbol;
+    actions.append(buy, sell, recBadge(r, r.symbol));
+    row.append(main, actions);
+    if (openDetail.has(r.symbol)) { row.classList.add("open"); row.append(recDetail(r)); }
     box.appendChild(row);
   });
 }
 
-function simulateOrder(act, sym) {
-  const s = STOCKS.find((x) => x.sym === sym);
-  if (!s) return;
-  const verb = act === "buy" ? "Buy" : "Sell"; // legacy demo helper (unused; watchlist buttons now prefill the Trade ticket)
-  const msg = `Simulated order: ${verb} 1 ${sym} @ ${money(s.price)} (demo only, no real trade)`;
-  addMsg(msg, "ai", "sample · not sent to any broker");
-  toast(msg);
+function toggleDetail(sym) {
+  if (openDetail.has(sym)) openDetail.delete(sym); else openDetail.add(sym);
+  renderWatch();
 }
 
-/* ------------------------------ AI chat (canned, sample) ------------------------------ */
+/* ------------------------------ AI Portfolio Manager (from engine output) ------------------------------ */
+function renderPmSummary() {
+  const chat = $("chat");
+  chat.replaceChildren();
+  if (recsState === "loading") return addMsg("Loading the latest value-engine run…", "ai");
+  const stocks = stockRecs();
+  if (recsState === "error" || !stocks.length) return addMsg("Recommendations unavailable. The value engine hasn't published a run yet or it couldn't be loaded.", "ai");
+  const when = recsDoc.generatedAt ? etShort(recsDoc.generatedAt) : "";
+  const meta = `value engine · ${when}`;
+  const n = (v) => stocks.filter((r) => r.verdict === v);
+  const buys = n("BUY").sort((a, b) => b.marginOfSafety - a.marginOfSafety);
+  const sells = n("SELL").sort((a, b) => (a.marginOfSafety ?? 0) - (b.marginOfSafety ?? 0));
+  const holds = n("HOLD"), na = n("Insufficient data");
+  addMsg(`Latest run: ${buys.length} BUY · ${holds.length} HOLD · ${sells.length} SELL · ${na.length} insufficient data, across ${stocks.length} stocks.`, "ai", meta);
+  if (buys.length) {
+    addMsg("Top BUYs by margin of safety: " + buys.slice(0, 3).map((r) => `${r.symbol} (${pctTxt(r.marginOfSafety)} below value of ${money(r.intrinsicValue)})`).join(", ") + ".", "ai", meta);
+  } else {
+    const closest = stocks.filter((r) => r.marginOfSafety != null).sort((a, b) => b.marginOfSafety - a.marginOfSafety).slice(0, 3);
+    addMsg("No stock meets the BUY rule (quality passes and price at least 25% below estimated value)." +
+      (closest.length ? " Closest to value: " + closest.map((r) => `${r.symbol} ${pctTxt(r.marginOfSafety)}`).join(", ") + "." : ""), "ai", meta);
+  }
+  if (sells.length) addMsg("SELL calls (price over 10% above value, or fundamentals slipping): " + sells.map((r) => r.symbol).join(", ") + ". Tap a badge in the watchlist for the reasoning.", "ai", meta);
+  const crypto = (recsDoc.recs || []).filter((r) => r.assetClass === "crypto");
+  if (crypto.length) {
+    const c = (v) => crypto.filter((r) => r.verdict === v).length;
+    addMsg(`Crypto (speculative, momentum only): ${c("Bullish setup")} bullish, ${c("Neutral")} neutral, ${c("Bearish setup")} bearish setups.`, "ai", meta);
+  }
+  chat.scrollTop = 0;
+}
+
 function aiReply(q) {
   const t = q.toLowerCase();
-  const sym = STOCKS.find((s) => t.includes(s.sym.toLowerCase()));
-  if (/risk|safer|conservative/.test(t)) return "Sample reply: I'd lower risk by trimming high-volatility names (e.g. TSLA) and holding more quality compounders like AAPL and MSFT.";
-  if (/aggress|growth|more risk/.test(t)) return "Sample reply: For more growth I'd tilt toward NVDA and AMZN, sized so no single position exceeds ~20% of the portfolio.";
-  if (sym && /buy/.test(t)) return `Sample reply: ${sym.sym} is rated ${sym.rec} in this demo. Use the Buy button to open a real order request (it waits for your approval in the Grok Bot chat).`;
-  if (sym && /sell/.test(t)) return `Sample reply: ${sym.sym} is rated ${sym.rec} in this demo. Use the Sell button to open a real order request (it waits for your approval in the Grok Bot chat).`;
-  if (sym) return `Sample reply: ${sym.sym} (${sym.name}) is currently rated ${sym.rec} in this demo.`;
-  return "Sample reply: try “adjust risk”, “buy NVDA” or “sell TSLA”. Real AI analysis isn't connected yet.";
+  if (recsState !== "ok") return "Recommendations unavailable right now, so I can't answer from real data.";
+  const rec = (recsDoc.recs || []).find((r) => new RegExp(`\\b${r.symbol.toLowerCase().replace(".", "\\.")}\\b`).test(t) || (r.name && t.includes(String(r.name).toLowerCase().split(" ")[0])));
+  if (rec) {
+    const first = (rec.reasons || [])[0] || "";
+    const val = rec.assetClass === "stock" && rec.intrinsicValue != null ? ` Estimated value ${money(rec.intrinsicValue)} vs price ${money(rec.price)} (margin of safety ${pctTxt(rec.marginOfSafety)}).` : "";
+    return `${rec.symbol}: ${badgeText(rec)}.${val} ${first} Use Buy or Sell to send an order request (it waits for your approval in the Grok Bot chat).`;
+  }
+  return "Ask about any watchlist symbol (for example “KO” or “why SELL AAPL”) and I'll explain the value engine's call.";
+}
+
+async function loadRecs() {
+  try {
+    const r = await fetch(`${API}/recs`, { headers: await authHeaders() });
+    if (!r.ok) throw new Error("http " + r.status);
+    const d = await r.json();
+    if (!d || !Array.isArray(d.recs) || !d.recs.length) throw new Error("empty");
+    recsDoc = d;
+    recsState = "ok";
+  } catch (err) {
+    console.warn("recs unavailable", err && err.message);
+    recsState = "error";
+  }
+  renderPmSummary();
+  renderWatch();
+  syncWatchNote();
 }
 
 /* ------------------------------ growth chart ------------------------------ */
@@ -302,14 +426,20 @@ function init() {
   loadBalance();
   initTrading();
   initWatchlist();
-  CHAT_SEED.forEach((m) => addMsg(m.text, m.who, m.meta));
+  renderPmSummary();
   renderWatch();
+  loadRecs();
   drawChart();
 
   $("search").addEventListener("input", (e) => renderWatch(e.target.value));
   $("rows").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-act]");
-    if (b) prefillTicket(b.dataset.act, b.dataset.sym, b.dataset.asset);
+    if (b) return prefillTicket(b.dataset.act, b.dataset.sym, b.dataset.asset);
+    const badge = e.target.closest("[data-detail]");
+    if (badge) return toggleDetail(badge.dataset.detail);
+    if (e.target.closest(".rec-detail, button, a, input")) return;
+    const row = e.target.closest("[data-detail-row]");
+    if (row && recFor(row.dataset.detailRow)) toggleDetail(row.dataset.detailRow);
   });
   $("ask-form").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -317,7 +447,7 @@ function init() {
     if (!q) return;
     addMsg(q, "me");
     $("ask-input").value = "";
-    setTimeout(() => addMsg(aiReply(q), "ai", "sample"), 350);
+    setTimeout(() => addMsg(aiReply(q), "ai", recsState === "ok" ? "value engine" : ""), 350);
   });
 
   // AI Auto-Trader toggle (UI preference only; remembered in this browser)
@@ -807,11 +937,14 @@ function renderCryptoRows(filter = "") {
     buy.className = "buy"; buy.type = "button"; buy.dataset.act = "buy"; buy.dataset.sym = c.sym; buy.dataset.asset = "crypto"; buy.textContent = "Buy";
     const sell = document.createElement("button");
     sell.className = "sell"; sell.type = "button"; sell.dataset.act = "sell"; sell.dataset.sym = c.sym; sell.dataset.asset = "crypto"; sell.textContent = "Sell";
-    const badge = document.createElement("span");
-    badge.className = "badge soon";
-    badge.textContent = "AI call coming soon";
-    actions.append(buy, sell, badge);
+    const rec = recFor(c.sym);
+    actions.append(buy, sell, recBadge(rec, c.sym));
     row.append(main, actions);
+    if (rec) {
+      row.classList.add("rec-row");
+      row.dataset.detailRow = c.sym;
+      if (openDetail.has(c.sym)) { row.classList.add("open"); row.append(recDetail(rec)); }
+    }
     box.appendChild(row);
   });
 }
@@ -830,13 +963,20 @@ function setWatchTab(tab) {
     b.setAttribute("aria-pressed", String(on));
   });
   $("watch-col1").textContent = watchTab === "crypto" ? "Coin" : "Stock";
-  $("watch-note").textContent = watchTab === "crypto"
-    ? "Live indicative USD prices from Coinbase (CoinGecko fallback). Not Robinhood's price — that's used at order time."
-    : "Sample prices and AI ratings. Not live market data.";
+  syncWatchNote();
   $("search").placeholder = watchTab === "crypto" ? "Search coins…" : "Search to find stocks…";
   $("search").setAttribute("aria-label", watchTab === "crypto" ? "Search coins" : "Search stocks");
   renderWatch();
   if (watchTab === "crypto") loadCryptoQuotes();
+}
+
+function syncWatchNote() {
+  const when = recsState === "ok" && recsDoc.generatedAt ? etShort(recsDoc.generatedAt) : "";
+  $("watch-note").textContent = watchTab === "crypto"
+    ? "Live indicative USD prices from Coinbase (CoinGecko fallback), not Robinhood's order price. Setups are speculative momentum reads" + (when ? `, engine run ${when}.` : ".")
+    : recsState === "ok"
+      ? `Value-engine calls from SEC filings and daily closes · run ${when}. Prices are the last close, not live. Tap a call for the reasoning.`
+      : recsState === "loading" ? "Loading value-engine calls…" : "Recommendations unavailable.";
 }
 
 function initWatchlist() {
