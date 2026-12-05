@@ -17,7 +17,7 @@
 //
 // Robinhood snapshot (MCP account only):
 //   POST /rh/snapshot   Authorization: Bearer DAP_SYNC_TOKEN
-//                       {total, buyingPower, holdings:[{symbol, qty, value, assetClass?, averageCost?, costBasis?, dayChange?}], asOf}
+//                       {total, buyingPower, holdings:[{symbol, qty, value, assetClass?, averageCost?, costBasis?, dayChange?}], asOf, requestId?}
 //   GET  /chart?symbol=STRK&range=1d|7d|1m|1y|all[&asset=stock]   price history (public market data via chart.js;
 //                       owner + 2FA like /recs, or the bot Bearer token)
 //   GET  /rh/snapshot , GET /bot/rh/snapshot
@@ -26,8 +26,13 @@
 //                       dayChange is stored but is not used as total gain. assetClass "crypto" labels quantity as coins, not shares.
 //   GET  /rh/balance    Authorization: Bearer <Firebase ID token>; allowlisted owners only;
 //                       plus X-DAP-MFA: <2FA session token> when the user has 2FA on
+//   POST /rh/refresh    same gate as /rh/balance; 60s cooldown (KV rh:refresh:last).
+//                       Signs and POSTs {type:"balance_refresh", requestId, requestedAt} to
+//                       DAP_ORDER_WEBHOOK_URL (same HMAC as order webhooks). Does not place orders.
+//                       Returns {ok, requestId, cooldownSec}. 429 {error:"cooldown", retryAfterSec, cooldownSec}.
 //   GET  /rh/history    same gate as /rh/balance; ?range=1w|1m|3m|6m|1y|all
 //                       Each accepted POST /rh/snapshot also appends to KV rh:history.
+//                       If the bot includes requestId on the snapshot, it is stored and returned on GET /rh/balance.
 //
 // Custom 2FA (SMS via Twilio Verify + TOTP): see mfa.js for the /mfa/* endpoints.
 // Recommendations: POST /bot/recs (Bearer DAP_SYNC_TOKEN) stores the value engine's JSON;
@@ -35,7 +40,7 @@
 // Order queue (approval-based, KV only): see orders.js for /orders, /bot/orders, and GET /bot/webhook-secret.
 
 import { createMfa } from "./mfa.js";
-import { createOrders, pickupWebhookSecret } from "./orders.js";
+import { createOrders, pickupWebhookSecret, notifyBalanceRefresh } from "./orders.js";
 import { createAi } from "./ai.js";
 import { createChart } from "./chart.js";
 export { GeminiGuard } from "./guard.js";
@@ -145,6 +150,13 @@ export default {
       let snapBody;
       try { snapBody = await request.json(); } catch { return json({ error: "bad_json" }, 400, cors); }
       try { return await rhSnapshot(request, snapBody, env, cors); }
+      catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
+    }
+
+    if (url.pathname === "/rh/refresh") {
+      if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
+      if (request.method !== "POST") return json({ error: "not_found" }, 404, cors);
+      try { return await handleRhRefresh(request, env, ctx, cors, { user: (r) => ownerAuth(r, env, cors) }); }
       catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
     }
 
@@ -590,7 +602,7 @@ export function normalizeRhHolding(h) {
   return out;
 }
 
-async function rhSnapshot(request, body, env, cors) {
+export async function rhSnapshot(request, body, env, cors) {
   if (!env.DAP_SYNC_TOKEN) return json({ error: "sync_setup" }, 503, cors);
   const token = bearer(request);
   if (!token || token.length !== env.DAP_SYNC_TOKEN.length || !timingSafeEqual(token, env.DAP_SYNC_TOKEN)) {
@@ -604,9 +616,34 @@ async function rhSnapshot(request, body, env, cors) {
   let asOf = body.asOf ? new Date(body.asOf) : new Date();
   if (Number.isNaN(asOf.getTime())) asOf = new Date();
   const snap = { total, buyingPower, holdings, asOf: asOf.toISOString() };
+  if (body.requestId != null && String(body.requestId).trim()) {
+    snap.requestId = String(body.requestId).trim().slice(0, 80);
+  }
   await env.OTP_KV.put(RH_KV_KEY, JSON.stringify(snap));
   await appendHistory(env, { t: snap.asOf, total, buyingPower });
-  return json({ ok: true, asOf: snap.asOf }, 200, cors);
+  return json({ ok: true, asOf: snap.asOf, requestId: snap.requestId || null }, 200, cors);
+}
+
+
+const REFRESH_COOLDOWN_SEC = 60;
+const REFRESH_KV = "rh:refresh:last";
+
+/** Owner-gated balance refresh. auth.user is ownerAuth. Optional nowMs for tests. Never talks to Robinhood itself. */
+export async function handleRhRefresh(request, env, ctx, cors, auth, nowMs = Date.now()) {
+  const a = await auth.user(request);
+  if (a.response) return a.response;
+  if (!env.DAP_ORDER_WEBHOOK_URL) return json({ error: "webhook_setup" }, 503, cors);
+  const last = Number((await env.OTP_KV.get(REFRESH_KV)) || 0);
+  if (last && nowMs - last < REFRESH_COOLDOWN_SEC * 1000) {
+    const retryAfterSec = Math.max(1, Math.ceil((REFRESH_COOLDOWN_SEC * 1000 - (nowMs - last)) / 1000));
+    return json({ error: "cooldown", retryAfterSec, cooldownSec: REFRESH_COOLDOWN_SEC }, 429, { ...cors, "Retry-After": String(retryAfterSec) });
+  }
+  const requestId = "br_" + nowMs.toString(36) + crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+  const requestedAt = new Date(nowMs).toISOString();
+  await env.OTP_KV.put(REFRESH_KV, String(nowMs), { expirationTtl: REFRESH_COOLDOWN_SEC + 10 });
+  const send = notifyBalanceRefresh(env, { requestId, requestedAt });
+  if (ctx && ctx.waitUntil) ctx.waitUntil(send); else await send;
+  return json({ ok: true, requestId, cooldownSec: REFRESH_COOLDOWN_SEC }, 200, cors);
 }
 
 // Owner + 2FA gate shared by user APIs. Returns {payload} or {response}.

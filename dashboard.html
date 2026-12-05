@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=29" />
+  <link rel="stylesheet" href="styles.css?v=30" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -42,7 +42,15 @@
       <div class="left">
         <section class="card top-row" aria-label="Balance and AI Portfolio Manager">
           <div class="balance">
-            <div class="label">My Balance <small id="balance-source">Robinhood MCP account</small></div>
+            <div class="bal-head">
+              <div class="label">My Balance <small id="balance-source">Robinhood MCP account</small></div>
+              <button type="button" id="bal-refresh" class="bal-refresh" aria-label="Refresh balance" title="Refresh balance">
+                <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+                  <path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M13.5 8A5.5 5.5 0 1 1 8 2.5 5.6 5.6 0 0 1 12 4.2"/>
+                  <path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M12.2 1.8v2.6H9.6"/>
+                </svg>
+              </button>
+            </div>
             <div class="amount" id="balance">—</div>
             <div id="balance-status" class="muted">Loading…</div>
             <div class="avail">Buying power<div id="available">—</div></div>
@@ -218,6 +226,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" hidden></div>
-  <script type="module" src="dashboard.js?v=29"></script>
+  <script type="module" src="dashboard.js?v=30"></script>
 </body>
 </html>

@@ -77,6 +77,19 @@ button{font:inherit;cursor:pointer}
 .top-row{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,1.1fr);gap:0;padding:0;overflow:hidden;border-color:rgba(56,189,248,.4);box-shadow:0 0 30px -12px rgba(56,189,248,.5)}
 .balance{padding:20px;background:linear-gradient(160deg,rgba(56,189,248,.16),transparent 70%)}
 .balance .label{color:var(--muted);font-size:.9rem}
+.bal-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
+.bal-refresh{flex:none;width:32px;height:32px;margin:-4px -4px 0 0;padding:0;border:1px solid var(--line);border-radius:50%;background:var(--panel2);color:var(--muted);display:grid;place-items:center;cursor:pointer}
+.bal-refresh svg{width:16px;height:16px;display:block}
+.bal-refresh:hover{color:var(--cyan);border-color:rgba(56,189,248,.55);background:rgba(56,189,248,.08)}
+.bal-refresh:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
+.bal-refresh:active{color:var(--text)}
+.bal-refresh:disabled{opacity:.75;cursor:default}
+.bal-refresh.spin svg{animation:bal-spin .8s linear infinite}
+@keyframes bal-spin{to{transform:rotate(360deg)}}
+@media (max-width:1023px){
+  .bal-refresh{width:36px;height:36px}
+  .bal-refresh svg{width:18px;height:18px}
+}
 .balance .amount{font-size:2.2rem;font-weight:700;letter-spacing:-.02em;margin:4px 0}
 .up{color:var(--green)} .down{color:var(--red)}
 .balance .avail{margin-top:18px;color:var(--muted);font-size:.85rem}

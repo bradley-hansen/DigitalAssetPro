@@ -106,25 +106,17 @@ async function saveList(env, list) {
   await env.OTP_KV.put(LIST_KEY, JSON.stringify(list.slice(0, MAX_KEEP)));
 }
 
-async function hmacHex(secret, msg) {
+export async function hmacHex(secret, msg) {
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(msg));
   return [...new Uint8Array(sig)].map((x) => x.toString(16).padStart(2, "0")).join("");
 }
 
-// Returns the HTTP status (0 on network failure, null when no webhook is configured).
-export async function notifyWebhook(env, order) {
+// Signed POST to DAP_ORDER_WEBHOOK_URL. Returns HTTP status (0 on network failure, null when no webhook is configured).
+// Order and balance-refresh events share this so the signature scheme stays identical (t=<unix>,v1=<hmac-sha256 of "t.body">).
+export async function postSignedWebhook(env, body) {
   if (!env.DAP_ORDER_WEBHOOK_URL) return null;
-  const payload = JSON.stringify({
-    event: "order.created", orderId: order.id, source: order.source, assetClass: order.assetClass,
-    side: order.side, symbol: order.symbol, amount: order.amount, amountType: order.amountType,
-    amountUsd: order.amountType === "dollars" ? order.amount : null,
-    quantity: order.amountType === "shares" ? order.amount : null,
-    orderType: order.orderType, limitPrice: order.limitPrice,
-    rationale: order.note || "", runId: order.runId || null, model: order.model || null,
-    timeInForce: order.timeInForce || null, quote: order.quote || null,
-    status: order.status, createdAt: order.createdAt,
-  });
+  const payload = JSON.stringify(body);
   const headers = { "Content-Type": "application/json", "User-Agent": "dap-otp-orders" };
   if (env.DAP_ORDER_WEBHOOK_SECRET) {
     const t = Math.floor(Date.now() / 1000);
@@ -136,6 +128,27 @@ export async function notifyWebhook(env, order) {
     if (!r.ok) console.error("order webhook", r.status);
     return r.status;
   } catch (e) { console.error("order webhook failed", String(e && e.message || e)); return 0; }
+}
+
+// Order-created payload is unchanged: event, orderId, source, sizes, etc. (no type: balance_refresh).
+export async function notifyWebhook(env, order) {
+  if (!env.DAP_ORDER_WEBHOOK_URL) return null;
+  return postSignedWebhook(env, {
+    event: "order.created", orderId: order.id, source: order.source, assetClass: order.assetClass,
+    side: order.side, symbol: order.symbol, amount: order.amount, amountType: order.amountType,
+    amountUsd: order.amountType === "dollars" ? order.amount : null,
+    quantity: order.amountType === "shares" ? order.amount : null,
+    orderType: order.orderType, limitPrice: order.limitPrice,
+    rationale: order.note || "", runId: order.runId || null, model: order.model || null,
+    timeInForce: order.timeInForce || null, quote: order.quote || null,
+    status: order.status, createdAt: order.createdAt,
+  });
+}
+
+// Wakes the order-request routine to pull MCP ••6892 read-only and push a new snapshot. Never places an order.
+export async function notifyBalanceRefresh(env, { requestId, requestedAt }) {
+  if (!env.DAP_ORDER_WEBHOOK_URL) return null;
+  return postSignedWebhook(env, { type: "balance_refresh", requestId, requestedAt });
 }
 
 export const WEBHOOK_SECRET_KV = "cfg:order-webhook-secret-once";

@@ -3,8 +3,8 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=29";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=29";
+import { watchUser, signOutUser } from "./auth.js?v=30";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=30";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -47,6 +47,8 @@ let recsDoc = null;
 let recsState = "loading"; // loading | ok | error
 const openDetail = new Set();
 let lastBuyingPower = null; // from /rh/balance; used for the Trade tab max-buy hint
+let lastBalanceAsOf = null;
+let lastBalanceRequestId = null;
 const CRYPTO_BUY_BUFFER = 1.01;
 
 /* ------------------------------ helpers ------------------------------ */
@@ -648,6 +650,8 @@ function formatEt(iso) {
 
 function showNotSynced(msg) {
   lastBuyingPower = null;
+  lastBalanceAsOf = null;
+  lastBalanceRequestId = null;
   updateMaxHint();
   $("balance").textContent = "—";
   $("available").textContent = "—";
@@ -658,39 +662,47 @@ function showNotSynced(msg) {
   $("holdings").innerHTML = "";
 }
 
-async function loadBalance() {
-  showNotSynced("Loading…");
+async function fetchBalanceJson() {
+  if (!currentUser || !currentUser.getIdToken) return { error: "nosignin" };
+  const headers = mfaHeaders(currentUser.uid, await currentUser.getIdToken());
+  const r = await fetch(API + "/rh/balance", { headers });
+  if (r.status === 401) {
+    const e = await r.json().catch(() => ({}));
+    if (e.error === "mfa_required") return { error: "mfa_required" };
+  }
+  if (r.status === 404 || r.status === 401 || r.status === 403) return { error: "not_synced", status: r.status };
+  if (!r.ok) return { error: "load_failed", status: r.status };
+  return { data: await r.json() };
+}
+
+function applyBalanceError(err) {
+  if (err === "mfa_required") {
+    if (bounceAllowed()) { window.location.replace("signin.html?mfa=1&next=dashboard.html"); return; }
+    return showNotSynced("Two-factor check failed. Sign out and sign back in.");
+  }
+  if (err === "nosignin" || err === "not_synced") return showNotSynced("Not synced yet");
+  return showNotSynced("Couldn't load your Robinhood balance.");
+}
+
+/** Render a /rh/balance payload. updatedText overrides the "Updated …" line when set. Does not blank the card first. */
+function applyBalanceData(data, updatedText) {
+  const bp = Number(data.buyingPower);
+  lastBuyingPower = Number.isFinite(bp) ? bp : null;
+  lastBalanceAsOf = data.asOf || null;
+  lastBalanceRequestId = data.requestId || null;
+  $("balance").textContent = money(Number(data.total) || 0);
+  $("available").textContent = money(lastBuyingPower || 0);
+  $("balance-status").textContent = "Robinhood MCP account";
   $("balance-status").classList.remove("err");
-  if (!currentUser || !currentUser.getIdToken) return showNotSynced("Not synced yet");
-  try {
-    const headers = mfaHeaders(currentUser.uid, await currentUser.getIdToken());
-    const r = await fetch(API + "/rh/balance", { headers });
-    if (r.status === 401) {
-      const e = await r.json().catch(() => ({}));
-      if (e.error === "mfa_required") {
-        if (bounceAllowed()) { window.location.replace("signin.html?mfa=1&next=dashboard.html"); return; }
-        return showNotSynced("Two-factor check failed. Sign out and sign back in.");
-      }
-    }
-    if (r.status === 404 || r.status === 401 || r.status === 403) return showNotSynced("Not synced yet");
-    if (!r.ok) return showNotSynced("Couldn't load your Robinhood balance.");
-    const data = await r.json();
-    const bp = Number(data.buyingPower);
-    lastBuyingPower = Number.isFinite(bp) ? bp : null;
-    $("balance").textContent = money(Number(data.total) || 0);
-    $("available").textContent = money(lastBuyingPower || 0);
-    $("balance-status").textContent = "Robinhood MCP account";
-    $("balance-status").classList.remove("err");
-    $("balance-updated").textContent = data.asOf ? formatEt(data.asOf) : "";
-    updateMaxHint();
-    const list = $("holdings");
-    list.replaceChildren();
-    const holdings = Array.isArray(data.holdings) ? data.holdings : [];
-    if (!holdings.length) {
-      lastHoldings.clear();
-      list.hidden = true;
-      return;
-    }
+  $("balance-updated").textContent = updatedText != null ? updatedText : (data.asOf ? formatEt(data.asOf) : "");
+  updateMaxHint();
+  const list = $("holdings");
+  list.replaceChildren();
+  const holdings = Array.isArray(data.holdings) ? data.holdings : [];
+  if (!holdings.length) {
+    lastHoldings.clear();
+    list.hidden = true;
+  } else {
     lastHoldings.clear();
     holdings.forEach((h) => {
       const li = document.createElement("li");
@@ -728,9 +740,108 @@ async function loadBalance() {
       list.appendChild(li);
     });
     list.hidden = false;
+  }
+  if (cm.open) cmRenderPosition();
+}
+
+async function loadBalance() {
+  showNotSynced("Loading…");
+  $("balance-status").classList.remove("err");
+  try {
+    const res = await fetchBalanceJson();
+    if (res.error) return applyBalanceError(res.error);
+    applyBalanceData(res.data);
   } catch {
     showNotSynced("Couldn't load your Robinhood balance.");
   }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let refreshBusy = false;
+
+function setBalanceUpdated(text) { $("balance-updated").textContent = text || ""; }
+
+function snapshotIsFresh(data, beforeAsOf, requestId) {
+  if (!data) return false;
+  if (requestId && data.requestId && data.requestId === requestId) return true;
+  const next = data.asOf && Date.parse(data.asOf);
+  const prev = beforeAsOf && Date.parse(beforeAsOf);
+  if (Number.isFinite(next) && Number.isFinite(prev) && next > prev) return true;
+  return false;
+}
+
+async function refreshBalance() {
+  const btn = $("bal-refresh");
+  if (!btn || refreshBusy) return;
+  refreshBusy = true;
+  btn.disabled = true;
+  btn.classList.add("spin");
+  btn.setAttribute("aria-busy", "true");
+  const pollMs = Math.max(200, Number(btn.dataset.pollMs) || 5000);
+  const timeoutMs = Math.max(pollMs, Number(btn.dataset.timeoutMs) || 180000);
+  const beforeAsOf = lastBalanceAsOf;
+  setBalanceUpdated("Refreshing…");
+  try {
+    // Fast re-read of the stored snapshot so the card is current while the bot pulls a new one.
+    try {
+      const cur = await fetchBalanceJson();
+      if (cur.data) applyBalanceData(cur.data, "Refreshing…");
+    } catch { /* keep what's on screen */ }
+
+    const r = await fetch(API + "/rh/refresh", { method: "POST", headers: await authHeaders() });
+    const d = await r.json().catch(() => ({}));
+    if (r.status === 429) {
+      let left = Math.max(1, Number(d.retryAfterSec) || Number(d.cooldownSec) || 60);
+      while (left > 0) {
+        setBalanceUpdated("Try again in " + left + "s");
+        await sleep(1000);
+        left--;
+      }
+      setBalanceUpdated(lastBalanceAsOf ? formatEt(lastBalanceAsOf) : "");
+      return;
+    }
+    if (!r.ok) {
+      setBalanceUpdated(d.error === "webhook_setup" ? "Refresh isn't set up yet." : "Couldn't start a refresh. Try again shortly.");
+      return;
+    }
+    const requestId = d.requestId || null;
+    const start = Date.now();
+    let found = false;
+    while (Date.now() - start < timeoutMs) {
+      await sleep(pollMs);
+      let cur;
+      try { cur = await fetchBalanceJson(); } catch { continue; }
+      if (cur.data && snapshotIsFresh(cur.data, beforeAsOf, requestId)) {
+        applyBalanceData(cur.data, "Updated just now");
+        loadHistory();
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      try {
+        const cur = await fetchBalanceJson();
+        if (cur.data) applyBalanceData(cur.data, "Still waiting on Robinhood — showing latest");
+        else setBalanceUpdated("Still waiting on Robinhood — showing latest");
+      } catch {
+        setBalanceUpdated("Still waiting on Robinhood — showing latest");
+      }
+      loadHistory();
+    }
+  } catch {
+    setBalanceUpdated("Couldn't start a refresh. Try again shortly.");
+  } finally {
+    refreshBusy = false;
+    btn.classList.remove("spin");
+    btn.removeAttribute("aria-busy");
+    btn.disabled = false;
+  }
+}
+
+function initBalanceRefresh() {
+  const btn = $("bal-refresh");
+  if (!btn) return;
+  btn.addEventListener("click", () => refreshBalance());
 }
 
 /* ------------------------------ init ------------------------------ */
@@ -738,6 +849,7 @@ function init() {
   syncTopbarOffset();
   window.addEventListener("resize", syncTopbarOffset);
   loadBalance();
+  initBalanceRefresh();
   initTrading();
   initAi();
   initWatchlist();
