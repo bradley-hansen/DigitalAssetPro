@@ -20,6 +20,7 @@
 //                       {total, buyingPower, holdings:[{symbol, qty, value, assetClass?, averageCost?, costBasis?, dayChange?}], asOf, requestId?}
 //   GET  /chart?symbol=STRK&range=1d|7d|1m|1y|all[&asset=stock]   price history (public market data via chart.js;
 //                       owner + 2FA like /recs, or the bot Bearer token)
+//   GET  /quotes?symbols=STRK:crypto,KO:stock   live prices (same sources and auth as /chart)
 //   GET  /rh/snapshot , GET /bot/rh/snapshot
 //                       Authorization: Bearer DAP_SYNC_TOKEN  (read back the stored snapshot)
 //                       Holdings P/L on the dashboard is value - costBasis (costBasis = averageCost * qty when only average cost is sent).
@@ -95,14 +96,14 @@ export default {
       } catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
     }
 
-    if (url.pathname === "/chart") {
+    if (url.pathname === "/chart" || url.pathname === "/quotes") {
       if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
       try {
         if (!(await syncAuth(request, env))) {
           const a = await ownerAuth(request, env, cors);
           if (a.response) return a.response;
         }
-        return await chart.handle(request, url, env, cors);
+        return url.pathname === "/quotes" ? await chart.handleQuotes(request, url, env, cors) : await chart.handle(request, url, env, cors);
       } catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
     }
 
@@ -190,7 +191,7 @@ function corsHeaders(origin) {
   return h;
 }
 function json(obj, status, cors) {
-  return new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", ...cors } });
+  return new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", "Cache-Control": "private, no-store, no-cache", ...cors } });
 }
 const normEmail = (e) => String(e || "").trim().toLowerCase();
 const validEmail = (e) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(e) && e.length <= 254;

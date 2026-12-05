@@ -3,8 +3,8 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=30";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=30";
+import { watchUser, signOutUser } from "./auth.js?v=31";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=31";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -596,7 +596,7 @@ async function loadHistory() {
     histState = "error"; histPoints = []; histFirstAt = null; drawChart(); return;
   }
   try {
-    const r = await fetch(`${API}/rh/history?range=${encodeURIComponent(histRange)}`, { headers: await authHeaders() });
+    const r = await fetch(`${API}/rh/history?range=${encodeURIComponent(histRange)}&t=${Date.now()}`, { headers: await authHeaders(), cache: "no-store" });
     if (r.status === 401) {
       const e = await r.json().catch(() => ({}));
       if (e.error === "mfa_required" && bounceAllowed()) {
@@ -665,7 +665,9 @@ function showNotSynced(msg) {
 async function fetchBalanceJson() {
   if (!currentUser || !currentUser.getIdToken) return { error: "nosignin" };
   const headers = mfaHeaders(currentUser.uid, await currentUser.getIdToken());
-  const r = await fetch(API + "/rh/balance", { headers });
+  // cache:'no-store' + a busting query: GET /rh/balance had no Cache-Control, so browsers
+  // (especially on phones) reused the first snapshot and the poller never saw the bot's push.
+  const r = await fetch(API + "/rh/balance?t=" + Date.now(), { headers, cache: "no-store" });
   if (r.status === 401) {
     const e = await r.json().catch(() => ({}));
     if (e.error === "mfa_required") return { error: "mfa_required" };
@@ -685,11 +687,15 @@ function applyBalanceError(err) {
 }
 
 /** Render a /rh/balance payload. updatedText overrides the "Updated …" line when set. Does not blank the card first. */
-function applyBalanceData(data, updatedText) {
+function applyBalanceData(data, updatedText, opts) {
+  const live = !!(opts && opts.live);
   const bp = Number(data.buyingPower);
   lastBuyingPower = Number.isFinite(bp) ? bp : null;
-  lastBalanceAsOf = data.asOf || null;
-  lastBalanceRequestId = data.requestId || null;
+  // Live-price estimates must not overwrite the snapshot asOf/requestId the poller compares against.
+  if (!live) {
+    lastBalanceAsOf = data.asOf || null;
+    lastBalanceRequestId = data.requestId || null;
+  }
   $("balance").textContent = money(Number(data.total) || 0);
   $("available").textContent = money(lastBuyingPower || 0);
   $("balance-status").textContent = "Robinhood MCP account";
@@ -757,9 +763,106 @@ async function loadBalance() {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const REFRESH_PENDING_KEY = "dap-bal-refresh";
+const REFRESH_POLL_MS = 5000;
+const REFRESH_TIMEOUT_MS = 300000;   // 5 min: the bot's Robinhood pull often takes 2–3 min
 let refreshBusy = false;
+let refreshTick = 0;
+let refreshPoll = 0;
+
+
+function showSyncDot(on) {
+  const el = $("bal-sync");
+  if (!el) return;
+  el.hidden = !on;
+}
+
+/** Recompute holdings as qty × live price, total = buying power + sum(values). Returns true if at least one price applied. */
+function applyLiveHoldings(quotes) {
+  const holdings = [...lastHoldings.values()].map((h) => ({ ...h }));
+  if (!holdings.length) return false;
+  let priced = 0, sum = 0;
+  for (const h of holdings) {
+    const q = quotes[String(h.symbol || "").toUpperCase()];
+    const px = q && Number(q.price);
+    const qty = Number(h.qty);
+    if (px > 0 && Number.isFinite(qty)) {
+      h.value = qty * px;
+      priced++;
+    }
+    sum += Number(h.value) || 0;
+  }
+  if (!priced) return false;
+  const bp = Number(lastBuyingPower);
+  const cash = Number.isFinite(bp) ? bp : 0;
+  applyBalanceData({ total: cash + sum, buyingPower: cash, holdings, asOf: lastBalanceAsOf, requestId: lastBalanceRequestId }, "Updated just now (live prices)", { live: true });
+  return true;
+}
+
+async function tryLiveQuotes() {
+  const holdings = [...lastHoldings.values()];
+  if (!holdings.length) return false;
+  const specs = holdings.map((h) => ({
+    sym: String(h.symbol || "").toUpperCase(),
+    asset: String(h.assetClass || "").toLowerCase() === "crypto" ? "crypto" : "stock",
+  })).filter((s) => s.sym);
+  if (!specs.length) return false;
+  const quotes = {};
+  try {
+    const qs = specs.map((s) => encodeURIComponent(s.sym) + ":" + s.asset).join(",");
+    const r = await fetch(API + "/quotes?symbols=" + qs + "&t=" + Date.now(), { headers: await authHeaders(), cache: "no-store" });
+    if (r.ok) {
+      const d = await r.json();
+      Object.assign(quotes, (d && d.quotes) || {});
+    }
+  } catch { /* browser fallback below */ }
+  const missing = specs.filter((s) => !(quotes[s.sym] && Number(quotes[s.sym].price) > 0));
+  if (missing.length) {
+    await Promise.all(missing.map(async (s) => {
+      if (s.asset !== "crypto") return;
+      try {
+        const rec = recFor(s.sym);
+        const prod = (rec && rec.coinbaseProduct) || s.sym;
+        const d = await getJson(`${CB_API}/products/${encodeURIComponent(prod)}-USD/ticker`);
+        const px = Number(d && d.price);
+        if (px > 0) quotes[s.sym] = { price: px, source: "coinbase", asset: "crypto" };
+      } catch { /* leave missing */ }
+    }));
+  }
+  return applyLiveHoldings(quotes);
+}
 
 function setBalanceUpdated(text) { $("balance-updated").textContent = text || ""; }
+
+function refreshTiming() {
+  const btn = $("bal-refresh");
+  const pollMs = Math.max(200, Number(btn && btn.dataset.pollMs) || REFRESH_POLL_MS);
+  const timeoutMs = Math.max(pollMs, Number(btn && btn.dataset.timeoutMs) || REFRESH_TIMEOUT_MS);
+  return { pollMs, timeoutMs };
+}
+
+function formatElapsed(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+}
+
+function waitingText(startedAt) {
+  return "Getting fresh numbers from Robinhood… (about 2–3 min) " + formatElapsed(Date.now() - startedAt);
+}
+
+function savePending(p) {
+  try { sessionStorage.setItem(REFRESH_PENDING_KEY, JSON.stringify(p)); } catch { /* private mode */ }
+}
+function loadPending() {
+  try {
+    const p = JSON.parse(sessionStorage.getItem(REFRESH_PENDING_KEY) || "null");
+    if (!p || !p.startedAt) return null;
+    return p;
+  } catch { return null; }
+}
+function clearPending() {
+  try { sessionStorage.removeItem(REFRESH_PENDING_KEY); } catch { /* ignore */ }
+}
 
 function snapshotIsFresh(data, beforeAsOf, requestId) {
   if (!data) return false;
@@ -770,27 +873,149 @@ function snapshotIsFresh(data, beforeAsOf, requestId) {
   return false;
 }
 
+function setRefreshingUi(on, startedAt) {
+  const btn = $("bal-refresh");
+  if (!btn) return;
+  if (on) {
+    btn.disabled = true;
+    btn.classList.add("spin");
+    btn.setAttribute("aria-busy", "true");
+    if (startedAt) setBalanceUpdated(waitingText(startedAt));
+  } else {
+    btn.disabled = false;
+    btn.classList.remove("spin");
+    btn.removeAttribute("aria-busy");
+  }
+}
+
+function stopRefreshTimers() {
+  clearInterval(refreshTick);
+  clearTimeout(refreshPoll);
+  refreshTick = 0;
+  refreshPoll = 0;
+}
+
+function finishRefreshSuccess(data) {
+  stopRefreshTimers();
+  clearPending();
+  refreshBusy = false;
+  showSyncDot(false);
+  applyBalanceData(data, "Updated just now");
+  setRefreshingUi(false);
+  loadHistory();
+}
+
+async function finishRefreshTimeout(pending) {
+  stopRefreshTimers();
+  // One last fetch: the bot's push can land right at the deadline.
+  try {
+    const cur = await fetchBalanceJson();
+    if (cur.data && pending && snapshotIsFresh(cur.data, pending.beforeAsOf, pending.requestId)) {
+      finishRefreshSuccess(cur.data);
+      return;
+    }
+    clearPending();
+    refreshBusy = false;
+    showSyncDot(false);
+    setRefreshingUi(false);
+    // If live prices are already on screen, do not revert to a stale cached snapshot.
+    if (pending && pending.silent) setBalanceUpdated("Still waiting on Robinhood — showing latest");
+    else if (cur.data) applyBalanceData(cur.data, "Still waiting on Robinhood — showing latest");
+    else setBalanceUpdated("Still waiting on Robinhood — showing latest");
+  } catch {
+    clearPending();
+    refreshBusy = false;
+    showSyncDot(false);
+    setRefreshingUi(false);
+    setBalanceUpdated("Still waiting on Robinhood — showing latest");
+  }
+  loadHistory();
+}
+
+async function pollRefreshOnce(pending) {
+  const { timeoutMs } = refreshTiming();
+  if (Date.now() - pending.startedAt >= timeoutMs) {
+    await finishRefreshTimeout(pending);
+    return "done";
+  }
+  try {
+    const cur = await fetchBalanceJson();
+    if (cur.data && snapshotIsFresh(cur.data, pending.beforeAsOf, pending.requestId)) {
+      finishRefreshSuccess(cur.data);
+      return "done";
+    }
+  } catch { /* keep waiting */ }
+  return "wait";
+}
+
+function startRefreshWatch(pending) {
+  stopRefreshTimers();
+  refreshBusy = true;
+  savePending(pending);
+  if (pending.silent) {
+    setRefreshingUi(false);
+    showSyncDot(true);
+  } else {
+    showSyncDot(false);
+    setRefreshingUi(true, pending.startedAt);
+    refreshTick = setInterval(() => {
+      if (refreshBusy && loadPending() && !loadPending().silent) setBalanceUpdated(waitingText(pending.startedAt));
+    }, 1000);
+  }
+  const { pollMs, timeoutMs } = refreshTiming();
+  const loop = async () => {
+    const st = await pollRefreshOnce(pending);
+    if (st !== "wait") return;
+    const left = timeoutMs - (Date.now() - pending.startedAt);
+    if (left <= 0) { await finishRefreshTimeout(pending); return; }
+    refreshPoll = setTimeout(loop, Math.min(pollMs, Math.max(50, left)));
+  };
+  loop();
+}
+
+function abortRefreshUi() {
+  stopRefreshTimers();
+  refreshBusy = false;
+  showSyncDot(false);
+  setRefreshingUi(false);
+}
+
 async function refreshBalance() {
   const btn = $("bal-refresh");
-  if (!btn || refreshBusy) return;
-  refreshBusy = true;
-  btn.disabled = true;
-  btn.classList.add("spin");
-  btn.setAttribute("aria-busy", "true");
-  const pollMs = Math.max(200, Number(btn.dataset.pollMs) || 5000);
-  const timeoutMs = Math.max(pollMs, Number(btn.dataset.timeoutMs) || 180000);
+  if (!btn) return;
+  // Already waiting on a Robinhood pull: just refresh live prices again, do not re-POST.
+  if (refreshBusy) {
+    if (loadPending()) await tryLiveQuotes();
+    return;
+  }
+  const startedAt = Date.now();
   const beforeAsOf = lastBalanceAsOf;
-  setBalanceUpdated("Refreshing…");
-  try {
-    // Fast re-read of the stored snapshot so the card is current while the bot pulls a new one.
-    try {
-      const cur = await fetchBalanceJson();
-      if (cur.data) applyBalanceData(cur.data, "Refreshing…");
-    } catch { /* keep what's on screen */ }
+  btn.classList.add("spin");
+  btn.disabled = true;
+  btn.setAttribute("aria-busy", "true");
+  let liveOk = false;
+  try { liveOk = await tryLiveQuotes(); } catch { liveOk = false; }
+  // Stop the button spinner immediately; hang it only if we have to wait on Robinhood with no live prices.
+  if (liveOk) {
+    btn.classList.remove("spin");
+    btn.disabled = false;
+    btn.removeAttribute("aria-busy");
+    showSyncDot(true);
+  } else {
+    setRefreshingUi(true, startedAt);
+  }
 
-    const r = await fetch(API + "/rh/refresh", { method: "POST", headers: await authHeaders() });
+  refreshBusy = true;
+  try {
+    const r = await fetch(API + "/rh/refresh", { method: "POST", headers: await authHeaders(), cache: "no-store" });
     const d = await r.json().catch(() => ({}));
     if (r.status === 429) {
+      if (liveOk) {
+        refreshBusy = false;
+        showSyncDot(false);
+        return; // keep "Updated just now (live prices)"
+      }
+      abortRefreshUi();
       let left = Math.max(1, Number(d.retryAfterSec) || Number(d.cooldownSec) || 60);
       while (left > 0) {
         setBalanceUpdated("Try again in " + left + "s");
@@ -801,55 +1026,55 @@ async function refreshBalance() {
       return;
     }
     if (!r.ok) {
+      if (liveOk) { refreshBusy = false; showSyncDot(false); return; }
+      abortRefreshUi();
       setBalanceUpdated(d.error === "webhook_setup" ? "Refresh isn't set up yet." : "Couldn't start a refresh. Try again shortly.");
       return;
     }
-    const requestId = d.requestId || null;
-    const start = Date.now();
-    let found = false;
-    while (Date.now() - start < timeoutMs) {
-      await sleep(pollMs);
-      let cur;
-      try { cur = await fetchBalanceJson(); } catch { continue; }
-      if (cur.data && snapshotIsFresh(cur.data, beforeAsOf, requestId)) {
-        applyBalanceData(cur.data, "Updated just now");
-        loadHistory();
-        found = true;
-        break;
-      }
-    }
-    if (!found) {
-      try {
-        const cur = await fetchBalanceJson();
-        if (cur.data) applyBalanceData(cur.data, "Still waiting on Robinhood — showing latest");
-        else setBalanceUpdated("Still waiting on Robinhood — showing latest");
-      } catch {
-        setBalanceUpdated("Still waiting on Robinhood — showing latest");
-      }
-      loadHistory();
-    }
+    startRefreshWatch({ requestId: d.requestId || null, startedAt, beforeAsOf: beforeAsOf || lastBalanceAsOf, silent: liveOk });
   } catch {
+    if (liveOk) { refreshBusy = false; showSyncDot(false); return; }
+    abortRefreshUi();
     setBalanceUpdated("Couldn't start a refresh. Try again shortly.");
-  } finally {
-    refreshBusy = false;
-    btn.classList.remove("spin");
-    btn.removeAttribute("aria-busy");
-    btn.disabled = false;
   }
+}
+
+async function resumePendingRefresh() {
+  const pending = loadPending();
+  if (!pending || refreshBusy) return;
+  try {
+    const cur = await fetchBalanceJson();
+    if (cur.data && snapshotIsFresh(cur.data, pending.beforeAsOf, pending.requestId)) {
+      finishRefreshSuccess(cur.data);
+      return;
+    }
+  } catch { /* continue */ }
+  let liveOk = false;
+  try { liveOk = await tryLiveQuotes(); } catch { liveOk = false; }
+  startRefreshWatch({ ...pending, silent: !!(liveOk || pending.silent) });
 }
 
 function initBalanceRefresh() {
   const btn = $("bal-refresh");
   if (!btn) return;
   btn.addEventListener("click", () => refreshBalance());
+  // Background tabs throttle timers; poll as soon as the page is visible again.
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    const p = loadPending();
+    if (p && refreshBusy) pollRefreshOnce(p);
+  });
+  window.addEventListener("pageshow", () => {
+    if (!refreshBusy) resumePendingRefresh();
+  });
 }
 
 /* ------------------------------ init ------------------------------ */
 function init() {
   syncTopbarOffset();
   window.addEventListener("resize", syncTopbarOffset);
-  loadBalance();
   initBalanceRefresh();
+  loadBalance().then(() => resumePendingRefresh());
   initTrading();
   initAi();
   initWatchlist();

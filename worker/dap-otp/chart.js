@@ -8,6 +8,7 @@
 
 const CB = "https://api.exchange.coinbase.com";
 const KR = "https://api.kraken.com/0/public/OHLC";
+const KR_TICKER = "https://api.kraken.com/0/public/Ticker";
 const CG = "https://api.coingecko.com/api/v3";
 const YH = "https://query1.finance.yahoo.com/v8/finance/chart";
 const UA = "dap-otp-chart/1.0 (+https://digitalassetpro.io)";
@@ -160,6 +161,66 @@ export async function loadSeries(env, { symbol, asset, range, product }) {
   throw new Error("upstream " + errs.map(([n, m]) => `${n}=${m}`).join(" "));
 }
 
+
+export async function loadQuote(env, { symbol, asset, product }) {
+  if (asset === "stock") return { source: "yahoo", price: await yahooPrice(symbol) };
+  const prod = product || symbol;
+  const errs = [];
+  const sources = [
+    ["coinbase", () => coinbasePrice(prod)],
+    ["kraken", () => krakenPrice(symbol)],
+    ["coingecko", () => geckoPrice(env, symbol)],
+  ];
+  for (const [name, run] of sources) {
+    try { return { source: name, price: await run() }; }
+    catch (e) { errs.push([name, e instanceof Unsupported ? "unsupported" : String(e && e.message || e)]); }
+  }
+  if (errs.every(([, m]) => m === "unsupported")) throw new Unsupported("no_source");
+  throw new Error("upstream " + errs.map(([n, m]) => `${n}=${m}`).join(" "));
+}
+
+async function coinbasePrice(product) {
+  const d = await getJson(`${CB}/products/${encodeURIComponent(product)}-USD/ticker`);
+  const p = Number(d && d.price);
+  if (!(p > 0)) throw new Error("bad_ticker");
+  return p;
+}
+
+async function krakenPrice(symbol) {
+  const d = await getJson(`${KR_TICKER}?pair=${encodeURIComponent((KR_ALIAS[symbol] || symbol) + "USD")}`);
+  if (d && Array.isArray(d.error) && d.error.length) {
+    if (d.error.some((e) => /Unknown asset pair/i.test(e))) throw new Unsupported("kraken_unknown_pair");
+    throw new Error("upstream_kraken:" + String(d.error[0]).slice(0, 40));
+  }
+  const res = d && d.result;
+  const key = res && Object.keys(res)[0];
+  const p = Number(key && res[key] && res[key].c && res[key].c[0]);
+  if (!(p > 0)) throw new Unsupported("no_kraken_ticker");
+  return p;
+}
+
+async function geckoPrice(env, symbol) {
+  const id = await geckoId(env, symbol);
+  if (!id) throw new Unsupported("no_gecko_id");
+  const d = await getJson(`${CG}/simple/price?ids=${encodeURIComponent(id)}&vs_currencies=usd`);
+  const p = Number(d && d[id] && d[id].usd);
+  if (!(p > 0)) throw new Unsupported("no_gecko_price");
+  return p;
+}
+
+async function yahooPrice(symbol) {
+  const d = await getJson(`${YH}/${encodeURIComponent(symbol)}?range=1d&interval=1m&includePrePost=true`, { headers: { "User-Agent": "Mozilla/5.0 (compatible; dap-otp-chart/1.0)" } });
+  const res = d && d.chart && d.chart.result && d.chart.result[0];
+  const meta = res && res.meta;
+  let p = Number(meta && (meta.regularMarketPrice || meta.postMarketPrice || meta.previousClose));
+  if (!(p > 0) && res) {
+    const closes = (res.indicators && res.indicators.quote && res.indicators.quote[0] && res.indicators.quote[0].close) || [];
+    for (let i = closes.length - 1; i >= 0; i--) { if (Number(closes[i]) > 0) { p = Number(closes[i]); break; } }
+  }
+  if (!(p > 0)) throw new Unsupported("no_stock_price");
+  return p;
+}
+
 export function createChart({ json }) {
   async function handle(request, url, env, cors) {
     if (request.method !== "GET") return json({ error: "not_found" }, 404, cors);
@@ -202,5 +263,34 @@ export function createChart({ json }) {
       return json({ error: "upstream_error", detail: String(e && e.message || e).slice(0, 80), message: "Price history is temporarily unavailable. Try again shortly." }, 502, cors);
     }
   }
-  return { handle };
+
+  async function handleQuotes(request, url, env, cors) {
+    if (request.method !== "GET") return json({ error: "not_found" }, 404, cors);
+    const raw = String(url.searchParams.get("symbols") || "").trim();
+    const assetParam = String(url.searchParams.get("assets") || url.searchParams.get("asset") || "").trim();
+    const parts = raw.split(",").map((s) => s.trim()).filter(Boolean).slice(0, 40);
+    if (!parts.length) return json({ error: "invalid_symbols" }, 400, cors);
+    const assetList = assetParam.split(",").map((s) => s.trim().toLowerCase());
+    const items = [];
+    for (let i = 0; i < parts.length; i++) {
+      const bits = parts[i].split(":");
+      const symbol = String(bits[0] || "").trim().toUpperCase().replace(/-USD$/, "");
+      const asset = String(bits[1] || assetList[i] || "crypto").toLowerCase() === "stock" ? "stock" : "crypto";
+      const symOk = asset === "stock" ? /^[A-Z]{1,5}([.-][A-Z]{1,2})?$/.test(symbol) : /^[A-Z0-9]{2,10}$/.test(symbol);
+      if (!symOk) return json({ error: "invalid_symbol", symbol }, 400, cors);
+      items.push({ symbol, asset, product: symbol });
+    }
+    const quotes = {};
+    await Promise.all(items.map(async (it) => {
+      try {
+        const q = await loadQuote(env, it);
+        quotes[it.symbol] = { price: q.price, source: q.source, asset: it.asset };
+      } catch (e) {
+        quotes[it.symbol] = { error: e instanceof Unsupported ? "unsupported" : "unavailable", asset: it.asset };
+      }
+    }));
+    return json({ quotes, fetchedAt: new Date().toISOString() }, 200, cors);
+  }
+
+  return { handle, handleQuotes };
 }

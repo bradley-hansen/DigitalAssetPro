@@ -86,6 +86,12 @@ button{font:inherit;cursor:pointer}
 .bal-refresh:disabled{opacity:.75;cursor:default}
 .bal-refresh.spin svg{animation:bal-spin .8s linear infinite}
 @keyframes bal-spin{to{transform:rotate(360deg)}}
+.bal-updated-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:8px}
+.balance .muted#balance-updated,.bal-updated-row .muted{margin-top:0}
+.bal-sync{display:inline-flex;align-items:center;gap:6px;color:var(--muted);font-size:.75rem;white-space:nowrap}
+.bal-sync[hidden]{display:none}
+.bal-sync i{width:7px;height:7px;border-radius:50%;background:var(--cyan);flex:none;box-shadow:0 0 0 0 rgba(56,189,248,.55);animation:bal-dot 1.4s ease-out infinite}
+@keyframes bal-dot{70%{box-shadow:0 0 0 6px rgba(56,189,248,0)}100%{box-shadow:0 0 0 0 rgba(56,189,248,0)}}
 @media (max-width:1023px){
   .bal-refresh{width:36px;height:36px}
   .bal-refresh svg{width:18px;height:18px}
