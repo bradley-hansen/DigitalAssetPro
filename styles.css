@@ -2,6 +2,7 @@
   --bg:#070d1a; --bg2:#0b1426; --panel:#0e1a2f; --panel2:#12223b; --line:#1e3350;
   --text:#e6edf7; --muted:#8a9bb5; --cyan:#38bdf8; --green:#22e3a0; --green-btn:#27d98c;
   --red:#ff5d6c; --amber:#f2b84b; --blue:#2f7df6;
+  --topbar-offset:72px;
 }
 *{box-sizing:border-box}
 html,body{margin:0;min-height:100%}
@@ -55,8 +56,15 @@ button{font:inherit;cursor:pointer}
 .btn-ghost:hover{border-color:var(--cyan)}
 
 .demo-banner{margin:14px 18px 0;padding:8px 12px;border-radius:10px;font-size:.8rem;color:#f6d99b;background:rgba(242,184,75,.08);border:1px solid rgba(242,184,75,.35)}
-.grid{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:16px;padding:16px 18px 28px;max-width:1280px;margin:0 auto}
+.grid{display:grid;grid-template-columns:1fr;gap:16px;padding:16px 18px 28px;max-width:1280px;margin:0 auto}
 .left{display:flex;flex-direction:column;gap:16px;min-width:0}
+/* Phone / tablet: keep the original stack (balance, chart, orders, trade, watchlist, auto). */
+.rail{display:contents}
+.left{order:1}
+#orders-card{order:2}
+#ticket{order:3}
+.watch{order:4}
+.auto{order:5;margin-top:0}
 .card{background:linear-gradient(180deg,var(--panel),#0b1629);border:1px solid var(--line);border-radius:14px;padding:18px;min-width:0}
 .top-row{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,1.1fr);gap:0;padding:0;overflow:hidden;border-color:rgba(56,189,248,.4);box-shadow:0 0 30px -12px rgba(56,189,248,.5)}
 .balance{padding:20px;background:linear-gradient(160deg,rgba(56,189,248,.16),transparent 70%)}
@@ -118,9 +126,33 @@ button{font:inherit;cursor:pointer}
 .toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:#16273f;border:1px solid var(--cyan);padding:10px 16px;border-radius:10px;font-size:.85rem;z-index:50;max-width:92vw}
 .loading{min-height:100vh;display:grid;place-items:center;color:var(--muted)}
 
-@media (max-width:980px){
-  .grid{grid-template-columns:1fr}
+@media (max-width:1023px){
   .rows{max-height:none}
+}
+@media (min-width:1024px){
+  .grid{
+    grid-template-columns:minmax(0,1fr) 340px;
+    grid-template-areas:
+      "watch rail"
+      "main  rail"
+      "auto  rail";
+    align-items:start;
+    max-width:1400px;
+  }
+  .watch{grid-area:watch;order:initial}
+  .left{grid-area:main;order:initial}
+  .auto{grid-area:auto;order:initial}
+  #ticket,#orders-card{order:initial}
+  .rail{
+    display:flex;flex-direction:column;gap:16px;grid-area:rail;order:initial;
+    position:sticky;top:var(--topbar-offset);
+    max-height:calc(100vh - var(--topbar-offset) - 12px);
+    overflow-y:auto;align-self:start;min-width:0;
+    /* hide scrollbar gutter jump; keep scroll */
+    scrollbar-width:thin;
+  }
+  .ticket{margin-bottom:0;scroll-margin-top:var(--topbar-offset)}
+  .rows{max-height:min(560px, calc(100vh - 240px))}
 }
 @media (max-width:640px){
   .top-row{grid-template-columns:1fr}
@@ -201,7 +233,8 @@ button{font:inherit;cursor:pointer}
 .remember input{accent-color:var(--green-btn);width:16px;height:16px}
 
 /* ---------- trade ticket + orders ---------- */
-.ticket{margin-bottom:16px}
+.ticket{margin-bottom:0}
+.ticket.flash{box-shadow:0 0 0 2px var(--cyan),0 0 28px rgba(56,189,248,.55);transition:box-shadow .15s ease}
 .ticket h3{margin:0 0 12px;font-size:1rem}
 .seg{display:grid;grid-template-columns:1fr 1fr;gap:6px;background:var(--bg2);border:1px solid var(--line);border-radius:10px;padding:4px;margin-bottom:10px}
 .seg button{border:0;background:transparent;color:var(--muted);border-radius:7px;padding:8px 0;font-weight:600;font-size:.88rem}
@@ -235,3 +268,15 @@ button{font:inherit;cursor:pointer}
 .tag{font-size:.68rem;color:var(--muted);border:1px solid var(--line);border-radius:6px;padding:1px 6px;margin-left:6px;vertical-align:middle}
 .o-cancel{background:transparent;border:1px solid rgba(255,93,108,.5);color:var(--red);border-radius:8px;padding:5px 10px;font-size:.78rem}
 @media (max-width:640px){ .tf-row{grid-template-columns:1fr} .orders li{grid-template-columns:1fr} .orders .o-right{justify-content:flex-start} }
+
+/* ---------- crypto watchlist ---------- */
+.watch-top{padding:12px 12px 0}
+.watch-top .seg{margin-bottom:4px}
+.watch-note{padding:4px 4px 8px;margin:0;line-height:1.35}
+.badge.soon{color:var(--muted);border-color:var(--line);background:transparent;font-weight:500}
+.price .unavail{color:var(--muted);font-weight:500;font-size:.72rem}
+.price{font-variant-numeric:tabular-nums}
+@media (max-width:640px){
+  .watch-head,.row-main{grid-template-columns:1.15fr .95fr .9fr}
+  .price{font-size:.88rem}
+}

@@ -1,8 +1,9 @@
 // AI Invest dashboard. Protected: signed-out visitors are sent to signin.html.
-// Watchlist, chart and AI chat are clearly-labeled SAMPLE data. Balance comes from the Robinhood MCP
-// snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=15";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=15";
+// Stock watchlist, chart and AI chat are clearly-labeled SAMPLE data. Crypto watchlist prices are live
+// indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
+// Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
+import { watchUser, signOutUser } from "./auth.js?v=16";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=16";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -296,16 +297,19 @@ async function loadBalance() {
 
 /* ------------------------------ init ------------------------------ */
 function init() {
+  syncTopbarOffset();
+  window.addEventListener("resize", syncTopbarOffset);
   loadBalance();
   initTrading();
+  initWatchlist();
   CHAT_SEED.forEach((m) => addMsg(m.text, m.who, m.meta));
-  renderRows();
+  renderWatch();
   drawChart();
 
-  $("search").addEventListener("input", (e) => renderRows(e.target.value));
+  $("search").addEventListener("input", (e) => renderWatch(e.target.value));
   $("rows").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-act]");
-    if (b) prefillTicket(b.dataset.act, b.dataset.sym);
+    if (b) prefillTicket(b.dataset.act, b.dataset.sym, b.dataset.asset);
   });
   $("ask-form").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -485,13 +489,30 @@ async function submitTicket() {
   }
 }
 
-function prefillTicket(side, sym) {
-  ticket.asset = "stock"; ticket.side = side === "sell" ? "sell" : "buy";
+function prefillTicket(side, sym, asset) {
+  ticket.asset = asset === "crypto" ? "crypto" : "stock"; ticket.side = side === "sell" ? "sell" : "buy";
   resetReview(); showTicketError("");
   $("t-symbol").value = sym;
   syncTicketUi();
-  $("ticket").scrollIntoView({ behavior: "smooth", block: "start" });
-  setTimeout(() => $("t-amount").focus({ preventScroll: true }), 300);
+  const el = $("ticket");
+  const wide = window.matchMedia("(min-width: 1024px)").matches;
+  if (wide) {
+    el.classList.remove("flash");
+    void el.offsetWidth;
+    el.classList.add("flash");
+    clearTimeout(prefillTicket._flash);
+    prefillTicket._flash = setTimeout(() => el.classList.remove("flash"), 1400);
+  } else {
+    el.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+  setTimeout(() => $("t-amount").focus({ preventScroll: wide }), 300);
+}
+
+function syncTopbarOffset() {
+  const bar = document.querySelector(".topbar");
+  if (!bar) return;
+  const h = Math.ceil(bar.getBoundingClientRect().height) + 12;
+  document.documentElement.style.setProperty("--topbar-offset", h + "px");
 }
 
 function renderOrders(list) {
@@ -587,4 +608,201 @@ function initTrading() {
   loadOrders();
   setInterval(() => { if (!document.hidden) loadOrders(); }, 30000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) loadOrders(); });
+}
+
+/* ------------------------------ crypto watchlist (live indicative prices) ------------------------------ */
+const CB_API = "https://api.exchange.coinbase.com";
+const CG_API = "https://api.coingecko.com/api/v3";
+const COINS = [
+  { sym: "BTC", name: "Bitcoin", gecko: "bitcoin" },
+  { sym: "ETH", name: "Ethereum", gecko: "ethereum" },
+  { sym: "SOL", name: "Solana", gecko: "solana" },
+  { sym: "ZEC", name: "Zcash", gecko: "zcash" },
+  { sym: "XRP", name: "XRP", gecko: "ripple" },
+  { sym: "DOGE", name: "Dogecoin", gecko: "dogecoin" },
+  { sym: "ADA", name: "Cardano", gecko: "cardano" },
+  { sym: "LINK", name: "Chainlink", gecko: "chainlink" },
+];
+
+let watchTab = "stock";
+let cryptoQuotes = {};
+let cryptoInflight = null;
+let cryptoTimer = 0;
+
+function moneyCrypto(n) {
+  if (!Number.isFinite(n)) return "—";
+  const abs = Math.abs(n);
+  const max = abs < 0.01 ? 6 : abs < 1 ? 4 : 2;
+  return "$" + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: max });
+}
+
+async function getJson(url) {
+  const r = await fetch(url, { headers: { Accept: "application/json" } });
+  if (!r.ok) throw new Error("http " + r.status);
+  return r.json();
+}
+
+async function loadCryptoQuotes() {
+  if (cryptoInflight) return cryptoInflight;
+  const run = (async () => {
+    const next = {};
+    await Promise.all(COINS.map(async (c) => {
+      try {
+        const stats = await getJson(`${CB_API}/products/${encodeURIComponent(c.sym)}-USD/stats`);
+        const last = Number(stats && stats.last);
+        const open = Number(stats && stats.open);
+        if (!Number.isFinite(last) || last <= 0) throw new Error("bad stats");
+        const chg = Number.isFinite(open) && open > 0 ? ((last - open) / open) * 100 : null;
+        next[c.sym] = { price: last, chg, spark: null };
+      } catch {
+        next[c.sym] = { error: true };
+      }
+    }));
+    const end = Math.floor(Date.now() / 1000);
+    const start = end - 24 * 3600;
+    await Promise.all(COINS.map(async (c) => {
+      if (next[c.sym].error) return;
+      try {
+        const candles = await getJson(`${CB_API}/products/${encodeURIComponent(c.sym)}-USD/candles?granularity=3600&start=${start}&end=${end}`);
+        if (Array.isArray(candles) && candles.length >= 2) {
+          const pts = candles.slice().sort((a, b) => a[0] - b[0]).map((x) => Number(x[4])).filter(Number.isFinite);
+          if (pts.length >= 2) next[c.sym].spark = pts;
+        }
+      } catch { /* price still stands without a spark */ }
+    }));
+    const missing = COINS.filter((c) => next[c.sym] && next[c.sym].error);
+    if (missing.length) {
+      try {
+        const ids = missing.map((c) => c.gecko).join(",");
+        const data = await getJson(`${CG_API}/simple/price?ids=${encodeURIComponent(ids)}&vs_currencies=usd&include_24hr_change=true`);
+        missing.forEach((c) => {
+          const d = data && data[c.gecko];
+          const price = d && Number(d.usd);
+          if (!Number.isFinite(price) || price <= 0) return;
+          const chg = Number(d.usd_24h_change);
+          next[c.sym] = { price, chg: Number.isFinite(chg) ? chg : null, spark: null };
+        });
+      } catch { /* leave as unavailable */ }
+    }
+    cryptoQuotes = next;
+    cryptoQuotes.at = Date.now();
+    if (watchTab === "crypto") renderCryptoRows($("search").value);
+  })();
+  cryptoInflight = run.finally(() => { cryptoInflight = null; });
+  return cryptoInflight;
+}
+
+function renderCryptoRows(filter = "") {
+  const q = (filter == null ? $("search").value : filter).trim().toLowerCase();
+  const list = COINS.filter((c) => !q || c.sym.toLowerCase().includes(q) || c.name.toLowerCase().includes(q));
+  const box = $("rows");
+  box.replaceChildren();
+  if (!list.length) {
+    const e = document.createElement("div");
+    e.className = "empty";
+    e.textContent = "No coins match your search.";
+    box.appendChild(e);
+    return;
+  }
+  const loaded = !!cryptoQuotes.at;
+  if (!loaded) {
+    const e = document.createElement("div");
+    e.className = "empty";
+    e.textContent = "Loading live prices…";
+    box.appendChild(e);
+    return;
+  }
+  list.forEach((c) => {
+    const qte = cryptoQuotes[c.sym] || { error: true };
+    const ok = !qte.error && Number.isFinite(qte.price);
+    const up = ok && qte.chg != null ? qte.chg >= 0 : null;
+    const row = document.createElement("div");
+    row.className = "row";
+    const main = document.createElement("div");
+    main.className = "row-main";
+    const sym = document.createElement("div");
+    sym.className = "sym";
+    const ico = document.createElement("span");
+    ico.className = "ico";
+    ico.textContent = c.sym.slice(0, 2);
+    const ident = document.createElement("div");
+    const b = document.createElement("b");
+    b.textContent = c.sym;
+    const sm = document.createElement("small");
+    sm.textContent = c.name;
+    ident.append(b, sm);
+    sym.append(ico, ident);
+    const price = document.createElement("div");
+    price.className = "price";
+    if (ok) {
+      price.append(document.createTextNode(moneyCrypto(qte.price)));
+      if (qte.chg != null && Number.isFinite(qte.chg)) {
+        const ch = document.createElement("small");
+        ch.className = up ? "up" : "down";
+        ch.textContent = `${up ? "▲" : "▼"} ${Math.abs(qte.chg).toFixed(1)}%`;
+        price.append(ch);
+      }
+    } else {
+      price.append(document.createTextNode("—"));
+      const ch = document.createElement("small");
+      ch.className = "unavail";
+      ch.textContent = "Price unavailable";
+      price.append(ch);
+    }
+    const spark = document.createElement("div");
+    if (ok && qte.spark && qte.spark.length >= 2) {
+      spark.innerHTML = sparkSvg(qte.spark, up !== false);
+    }
+    main.append(sym, price, spark);
+    const actions = document.createElement("div");
+    actions.className = "row-actions";
+    const buy = document.createElement("button");
+    buy.className = "buy"; buy.type = "button"; buy.dataset.act = "buy"; buy.dataset.sym = c.sym; buy.dataset.asset = "crypto"; buy.textContent = "Buy";
+    const sell = document.createElement("button");
+    sell.className = "sell"; sell.type = "button"; sell.dataset.act = "sell"; sell.dataset.sym = c.sym; sell.dataset.asset = "crypto"; sell.textContent = "Sell";
+    const badge = document.createElement("span");
+    badge.className = "badge soon";
+    badge.textContent = "AI call coming soon";
+    actions.append(buy, sell, badge);
+    row.append(main, actions);
+    box.appendChild(row);
+  });
+}
+
+function renderWatch(filter) {
+  const q = filter == null ? $("search").value : filter;
+  if (watchTab === "crypto") renderCryptoRows(q);
+  else renderRows(q);
+}
+
+function setWatchTab(tab) {
+  watchTab = tab === "crypto" ? "crypto" : "stock";
+  document.querySelectorAll("#watch-tabs [data-watch]").forEach((b) => {
+    const on = b.dataset.watch === watchTab;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-pressed", String(on));
+  });
+  $("watch-col1").textContent = watchTab === "crypto" ? "Coin" : "Stock";
+  $("watch-note").textContent = watchTab === "crypto"
+    ? "Live indicative USD prices from Coinbase (CoinGecko fallback). Not Robinhood's price — that's used at order time."
+    : "Sample prices and AI ratings. Not live market data.";
+  $("search").placeholder = watchTab === "crypto" ? "Search coins…" : "Search to find stocks…";
+  $("search").setAttribute("aria-label", watchTab === "crypto" ? "Search coins" : "Search stocks");
+  renderWatch();
+  if (watchTab === "crypto") loadCryptoQuotes();
+}
+
+function initWatchlist() {
+  $("watch-tabs").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-watch]");
+    if (b) setWatchTab(b.dataset.watch);
+  });
+  const tick = () => {
+    if (document.hidden) return;
+    if (watchTab === "crypto" || cryptoQuotes.at) loadCryptoQuotes();
+  };
+  cryptoTimer = setInterval(tick, 60000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && watchTab === "crypto") loadCryptoQuotes();
+  });
 }

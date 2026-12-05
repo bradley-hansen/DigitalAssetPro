@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=15" />
+  <link rel="stylesheet" href="styles.css?v=16" />
 </head>
 <body>
   <div id="loading" class="loading">Checking your session…</div>
@@ -31,7 +31,7 @@
       </div>
     </header>
 
-    <div class="demo-banner">Your balance is from the <b>Robinhood MCP account</b> when a sync is available. The watchlist, growth chart and AI recommendations below are <b>clearly labeled sample data</b>. Trades you request below <b>wait for your approval in the Grok Bot chat</b> before anything is placed in Robinhood.</div>
+    <div class="demo-banner">Your balance is from the <b>Robinhood MCP account</b> when a sync is available. The stock watchlist, growth chart and AI recommendations are <b>clearly labeled sample data</b>. Crypto watchlist prices are <b>live indicative USD quotes</b> (not from Robinhood — Robinhood's price at order time is what counts). Trades you request below <b>wait for your approval in the Grok Bot chat</b> before anything is placed in Robinhood.</div>
 
     <main class="grid">
       <div class="left">
@@ -53,7 +53,6 @@
             </form>
           </div>
         </section>
-
         <section class="card" aria-label="Balance growth">
           <div class="chart-head">
             <h3>Balance Growth <span class="range">6 month</span></h3>
@@ -64,18 +63,9 @@
             <div class="tip" id="tip" hidden></div>
           </div>
         </section>
-
-        <section class="card" id="orders-card" aria-label="Orders">
-          <div class="chart-head">
-            <h3>Orders <span class="range">Robinhood MCP account</span></h3>
-            <button id="orders-refresh" class="btn-ghost" type="button">Refresh</button>
-          </div>
-          <div id="orders-status" class="muted">Loading…</div>
-          <ul id="orders-list" class="orders"></ul>
-        </section>
       </div>
 
-      <aside class="right">
+      <aside class="rail">
         <section class="card ticket" id="ticket" aria-label="Trade ticket">
           <h3>Trade</h3>
           <form id="ticket-form" novalidate>
@@ -120,19 +110,35 @@
             <p class="muted small t-copy">Your order waits for your approval in the Grok Bot chat before anything is placed.</p>
           </form>
         </section>
-        <section class="card watch" aria-label="Watchlist">
-          <div class="watch-head"><span>Stock</span><span>Price</span><span>24h change</span></div>
+        <section class="card" id="orders-card" aria-label="Orders">
+          <div class="chart-head">
+            <h3>Orders <span class="range">Robinhood MCP account</span></h3>
+            <button id="orders-refresh" class="btn-ghost" type="button">Refresh</button>
+          </div>
+          <div id="orders-status" class="muted">Loading…</div>
+          <ul id="orders-list" class="orders"></ul>
+        </section>
+      </aside>
+
+      <section class="card watch" aria-label="Watchlist">
+          <div class="watch-top">
+            <div class="seg" id="watch-tabs" role="group" aria-label="Watchlist type">
+              <button type="button" data-watch="stock" class="on" aria-pressed="true">Stocks</button>
+              <button type="button" data-watch="crypto" aria-pressed="false">Crypto</button>
+            </div>
+            <p id="watch-note" class="muted small watch-note">Sample prices and AI ratings. Not live market data.</p>
+          </div>
+          <div class="watch-head"><span id="watch-col1">Stock</span><span>Price</span><span>24h change</span></div>
           <div class="rows" id="rows"></div>
         </section>
-        <div class="auto">
+      <div class="auto">
           <div>AI Auto-Trader<small id="auto-note">Simulated — no real orders are sent</small></div>
           <button id="auto-toggle" class="switch" type="button" role="switch" aria-checked="true" aria-label="AI Auto-Trader"></button>
         </div>
-      </aside>
     </main>
   </div>
 
   <div class="toast" id="toast" role="status" hidden></div>
-  <script type="module" src="dashboard.js?v=15"></script>
+  <script type="module" src="dashboard.js?v=16"></script>
 </body>
 </html>
