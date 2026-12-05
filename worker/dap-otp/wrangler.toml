@@ -3,6 +3,7 @@
 #   optional DAP_TWILIO_VERIFY_SID, optional DAP_FIREBASE_SERVICE_ACCOUNT,
 #   DAP_SYNC_TOKEN, DAP_MFA_KEY (custom 2FA encryption + session signing),
 #   optional DAP_ORDER_WEBHOOK_URL, DAP_ORDER_WEBHOOK_SECRET (order-created notification)
+#   GEMINI_API_KEY (Google Gemini key for /ai/*; server-side secret only, never in the repo or the browser)
 # Vars also include DAP_OWNER_EMAILS (comma-separated emails and/or UIDs).
 name = "dap-otp"
 main = "worker.js"
@@ -18,3 +19,13 @@ DAP_OWNER_EMAILS = "info@digitalassetpro.io,noqM78ClqIh7Vc0RX7zu7kl1mf73"
 [[kv_namespaces]]
 binding = "OTP_KV"
 id = "f742922eeb154c4aa4cfe7f327beb907"
+
+# Strongly consistent guard for every Gemini money limit (daily cap, per-order cap, cash reserve,
+# run lock, dedupe). SQLite-backed Durable Object (available on the Workers Free plan).
+[[durable_objects.bindings]]
+name = "GEMINI_GUARD"
+class_name = "GeminiGuard"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["GeminiGuard"]

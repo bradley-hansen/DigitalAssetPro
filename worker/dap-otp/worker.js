@@ -29,6 +29,8 @@
 
 import { createMfa } from "./mfa.js";
 import { createOrders, pickupWebhookSecret } from "./orders.js";
+import { createAi } from "./ai.js";
+export { GeminiGuard } from "./guard.js";
 
 const ALLOWED_ORIGINS = ["https://digitalassetpro.io", "https://www.digitalassetpro.io"];
 const OTP_TTL = 600;          // 10 minutes
@@ -42,7 +44,7 @@ export default {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/health") {
-      return json({ ok: true, phone: !!(env.DAP_TWILIO_ACCOUNT_SID && env.DAP_TWILIO_AUTH_TOKEN), email: !!env.DAP_RESEND_API_KEY, admin: !!env.DAP_FIREBASE_SERVICE_ACCOUNT, snapshot: !!env.DAP_SYNC_TOKEN, mfa: !!(env.DAP_MFA_KEY || env.DAP_OTP_PEPPER || env.DAP_SYNC_TOKEN), orders: true, recs: true, orderWebhook: !!env.DAP_ORDER_WEBHOOK_URL, mfaKey: env.DAP_MFA_KEY ? "dedicated" : env.DAP_OTP_PEPPER ? "pepper" : env.DAP_SYNC_TOKEN ? "sync" : "none" }, 200, cors);
+      return json({ ok: true, phone: !!(env.DAP_TWILIO_ACCOUNT_SID && env.DAP_TWILIO_AUTH_TOKEN), email: !!env.DAP_RESEND_API_KEY, admin: !!env.DAP_FIREBASE_SERVICE_ACCOUNT, snapshot: !!env.DAP_SYNC_TOKEN, mfa: !!(env.DAP_MFA_KEY || env.DAP_OTP_PEPPER || env.DAP_SYNC_TOKEN), orders: true, recs: true, ai: !!env.GEMINI_API_KEY, aiGuard: !!env.GEMINI_GUARD, orderWebhook: !!env.DAP_ORDER_WEBHOOK_URL, mfaKey: env.DAP_MFA_KEY ? "dedicated" : env.DAP_OTP_PEPPER ? "pepper" : env.DAP_SYNC_TOKEN ? "sync" : "none" }, 200, cors);
     }
 
     if (url.pathname.startsWith("/passkey/")) {
@@ -84,6 +86,12 @@ export default {
       if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
       try { return await orders.handle(request, url, env, ctx, cors, { user: (r) => ownerAuth(r, env, cors), bot: (r) => syncAuth(r, env) }); }
       catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
+    }
+
+    if (url.pathname.startsWith("/ai/") || url.pathname.startsWith("/bot/ai/")) {
+      if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
+      try { return await ai.handle(request, url, env, ctx, cors, { user: (r) => ownerAuth(r, env, cors), bot: (r) => syncAuth(r, env) }); }
+      catch (err) { console.error("ai route error", err && err.name || "error"); return json({ error: "server_error" }, 500, cors); }
     }
 
     if (url.pathname === "/bot/recs" || url.pathname === "/recs") {
@@ -691,4 +699,6 @@ async function verifyIdTokenFromRequest(request, env) {
   return verifyFirebaseIdToken(t, env);
 }
 const mfa = createMfa({ json, verifyIdToken: verifyIdTokenFromRequest, rateLimit, sha256, pepper, twilioSend, twilioCheck });
-const orders = createOrders({ json, rateLimit });
+let ai;
+const orders = createOrders({ json, rateLimit, onStatus: (env, o) => ai.onStatus(env, o) });
+ai = createAi({ json, rateLimit, enqueue: orders.enqueue, loadOrders: orders.loadList });

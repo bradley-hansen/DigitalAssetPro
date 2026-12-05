@@ -62,14 +62,15 @@ button{font:inherit;cursor:pointer}
 .right{min-width:0}
 /* Phone / tablet: v=17 stack (balance+PM, chart, orders, trade ticket, watchlist, auto). */
 @media (max-width:1023px){
-  .left,.right,.trade-drawer{display:contents}
+  .left,.right,.trade-drawer,.ai-drawer{display:contents}
   .top-row{order:1}
   #chart-card{order:2}
   #orders-card{order:3}
   #ticket{order:4}
+  #ai-panel{order:4}
   .watch{order:5}
   .auto{order:6}
-  #trade-tab,.trade-backdrop,#trade-close{display:none}
+  #trade-tab,.trade-backdrop,#trade-close,#ai-tab,.ai-backdrop,#ai-close{display:none}
   .rows{max-height:none}
 }
 .card{background:linear-gradient(180deg,var(--panel),#0b1629);border:1px solid var(--line);border-radius:14px;padding:18px;min-width:0}
@@ -86,7 +87,7 @@ button{font:inherit;cursor:pointer}
 .pm{padding:16px;display:flex;flex-direction:column;border-left:1px solid var(--line);min-height:300px}
 .pm h3{margin:0 0 10px;font-size:1rem;display:flex;align-items:center;gap:8px}
 .chat{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:8px;max-height:250px;padding-right:4px}
-.msg{padding:9px 12px;border-radius:10px;font-size:.84rem;line-height:1.4;max-width:92%;background:var(--panel2);border:1px solid var(--line)}
+.msg{white-space:pre-wrap;padding:9px 12px;border-radius:10px;font-size:.84rem;line-height:1.4;max-width:92%;background:var(--panel2);border:1px solid var(--line)}
 .msg.me{align-self:flex-end;background:var(--blue);border-color:var(--blue);color:#fff}
 .msg small{display:block;color:var(--muted);font-size:.72rem;margin-top:3px}
 .ask{display:flex;gap:8px;margin-top:10px}
@@ -215,6 +216,56 @@ button{font:inherit;cursor:pointer}
   .ticket-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
   .ticket-head h3{margin:0}
   body.trade-open{overflow:hidden}
+  /* AI drawer (Gemini): same pattern as Trade; its tab sits directly above the Trade tab. */
+  .ai-drawer{
+    display:block;
+    position:fixed;top:0;right:0;z-index:40;
+    width:0;height:0;min-width:0;min-height:0;
+    margin:0;padding:0;border:0;background:transparent;
+    overflow:visible;pointer-events:none;
+    grid-column:1;grid-row:1;justify-self:start;align-self:start;
+  }
+  #ai-tab{
+    display:flex;align-items:center;justify-content:center;
+    pointer-events:auto;
+    position:fixed;right:0;top:calc(50% - var(--trade-half, 46px) - 4px);transform:translateY(-100%);
+    z-index:43;
+    writing-mode:vertical-rl;text-orientation:mixed;
+    letter-spacing:.12em;
+    margin:0;padding:18px 10px;
+    border:1px solid #2a7aa3;border-right:0;
+    border-radius:10px 0 0 10px;
+    background:#18506e;color:#fff;font-weight:700;font-size:.9rem;
+    box-shadow:-4px 0 18px rgba(0,0,0,.35);
+  }
+  #ai-tab:hover,#ai-tab:focus-visible{background:#1c6288;outline:none}
+  #ai-tab[aria-expanded="true"]{visibility:hidden}
+  .ai-backdrop{
+    display:block;pointer-events:auto;
+    position:fixed;inset:0;z-index:41;
+    background:rgba(2,6,14,.5);
+    opacity:0;visibility:hidden;
+    transition:opacity .28s ease,visibility .28s ease;
+  }
+  .ai-drawer.open .ai-backdrop{opacity:1;visibility:visible}
+  #ai-panel{
+    position:fixed;top:0;right:0;bottom:0;z-index:42;
+    width:min(420px, calc(100% - 24px));
+    margin:0;border-radius:0;border-right:0;
+    overflow-y:auto;pointer-events:auto;
+    transform:translateX(100%);
+    visibility:hidden;
+    transition:transform .28s ease,visibility .28s ease;
+    box-shadow:-16px 0 40px rgba(0,0,0,.45);
+  }
+  .ai-drawer.open #ai-panel{transform:translateX(0);visibility:visible}
+  #ai-close{
+    display:inline-flex;align-items:center;justify-content:center;
+    background:transparent;border:1px solid var(--line);color:var(--text);
+    border-radius:8px;padding:0;width:32px;height:32px;font-size:1.35rem;line-height:1;
+  }
+  #ai-close:hover{border-color:var(--cyan)}
+  body.ai-open{overflow:hidden}
 }
 @media (min-width:1024px) and (max-width:1280px){
   .user .email{display:none}
@@ -375,3 +426,19 @@ button.badge:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
 .rec-list{margin:0;padding-left:18px}
 .rec-list li{margin:2px 0}
 .rec-foot{color:var(--muted);font-size:.72rem;margin:8px 0 0}
+
+/* AI panel contents (both the desktop drawer and the phone card) */
+.ai-panel h3{margin:0;font-size:1rem}
+.ai-panel h4{margin:16px 0 6px;font-size:.84rem;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+.ai-sub{font-size:.78rem;margin:0 0 10px}
+.ai-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.ai-plan{font-size:.84rem;line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere}
+.ai-plan.muted{white-space:normal}
+.ai-plan .ai-when{display:block;color:var(--muted);font-size:.74rem;margin-bottom:6px}
+.ai-prop{margin:8px 0 0;padding:8px 10px;border:1px solid var(--line);border-radius:10px;background:var(--bg2);white-space:normal}
+.ai-prop b{font-size:.86rem}
+.ai-prop small{display:block;color:var(--muted);font-size:.74rem;margin-top:2px}
+.ai-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px;font-size:.8rem;color:var(--muted)}
+.ai-list li{overflow-wrap:anywhere}
+.ai-list b{color:var(--text)}
+.ai-panel .ticket-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px}

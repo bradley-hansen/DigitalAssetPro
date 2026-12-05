@@ -3,8 +3,8 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=24";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=24";
+import { watchUser, signOutUser } from "./auth.js?v=25";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=25";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -653,6 +653,7 @@ function init() {
   window.addEventListener("resize", syncTopbarOffset);
   loadBalance();
   initTrading();
+  initAi();
   initWatchlist();
   renderPmSummary();
   renderWatch();
@@ -669,31 +670,221 @@ function init() {
     const row = e.target.closest("[data-detail-row]");
     if (row && recFor(row.dataset.detailRow)) toggleDetail(row.dataset.detailRow);
   });
-  $("ask-form").addEventListener("submit", (e) => {
-    e.preventDefault();
-    const q = $("ask-input").value.trim();
-    if (!q) return;
-    addMsg(q, "me");
-    $("ask-input").value = "";
-    setTimeout(() => addMsg(aiReply(q), "ai", recsState === "ok" ? "value engine" : ""), 350);
-  });
+  $("ask-form").addEventListener("submit", (e) => { e.preventDefault(); askAi(); });
 
-  // AI Auto-Trader toggle (UI preference only; remembered in this browser)
+  // AI Auto-Trader switch: server-side setting (on = Gemini runs after each daily engine run; off = only Run now). Default ON.
   const toggle = $("auto-toggle");
-  const saved = localStorage.getItem("aiinvest.autotrader");
-  const apply = (on) => {
-    toggle.setAttribute("aria-checked", String(on));
-    $("status-text").textContent = on ? "ACTIVE" : "PAUSED";
-    $("status-pill").classList.toggle("off", !on);
-    $("auto-note").textContent = on ? "A saved preference — it does not place orders" : "Paused — it does not place orders";
-  };
-  apply(saved === null ? true : saved === "1");
-  toggle.addEventListener("click", () => {
+  applyAuto(true);
+  toggle.addEventListener("click", async () => {
     const on = toggle.getAttribute("aria-checked") !== "true";
-    localStorage.setItem("aiinvest.autotrader", on ? "1" : "0");
-    apply(on);
-    toast(on ? "AI Auto-Trader ON (does not place orders)" : "AI Auto-Trader OFF");
+    if (!currentUser) return;
+    toggle.disabled = true;
+    try {
+      const r = await fetch(API + "/ai/config", { method: "POST", headers: { ...(await authHeaders()), "Content-Type": "application/json" }, body: JSON.stringify({ enabled: on }) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || r.status);
+      applyAuto(!!(d.config && d.config.enabled));
+      toast(on ? "AI Auto-Trader ON: Gemini runs after each daily engine run (orders still need your approval)" : "AI Auto-Trader OFF: Gemini runs only when you press Run now");
+      loadAiStatus();
+    } catch { toast("Couldn't change the AI Auto-Trader setting."); }
+    toggle.disabled = false;
   });
+}
+
+function applyAuto(on) {
+  $("auto-toggle").setAttribute("aria-checked", String(on));
+  $("status-text").textContent = on ? "ACTIVE" : "PAUSED";
+  $("status-pill").classList.toggle("off", !on);
+  $("auto-note").textContent = on ? "Gemini plans after each daily run and queues orders for your approval" : "Off: Gemini runs only when you press Run now in the AI tab";
+}
+
+/* ------------------------------ AI (Gemini): Ask AI box, AI tab/drawer ------------------------------ */
+// Gemini only QUEUES orders (awaiting approval in the Grok Bot chat). The API key lives on the Worker, never here.
+const AI_ERR = {
+  ai_setup: "Gemini isn't set up yet.",
+  guard_unavailable: "The AI safety guard isn't available right now.",
+  ai_busy: "Gemini is busy right now. Try again in a minute.",
+  ai_timeout: "Gemini took too long. Try again.",
+  ai_unavailable: "Gemini is unavailable right now. Try again shortly.",
+  ai_bad_request: "Gemini couldn't process that request.",
+  rate_limited: "Too many AI requests this hour. Try again later.",
+  run_in_progress: "A Gemini run is already in progress.",
+  duplicate: "That run was already started.",
+  already_ran_today: "The automatic run already happened today.",
+  mfa_required: "Two-factor check needed. Sign out and sign back in.",
+  empty_message: "Type a question first.",
+};
+const aiState = { history: [], busy: false, status: null, running: false };
+function aiErr(d, status) { return AI_ERR[d && d.error] || (d && d.error === "too_soon" ? `Wait ${d.retryAfterSec || 60}s before running again.` : "Couldn't reach Gemini (" + ((d && d.error) || status) + ")."); }
+const REJECT_TEXT = {
+  over_per_order_cap: "over the per-order cap", over_daily_cap: "over today's Gemini budget", breaches_cash_reserve: "would break the cash reserve",
+  duplicate_pending: "an identical order is already waiting", duplicate_in_run: "duplicate in this run", not_held: "not held (no shorting)", exceeds_holding: "more than you hold",
+  not_a_buy_signal: "not a BUY signal", not_a_bullish_setup: "not a Bullish setup", not_in_engine_data: "not in the engine data", below_min_quantity: "below the minimum size",
+  quote_unavailable: "no fresh quote", quote_stale: "quote too old", spread_too_wide: "spread too wide", amount_too_small: "under the $1 minimum", no_balance_snapshot: "no balance snapshot",
+  balance_snapshot_stale: "balance snapshot is stale", too_many_proposals_in_one_run: "too many proposals", market_not_trading: "market not trading", too_many_pending: "too many pending orders",
+};
+const rejWhy = (p) => REJECT_TEXT[p.rejected] || p.rejected || "rejected";
+
+async function askAi() {
+  const q = $("ask-input").value.trim();
+  if (!q || aiState.busy) return;
+  addMsg(q, "me");
+  $("ask-input").value = "";
+  if (!currentUser) return addMsg("Sign in first.", "ai");
+  aiState.busy = true;
+  const btn = document.querySelector("#ask-form button[type=submit]");
+  if (btn) btn.disabled = true;
+  addMsg("Thinking…", "ai", "Gemini");
+  const pending = $("chat").lastElementChild;
+  try {
+    const r = await fetch(API + "/ai/chat", { method: "POST", headers: { ...(await authHeaders()), "Content-Type": "application/json" }, body: JSON.stringify({ message: q, history: aiState.history.slice(-6) }) });
+    const d = await r.json().catch(() => ({}));
+    pending.remove();
+    if (!r.ok) {
+      if (d.error === "ai_setup" || !d.error) addMsg(aiReply(q), "ai", "local value-engine answer (Gemini isn't available)");
+      else addMsg(aiErr(d, r.status), "ai", "Gemini");
+    } else {
+      aiState.history.push({ role: "user", text: q }, { role: "model", text: d.reply || "" });
+      addMsg(d.reply || "No answer.", "ai", "Gemini · uses only value-engine data");
+      (d.orders || []).forEach((o) => addMsg(`Queued: ${o.side === "buy" ? "Buy" : "Sell"} ${money(o.notionalUsd)} of ${o.symbol}. Waiting for your approval in the Grok Bot chat.`, "ai", "order queued · Suggested by Gemini"));
+      (d.rejected || []).forEach((o) => addMsg(`Not queued: ${o.side || ""} ${o.symbol || ""}: ${rejWhy(o)}.`, "ai", "guardrail"));
+      loadOrders(); loadAiStatus();
+    }
+  } catch {
+    pending.remove();
+    addMsg(aiReply(q), "ai", "local value-engine answer (couldn't reach Gemini)");
+  }
+  aiState.busy = false;
+  if (btn) btn.disabled = false;
+}
+
+function aiLi(html) { const li = document.createElement("li"); html.forEach((n) => li.append(n)); return li; }
+const bold = (t) => { const b = document.createElement("b"); b.textContent = t; return b; };
+const txt = (t) => document.createTextNode(t);
+
+function renderAiOrders() {
+  const ul = $("ai-orders"); if (!ul) return;
+  ul.replaceChildren();
+  const mine = ordersCache.filter((o) => o.source === "gemini");
+  $("ai-orders-status").textContent = mine.length ? "" : "Nothing queued by Gemini yet.";
+  mine.slice(0, 10).forEach((o) => ul.append(orderLi(o)));
+}
+
+function renderAi(st) {
+  aiState.status = st;
+  const plan = $("ai-plan");
+  plan.replaceChildren();
+  plan.classList.remove("muted");
+  if (!st.configured) { plan.classList.add("muted"); plan.textContent = "Gemini isn't set up yet (the API key hasn't been added to the server)."; }
+  else if (!st.last) { plan.classList.add("muted"); plan.textContent = "No plan yet. It runs after the next daily engine run, or press Run now."; }
+  else {
+    const w = document.createElement("span"); w.className = "ai-when";
+    w.textContent = `${formatEt(st.last.at).replace(/^Updated /, "")} · ${st.last.model || "Gemini"} · ${st.last.trigger === "daily" ? "daily run" : st.last.trigger === "run_now" ? "Run now" : st.last.trigger}${st.last.ok ? "" : " · failed"}`;
+    plan.append(w);
+    plan.append(txt(st.last.summary || (st.last.error ? "The last run failed (" + st.last.error + ")." : "")));
+    (st.last.proposals || []).forEach((p) => {
+      const d = document.createElement("div"); d.className = "ai-prop";
+      const amt = Number(p.notionalUsd || p.amountUsd || 0);
+      d.append(bold(`${p.side === "buy" ? "Buy" : "Sell"} ${p.symbol}${amt > 0 ? " · " + money(amt) : ""} · ${p.result === "queued" ? "queued for your approval" : "not queued: " + rejWhy(p)}`));
+      const s = document.createElement("small"); s.textContent = p.reason || ""; d.append(s);
+      plan.append(d);
+    });
+  }
+  const c = st.config || {};
+  const L = $("ai-limits"); L.replaceChildren();
+  const m = (n) => (n == null ? "?" : money(Number(n)));
+  [
+    [bold("Per order: "), txt(`max ${m(c.maxOrderUsd)}`)],
+    [bold("Per day (ET): "), txt(`max ${m(c.maxDailyUsd)} queued · ${m(st.spentTodayUsd)} used · ${m(st.remainingTodayUsd)} left`)],
+    [bold("Cash reserve: "), txt(`orders can't take buying power below ${m(c.cashReserveUsd)}`)],
+    [bold("Rules: "), txt("sell only what you hold · no margin or shorting · no duplicate pending orders · every order needs your approval in chat")],
+    [bold("Automatic runs: "), txt(c.enabled ? "ON after each daily engine run" : "OFF (Run now only)")],
+    [bold("Model: "), txt(c.model || "Gemini")],
+  ].forEach((r) => L.append(aiLi(r)));
+  applyAuto(c.enabled !== false);
+  const R = $("ai-runs"); R.replaceChildren();
+  (st.runs || []).slice(0, 6).forEach((r) => {
+    const rej = (r.rejected || []).length ? ` · ${r.rejected.length} rejected` : "";
+    R.append(aiLi([txt(`${formatEt(r.at).replace(/^Updated /, "")} · ${r.trigger}${r.q ? " “" + r.q + "”" : ""} · ${r.ok ? r.queued + " queued" + rej : "failed (" + r.error + ")"}`)]));
+  });
+  if (!(st.runs || []).length) R.append(aiLi([txt("No runs yet.")]));
+  $("ai-run").disabled = aiState.running || !st.configured;
+}
+
+let aiLoading = false;
+async function loadAiStatus() {
+  if (!currentUser || aiLoading) return;
+  aiLoading = true;
+  try {
+    const r = await fetch(API + "/ai/status", { headers: await authHeaders() });
+    const d = await r.json().catch(() => ({}));
+    if (r.ok) renderAi(d);
+    else { $("ai-plan").classList.add("muted"); $("ai-plan").textContent = AI_ERR[d.error] || "Couldn't load the AI status."; }
+  } catch { $("ai-plan").classList.add("muted"); $("ai-plan").textContent = "Couldn't load the AI status (network)."; }
+  aiLoading = false;
+}
+
+function newIdemKey() {
+  if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+  return "k" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+}
+async function runAiNow() {
+  if (aiState.running || !currentUser) return;
+  aiState.running = true;
+  $("ai-run").disabled = true;
+  $("ai-run-note").textContent = "Running… this can take up to a minute.";
+  try {
+    const r = await fetch(API + "/ai/run", { method: "POST", headers: { ...(await authHeaders()), "Content-Type": "application/json" }, body: JSON.stringify({ idempotencyKey: newIdemKey() }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { $("ai-run-note").textContent = aiErr(d, r.status); toast(aiErr(d, r.status)); }
+    else { $("ai-run-note").textContent = d.queued ? `Done: ${d.queued} order(s) queued for your approval.` : "Done: no trade proposed (HOLD)."; toast($("ai-run-note").textContent); }
+  } catch { $("ai-run-note").textContent = "Network error."; }
+  aiState.running = false;
+  await Promise.all([loadAiStatus(), loadOrders()]);
+}
+
+let aiLastFocus = null;
+function openAiDrawer() {
+  if (!isWide()) return;
+  const d = $("ai-drawer");
+  if (!d) return;
+  closeTradeDrawer();
+  if (!d.classList.contains("open")) aiLastFocus = document.activeElement;
+  d.classList.add("open");
+  $("ai-tab").setAttribute("aria-expanded", "true");
+  $("ai-backdrop").hidden = false;
+  document.body.classList.add("ai-open");
+  loadAiStatus();
+  setTimeout(() => { try { $("ai-close").focus({ preventScroll: true }); } catch (_) { /* ignore */ } }, 50);
+}
+function closeAiDrawer() {
+  const d = $("ai-drawer");
+  if (!d) return;
+  d.classList.remove("open");
+  $("ai-tab").setAttribute("aria-expanded", "false");
+  $("ai-backdrop").hidden = true;
+  document.body.classList.remove("ai-open");
+  if (aiLastFocus && typeof aiLastFocus.focus === "function") { try { aiLastFocus.focus({ preventScroll: true }); } catch (_) { /* ignore */ } }
+}
+function syncTabOffsets() {
+  const t = $("trade-tab");
+  if (t && t.offsetHeight) document.documentElement.style.setProperty("--trade-half", Math.round(t.offsetHeight / 2) + "px");
+}
+function initAi() {
+  syncTabOffsets();
+  window.addEventListener("resize", syncTabOffsets);
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(syncTabOffsets);
+  $("ai-tab").addEventListener("click", openAiDrawer);
+  $("ai-close").addEventListener("click", closeAiDrawer);
+  $("ai-backdrop").addEventListener("click", closeAiDrawer);
+  $("ai-run").addEventListener("click", runAiNow);
+  $("ai-orders").addEventListener("click", (e) => { const b = e.target.closest("button[data-cancel]"); if (b) cancelOrder(b.dataset.cancel, b); });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && $("ai-drawer").classList.contains("open")) { e.preventDefault(); closeAiDrawer(); }
+  });
+  window.matchMedia("(min-width: 1024px)").addEventListener("change", (ev) => { if (!ev.matches) closeAiDrawer(); });
+  loadAiStatus();
+  setInterval(() => { if (!document.hidden) loadAiStatus(); }, 60000);
 }
 
 /* ------------------------------ trade ticket + orders ------------------------------ */
@@ -861,6 +1052,7 @@ function openTradeDrawer() {
   if (!isWide()) return;
   const d = $("trade-drawer");
   if (!d) return;
+  if ($("ai-drawer") && $("ai-drawer").classList.contains("open")) closeAiDrawer();
   if (!d.classList.contains("open")) tradeLastFocus = document.activeElement;
   d.classList.add("open");
   $("trade-tab").setAttribute("aria-expanded", "true");
@@ -908,45 +1100,52 @@ function syncTopbarOffset() {
   document.documentElement.style.setProperty("--topbar-offset", h + "px");
 }
 
-function renderOrders(list) {
-  const ul = $("orders-list");
-  ul.replaceChildren();
-  if (!list.length) { $("orders-status").textContent = "No orders yet. Use the Trade ticket to request one."; return; }
-  $("orders-status").textContent = "";
-  list.slice(0, 30).forEach((o) => {
-    const li = document.createElement("li");
-    const main = document.createElement("div");
-    main.className = "o-main";
-    const b = document.createElement("b");
-    b.textContent = describe(o);
-    main.append(b);
-    const tag = document.createElement("span");
-    tag.className = "tag"; tag.textContent = o.assetClass === "crypto" ? "Crypto" : "Stock";
-    main.append(tag);
-    if (o.source === "bot") { const t2 = document.createElement("span"); t2.className = "tag"; t2.textContent = "Suggested by Grok Bot"; main.append(t2); }
-    const right = document.createElement("div");
-    right.className = "o-right";
-    const [label, cls] = STATUS_LABEL[o.status] || [o.status, "off"];
-    const st = document.createElement("span");
-    st.className = "ost " + cls; st.textContent = label;
-    right.append(st);
-    if (o.status === "awaiting_approval") {
-      const c = document.createElement("button");
-      c.type = "button"; c.className = "o-cancel"; c.dataset.cancel = o.id; c.textContent = "Cancel";
-      right.append(c);
-    }
-    const meta = document.createElement("div");
-    meta.className = "o-meta";
-    const bits = [formatEt(o.createdAt).replace(/^Updated /, "")];
-    if (o.filledQty != null) bits.push(`Filled ${o.filledQty}${o.avgPrice != null ? " @ " + money(Number(o.avgPrice)) : ""}`);
-    if (o.message) bits.push(o.message);
-    if (o.note) bits.push("Note: " + o.note);
-    meta.textContent = bits.filter(Boolean).join(" · ");
-    li.append(main, right, meta);
-    ul.append(li);
-  });
+function orderLi(o) {
+  const li = document.createElement("li");
+  const main = document.createElement("div");
+  main.className = "o-main";
+  const b = document.createElement("b");
+  b.textContent = describe(o);
+  main.append(b);
+  const tag = document.createElement("span");
+  tag.className = "tag"; tag.textContent = o.assetClass === "crypto" ? "Crypto" : "Stock";
+  main.append(tag);
+  if (o.source === "bot") { const t2 = document.createElement("span"); t2.className = "tag"; t2.textContent = "Suggested by Grok Bot"; main.append(t2); }
+  if (o.source === "gemini") { const t2 = document.createElement("span"); t2.className = "tag"; t2.textContent = "Suggested by Gemini"; main.append(t2); }
+  const right = document.createElement("div");
+  right.className = "o-right";
+  const [label, cls] = o.source === "gemini" && o.status === "awaiting_approval" ? ["Waiting for your approval in chat", "wait"] : (STATUS_LABEL[o.status] || [o.status, "off"]);
+  const st = document.createElement("span");
+  st.className = "ost " + cls; st.textContent = label;
+  right.append(st);
+  if (o.status === "awaiting_approval") {
+    const c = document.createElement("button");
+    c.type = "button"; c.className = "o-cancel"; c.dataset.cancel = o.id; c.textContent = "Cancel";
+    right.append(c);
+  }
+  const meta = document.createElement("div");
+  meta.className = "o-meta";
+  const bits = [formatEt(o.createdAt).replace(/^Updated /, "")];
+  if (o.timeInForce === "gtc") bits.push("Good till canceled");
+  if (o.filledQty != null) bits.push(`Filled ${o.filledQty}${o.avgPrice != null ? " @ " + money(Number(o.avgPrice)) : ""}`);
+  if (o.message) bits.push(o.message);
+  if (o.note) bits.push((o.source === "gemini" ? "" : "Note: ") + o.note);
+  meta.textContent = bits.filter(Boolean).join(" · ");
+  li.append(main, right, meta);
+  return li;
 }
 
+function renderOrders(list) {
+  ordersCache = list;
+  const ul = $("orders-list");
+  ul.replaceChildren();
+  renderAiOrders();
+  if (!list.length) { $("orders-status").textContent = "No orders yet. Use the Trade ticket to request one."; return; }
+  $("orders-status").textContent = "";
+  list.slice(0, 30).forEach((o) => ul.append(orderLi(o)));
+}
+
+let ordersCache = [];
 let ordersBusy = false;
 async function loadOrders() {
   if (!currentUser || ordersBusy) return;

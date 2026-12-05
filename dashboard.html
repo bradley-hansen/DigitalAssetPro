@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=24" />
+  <link rel="stylesheet" href="styles.css?v=25" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -36,7 +36,7 @@
       </div>
     </header>
 
-    <div class="demo-banner">Your balance and the Balance Growth chart are from the <b>Robinhood MCP account</b> when a sync is available. Stock calls come from a <b>value engine</b> (SEC filings + daily closes; stock prices are the last close, not live). Crypto prices are <b>live indicative USD quotes</b> (not Robinhood's order price) and crypto setups are speculative. Trades you request below <b>wait for your approval in the Grok Bot chat</b> before anything is placed in Robinhood. The Auto-Trader switch is a saved preference only and does not place orders. Not financial advice.</div>
+    <div class="demo-banner">Your balance and the Balance Growth chart are from the <b>Robinhood MCP account</b> when a sync is available. Stock calls come from a <b>value engine</b> (SEC filings + daily closes; stock prices are the last close, not live). Crypto prices are <b>live indicative USD quotes</b> (not Robinhood's order price) and crypto setups are speculative. Trades you request below <b>wait for your approval in the Grok Bot chat</b> before anything is placed in Robinhood. The <b>AI Auto-Trader</b> runs Gemini after each daily engine run (and on Run now in the AI tab): it can only <b>queue</b> small orders (max $5 each, $10 a day, cash reserve kept) that wait for your approval in the Grok Bot chat, and nothing is placed in Robinhood until you approve. Not financial advice.</div>
 
     <main class="grid">
       <div class="left">
@@ -101,7 +101,7 @@
           <div class="rows" id="rows"></div>
         </section>
         <div class="auto">
-          <div>AI Auto-Trader<small id="auto-note">A saved preference — it does not place orders</small></div>
+          <div>AI Auto-Trader<small id="auto-note">Gemini plans after each daily run and queues orders for your approval</small></div>
           <button id="auto-toggle" class="switch" type="button" role="switch" aria-checked="true" aria-label="AI Auto-Trader"></button>
         </div>
       </aside>
@@ -158,10 +158,35 @@
           </form>
         </section>
       </aside>
+
+      <aside class="ai-drawer" id="ai-drawer">
+        <button type="button" id="ai-tab" class="ai-tab" aria-expanded="false" aria-controls="ai-panel">AI</button>
+        <div class="ai-backdrop" id="ai-backdrop" hidden></div>
+        <section class="card ai-panel" id="ai-panel" aria-label="AI Auto-Trader (Gemini)">
+          <div class="ticket-head">
+            <h3>✦ AI plan (Gemini)</h3>
+            <button type="button" id="ai-close" class="trade-close" aria-label="Close AI panel">×</button>
+          </div>
+          <p class="muted ai-sub">Gemini reads only the value engine's data and can only <b>queue</b> orders. Nothing is placed until you approve it in the Grok Bot chat. Not financial advice.</p>
+          <div class="ai-actions">
+            <button type="button" id="ai-run" class="btn-ghost">Run now</button>
+            <span id="ai-run-note" class="muted" aria-live="polite"></span>
+          </div>
+          <h4>Latest plan</h4>
+          <div id="ai-plan" class="ai-plan muted">Loading…</div>
+          <h4>Orders Gemini queued</h4>
+          <div id="ai-orders-status" class="muted"></div>
+          <ul id="ai-orders" class="orders"></ul>
+          <h4>Limits</h4>
+          <ul id="ai-limits" class="ai-list"></ul>
+          <h4>Recent runs</h4>
+          <ul id="ai-runs" class="ai-list"></ul>
+        </section>
+      </aside>
     </main>
   </div>
 
   <div class="toast" id="toast" role="status" hidden></div>
-  <script type="module" src="dashboard.js?v=24"></script>
+  <script type="module" src="dashboard.js?v=25"></script>
 </body>
 </html>

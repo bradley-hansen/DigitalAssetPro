@@ -10,7 +10,7 @@
 //   POST /bot/orders                 same body, source "bot"
 //   GET  /bot/orders?status=...      filter by status (default: all recent)
 //   POST /bot/orders/:id/status      {status, robinhoodOrderId?, filledQty?, avgPrice?, message?}
-// Optional secrets: DAP_ORDER_WEBHOOK_URL, DAP_ORDER_WEBHOOK_SECRET (best-effort POST on dashboard orders).
+// Optional secrets: DAP_ORDER_WEBHOOK_URL, DAP_ORDER_WEBHOOK_SECRET (best-effort POST on dashboard + gemini orders).
 //   GET  /bot/webhook-secret        one-time plaintext pickup of DAP_ORDER_WEBHOOK_SECRET (then 410)
 
 const LIST_KEY = "orders:list";
@@ -84,12 +84,18 @@ async function hmacHex(secret, msg) {
   return [...new Uint8Array(sig)].map((x) => x.toString(16).padStart(2, "0")).join("");
 }
 
+// Returns the HTTP status (0 on network failure, null when no webhook is configured).
 export async function notifyWebhook(env, order) {
-  if (!env.DAP_ORDER_WEBHOOK_URL) return;
+  if (!env.DAP_ORDER_WEBHOOK_URL) return null;
   const payload = JSON.stringify({
     event: "order.created", orderId: order.id, source: order.source, assetClass: order.assetClass,
     side: order.side, symbol: order.symbol, amount: order.amount, amountType: order.amountType,
-    orderType: order.orderType, limitPrice: order.limitPrice, createdAt: order.createdAt,
+    amountUsd: order.amountType === "dollars" ? order.amount : null,
+    quantity: order.amountType === "shares" ? order.amount : null,
+    orderType: order.orderType, limitPrice: order.limitPrice,
+    rationale: order.note || "", runId: order.runId || null, model: order.model || null,
+    timeInForce: order.timeInForce || null, quote: order.quote || null,
+    status: order.status, createdAt: order.createdAt,
   });
   const headers = { "Content-Type": "application/json", "User-Agent": "dap-otp-orders" };
   if (env.DAP_ORDER_WEBHOOK_SECRET) {
@@ -100,7 +106,8 @@ export async function notifyWebhook(env, order) {
   try {
     const r = await fetch(env.DAP_ORDER_WEBHOOK_URL, { method: "POST", headers, body: payload });
     if (!r.ok) console.error("order webhook", r.status);
-  } catch (e) { console.error("order webhook failed", String(e && e.message || e)); }
+    return r.status;
+  } catch (e) { console.error("order webhook failed", String(e && e.message || e)); return 0; }
 }
 
 export const WEBHOOK_SECRET_KV = "cfg:order-webhook-secret-once";
@@ -116,24 +123,46 @@ export async function pickupWebhookSecret(env, cors) {
 function publicOrder(o) { return o; }
 
 export function createOrders(deps) {
-  const { json, rateLimit } = deps;
+  const { json, rateLimit, onStatus } = deps;   // onStatus(env, order): lets the Gemini guard release/settle reserved spend
 
-  async function create(env, body, source, ctx, cors) {
+  // Shared queue-insert used by the HTTP routes and by ai.js. Returns {order} or {error, status, ...}.
+  // extra: {runId, model, note} for Gemini orders. Never talks to Robinhood.
+  async function enqueue(env, body, source, ctx, extra) {
     const v = validateOrder(body);
-    if (v.error) return json({ error: v.error, ...(v.max ? { max: v.max } : {}), ...(v.min ? { min: v.min } : {}) }, 400, cors);
+    if (v.error) return { error: v.error, status: 400, ...(v.max ? { max: v.max } : {}), ...(v.min ? { min: v.min } : {}) };
     const now = new Date().toISOString();
     const order = { id: newId(), createdAt: now, updatedAt: now, source, ...v.order, status: "awaiting_approval",
+      ...(extra && extra.runId ? { runId: String(extra.runId).slice(0, 64) } : {}),
+      ...(extra && extra.model ? { model: String(extra.model).slice(0, 60) } : {}),
+      ...(extra && extra.timeInForce ? { timeInForce: String(extra.timeInForce).slice(0, 8) } : {}),
+      ...(extra && extra.quote ? { quote: extra.quote } : {}),
       robinhoodOrderId: null, filledQty: null, avgPrice: null, message: "", history: [{ status: "awaiting_approval", at: now }] };
     const list = await loadList(env);
     const open = list.filter((o) => o.status === "awaiting_approval").length;
-    if (open >= 25) return json({ error: "too_many_pending" }, 429, cors);
+    if (open >= 25) return { error: "too_many_pending", status: 429 };
     list.unshift(order);
     await saveList(env, list);
-    if (source === "dashboard" && env.DAP_ORDER_WEBHOOK_URL) {
-      const p = notifyWebhook(env, order);
-      if (ctx && ctx.waitUntil) ctx.waitUntil(p); else await p;
+    let webhook = null;
+    if ((source === "dashboard" || source === "gemini") && env.DAP_ORDER_WEBHOOK_URL) {
+      const p = (async () => {
+        const st = await notifyWebhook(env, order);
+        try {
+          const l2 = await loadList(env);
+          const o2 = l2.find((x) => x.id === order.id);
+          if (o2) { o2.webhook = { at: new Date().toISOString(), status: st }; await saveList(env, l2); }
+        } catch (_) { /* best effort */ }
+        return st;
+      })();
+      if (source === "gemini") webhook = await p;          // AI orders: wait so the run log can say whether the bot was woken
+      else if (ctx && ctx.waitUntil) ctx.waitUntil(p); else await p;
     }
-    return json({ ok: true, order: publicOrder(order) }, 201, cors);
+    return { order: publicOrder(order), webhook };
+  }
+
+  async function create(env, body, source, ctx, cors) {
+    const r = await enqueue(env, body, source, ctx, null);
+    if (r.error) { const { status, ...rest } = r; return json(rest, status, cors); }
+    return json({ ok: true, order: r.order }, 201, cors);
   }
 
   async function list(env, status, cors) {
@@ -154,6 +183,7 @@ export function createOrders(deps) {
     o.status = "canceled_by_user"; o.updatedAt = now;
     o.history = [...(o.history || []), { status: o.status, at: now }].slice(-20);
     await saveList(env, l);
+    if (onStatus) await onStatus(env, o);
     return json({ ok: true, order: publicOrder(o) }, 200, cors);
   }
 
@@ -173,6 +203,7 @@ export function createOrders(deps) {
     if (body.message != null) o.message = message;
     o.history = [...(o.history || []), { status, at: now, ...(message ? { message } : {}) }].slice(-20);
     await saveList(env, l);
+    if (onStatus) await onStatus(env, o);
     return json({ ok: true, order: publicOrder(o) }, 200, cors);
   }
 
@@ -200,7 +231,7 @@ export function createOrders(deps) {
     return json({ error: "not_found" }, 404, cors);
   }
 
-  return { handle };
+  return { handle, enqueue, loadList: (env) => loadList(env) };
 }
 
 async function readJson(request) {
