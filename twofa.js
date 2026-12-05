@@ -74,7 +74,110 @@ export function mfaMessage(code) {
     case "sms_not_enabled": return "Text-message 2FA isn't on for this account.";
     case "mfa_setup": return "Two-factor isn't configured on the server yet.";
     case "unauthorized": return "Your session expired. Sign in again.";
+    case "passkey_invalid": return "That passkey couldn't be verified. Try again, or use another method.";
+    case "passkey_exists": return "That passkey is already on your account.";
+    case "passkey_not_enabled": return "No passkeys are set up for this account.";
+    case "too_many_passkeys": return "You can have up to 10 passkeys. Remove one first.";
+    case "passkey_login_setup": return "Passkey sign-in isn't configured on the server yet.";
+    case "custom_token_failed": return "The server couldn't finish passkey sign-in. Use your password instead.";
     case "network": return "Network problem. Check your connection and try again.";
     default: return "Something went wrong" + (code ? ` (${code})` : "") + ". Try again.";
   }
+}
+
+/* ------------------------------ passkeys (WebAuthn) ------------------------------ */
+const b64uToBuf = (s) => {
+  s = s.replace(/-/g, "+").replace(/_/g, "/"); while (s.length % 4) s += "=";
+  return Uint8Array.from(atob(s), (c) => c.charCodeAt(0)).buffer;
+};
+const bufToB64u = (buf) => {
+  const b = new Uint8Array(buf); let s = "";
+  for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+  return btoa(s).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+};
+export const passkeySupported = () => !!(window.PublicKeyCredential && navigator.credentials && navigator.credentials.create);
+
+function credToJSON(c) {
+  const r = c.response;
+  const out = { id: c.id, rawId: bufToB64u(c.rawId), type: c.type, response: { clientDataJSON: bufToB64u(r.clientDataJSON) } };
+  if (r.attestationObject) out.response.attestationObject = bufToB64u(r.attestationObject);
+  if (r.authenticatorData) out.response.authenticatorData = bufToB64u(r.authenticatorData);
+  if (r.signature) out.response.signature = bufToB64u(r.signature);
+  if (r.userHandle) out.response.userHandle = bufToB64u(r.userHandle);
+  return out;
+}
+function getOptions(o) {
+  return {
+    challenge: b64uToBuf(o.challenge), rpId: o.rpId, timeout: o.timeout, userVerification: o.userVerification,
+    allowCredentials: (o.allowCredentials || []).map((c) => ({ type: "public-key", id: b64uToBuf(c.id) })),
+  };
+}
+// Friendly message for WebAuthn browser errors.
+export function passkeyError(err) {
+  const n = err && err.name;
+  if (n === "NotAllowedError" || n === "AbortError") return "Passkey request was cancelled or timed out.";
+  if (n === "InvalidStateError") return "This device already has a passkey for your account.";
+  if (n === "SecurityError") return "Passkeys only work on https://digitalassetpro.io.";
+  if (n === "NotSupportedError") return "This browser or device doesn't support passkeys.";
+  return mfaMessage(err && (err.code || err.message));
+}
+export function deviceLabel() {
+  const ua = navigator.userAgent || "";
+  if (/Android/i.test(ua)) return "Android phone";
+  if (/iPhone/i.test(ua)) return "iPhone";
+  if (/iPad/i.test(ua)) return "iPad";
+  if (/Windows/i.test(ua)) return "Windows PC";
+  if (/Macintosh/i.test(ua)) return "Mac";
+  if (/CrOS/i.test(ua)) return "Chromebook";
+  return "Passkey";
+}
+
+// Add a passkey to the signed-in account. Resolves the /verify response data.
+export async function addPasskey(user, label) {
+  const o = await mfaApi(user, "/mfa/passkey/register/options");
+  if (!o.ok) throw Object.assign(new Error(o.data.error), { code: o.data.error });
+  const opt = o.data;
+  const cred = await navigator.credentials.create({
+    publicKey: {
+      challenge: b64uToBuf(opt.challenge), rp: opt.rp,
+      user: { id: b64uToBuf(opt.user.id), name: opt.user.name, displayName: opt.user.displayName },
+      pubKeyCredParams: opt.pubKeyCredParams, authenticatorSelection: opt.authenticatorSelection,
+      excludeCredentials: (opt.excludeCredentials || []).map((c) => ({ type: "public-key", id: b64uToBuf(c.id) })),
+      attestation: opt.attestation, timeout: opt.timeout,
+    },
+  });
+  const v = await mfaApi(user, "/mfa/passkey/register/verify", { credential: credToJSON(cred), label: label || deviceLabel() });
+  if (!v.ok) throw Object.assign(new Error(v.data.error), { code: v.data.error });
+  return v.data;
+}
+
+// Passkey as the second step for an already signed-in Firebase user. Stores the 2FA session token.
+export async function passkeySecondFactor(user) {
+  const o = await mfaApi(user, "/mfa/passkey/auth/options");
+  if (!o.ok) throw Object.assign(new Error(o.data.error), { code: o.data.error });
+  const cred = await navigator.credentials.get({ publicKey: getOptions(o.data) });
+  const v = await mfaApi(user, "/mfa/passkey/auth/verify", { credential: credToJSON(cred) });
+  if (!v.ok) throw Object.assign(new Error(v.data.error), { code: v.data.error });
+  return v.data;
+}
+
+// Passwordless: discoverable passkey -> {customToken, uid}; stores the 2FA session token.
+export async function passkeyLogin({ conditional = false, signal } = {}) {
+  let r;
+  try {
+    r = await fetch(API + "/passkey/login/options", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  } catch (_) { throw Object.assign(new Error("network"), { code: "network" }); }
+  const opt = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(opt.error), { code: opt.error });
+  const req = { publicKey: getOptions(opt), signal };
+  if (conditional) req.mediation = "conditional";
+  const cred = await navigator.credentials.get(req);
+  let v;
+  try {
+    v = await fetch(API + "/passkey/login/verify", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ credential: credToJSON(cred) }) });
+  } catch (_) { throw Object.assign(new Error("network"), { code: "network" }); }
+  const data = await v.json().catch(() => ({}));
+  if (!v.ok) throw Object.assign(new Error(data.error), { code: data.error });
+  storeMfaToken(data.uid, data.token, data.exp);
+  return data;
 }

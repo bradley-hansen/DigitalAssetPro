@@ -11,10 +11,11 @@ import {
   updateProfile,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithCustomToken,
   signInWithRedirect,
   getRedirectResult,
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
-import { firebaseConfig, isConfigured } from "./firebase-config.js?v=8";
+import { firebaseConfig, isConfigured } from "./firebase-config.js?v=9";
 
 export { isConfigured };
 
@@ -54,6 +55,12 @@ export async function signUp(email, password, displayName) {
 
 export async function signIn(email, password) {
   const cred = await signInWithEmailAndPassword(requireAuth(), email, password);
+  return cred.user;
+}
+
+// Passkey sign-in: the dap-otp Worker returns a Firebase custom token after verifying the passkey.
+export async function signInWithCustom(token) {
+  const cred = await signInWithCustomToken(requireAuth(), token);
   return cred.user;
 }
 

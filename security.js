@@ -1,11 +1,11 @@
 // Security page: Google account (link / change / remove), account info,
 // and custom two-factor switches (SMS via Twilio + authenticator app) backed by the dap-otp Worker.
-import { watchUser, signOutUser } from "./auth.js?v=8";
+import { watchUser, signOutUser } from "./auth.js?v=9";
 import {
   googleInfo, canRemoveGoogle, methodsLabel, hasPassword, linkGoogle, finishLinkRedirect, unlinkGoogle,
   linkError, reauthWithPassword, reauthWithGoogle, normalizePhone,
-} from "./account.js?v=8";
-import { mfaApi, requireSecondFactor, getStatus, mfaMessage } from "./twofa.js?v=8";
+} from "./account.js?v=9";
+import { mfaApi, requireSecondFactor, getStatus, mfaMessage, passkeySupported, addPasskey, passkeySecondFactor, passkeyError, deviceLabel } from "./twofa.js?v=9";
 
 const $ = (id) => document.getElementById(id);
 let user = null;
@@ -83,9 +83,38 @@ function render() {
   $("sms-status").textContent = smsOn ? `On · ${status.sms.phone}` : settingUpSms ? "Setting up…" : "Off";
   $("totp-status").textContent = totpOn ? "On" : settingUpTotp ? "Setting up…" : "Off";
 
+  // Passkeys
+  const pks = (status.passkey && status.passkey.list) || [];
+  const pkOn = pks.length > 0;
+  const pkOk = passkeySupported();
+  $("pk-toggle").disabled = !pkOk && !pkOn;
+  $("pk-toggle").checked = pkOn;
+  $("pk-status").textContent = pkOn ? `On · ${pks.length} passkey${pks.length > 1 ? "s" : ""}` : pkOk ? "Off" : "Not supported in this browser";
+  $("pk-box").hidden = !pkOn;
+  $("pk-add").disabled = !pkOk;
+  const pl = $("pk-list");
+  pl.innerHTML = "";
+  pks.forEach((p) => {
+    const li = document.createElement("li");
+    const label = document.createElement("span");
+    label.textContent = `${p.label} · added ${new Date(p.created).toLocaleDateString()}${p.synced ? " · synced" : ""}${p.lastUsed ? " · last used " + new Date(p.lastUsed).toLocaleDateString() : ""}`;
+    const actions = document.createElement("span");
+    actions.className = "sec-actions";
+    const ren = document.createElement("button");
+    ren.className = "btn-ghost"; ren.type = "button"; ren.textContent = "Rename";
+    ren.addEventListener("click", () => renamePasskey(p));
+    const rm = document.createElement("button");
+    rm.className = "btn-ghost"; rm.type = "button"; rm.textContent = "Remove";
+    rm.addEventListener("click", () => removePasskeys([p]));
+    actions.append(ren, rm);
+    li.append(label, actions);
+    pl.appendChild(li);
+  });
+
   const list = $("factor-list");
   list.innerHTML = "";
   const items = [];
+  if (pkOn) items.push(["passkey", `Passkeys · ${pks.length}`]);
   if (totpOn) items.push(["totp", "Authenticator app"]);
   if (smsOn) items.push(["sms", `Text message · ${status.sms.phone}`]);
   if (!items.length) {
@@ -102,7 +131,7 @@ function render() {
     btn.className = "btn-ghost";
     btn.type = "button";
     btn.textContent = "Turn off";
-    btn.addEventListener("click", () => turnOff(kind));
+    btn.addEventListener("click", () => (kind === "passkey" ? removePasskeys(pks) : turnOff(kind)));
     li.append(label, btn);
     list.appendChild(li);
   });
@@ -222,10 +251,16 @@ function askForCode() {
     const err = (m) => { $("code-error").textContent = m; $("code-error").hidden = !m; };
     sel.innerHTML = "";
     const add = (v, t) => { const o = document.createElement("option"); o.value = v; o.textContent = t; sel.appendChild(o); };
+    if (status.passkey && status.passkey.enabled && passkeySupported()) add("passkey", "Passkey");
     if (status.totp.enabled) add("totp", "Authenticator app");
     if (status.sms.enabled) add("sms", `Text message to ${status.sms.phone}`);
     add("recovery", "Recovery code");
-    const sync = () => { $("code-send").hidden = sel.value !== "sms"; $("code-input").value = ""; };
+    const sync = () => {
+      $("code-send").hidden = sel.value !== "sms";
+      $("code-input").value = "";
+      $("code-input").closest(".field").hidden = sel.value === "passkey";
+      $("code-ok").textContent = sel.value === "passkey" ? "Use passkey" : "Confirm";
+    };
     sel.onchange = sync; sync();
     err("");
     dlg.hidden = false;
@@ -238,6 +273,7 @@ function askForCode() {
       err(""); $("code-input").focus();
     };
     $("code-ok").onclick = () => {
+      if (sel.value === "passkey") return close({ method: "passkey" });
       const code = $("code-input").value.trim();
       if (!code) return err("Enter the code.");
       close({ method: sel.value, code });
@@ -247,6 +283,20 @@ function askForCode() {
   });
 }
 
+// Calls an endpoint that needs a recent 2FA check; asks for a code or a passkey if needed.
+// Resolves the API result, or null if the user cancelled.
+async function withFresh(path, body) {
+  let r = await mfaApi(user, path, body);
+  if (r.ok || r.data.error !== "fresh_required") return r;
+  const c = await askForCode();
+  if (!c) { render(); return null; }
+  if (c.method === "passkey") {
+    try { await passkeySecondFactor(user); } catch (err) { show("sec-error", passkeyError(err)); return null; }
+    return mfaApi(user, path, body);
+  }
+  return mfaApi(user, path, { ...body, ...c });
+}
+
 async function turnOff(kind) {
   clear();
   const name = kind === "totp" ? "authenticator app" : "text message";
@@ -254,13 +304,8 @@ async function turnOff(kind) {
   if (busy) return;
   busy = true;
   try {
-    const path = `/mfa/${kind}/disable`;
-    let r = await mfaApi(user, path, {});
-    if (!r.ok && r.data.error === "fresh_required") {
-      const c = await askForCode();
-      if (!c) { render(); return; }
-      r = await mfaApi(user, path, c);
-    }
+    const r = await withFresh(`/mfa/${kind}/disable`, {});
+    if (!r) return;
     if (!r.ok) return apiFail(r);
     show("sec-info", `${name[0].toUpperCase() + name.slice(1)} two-factor is off.${r.data.enabled ? "" : " Your old recovery codes no longer work."}`);
   } finally {
@@ -360,4 +405,53 @@ $("sms-verify").addEventListener("click", async () => {
     show("sec-info", "Text-message two-factor is on.");
     showRecoveryCodes(r.data.recoveryCodes);
   } finally { busy = false; await refreshStatus(); }
+});
+
+/* ------------------------------- passkeys ------------------------------- */
+async function addPasskeyFlow() {
+  clear();
+  if (busy) return;
+  const label = (prompt("Name this passkey (you can rename it later):", deviceLabel()) || "").trim();
+  if (!label) { render(); return; }
+  busy = true;
+  try {
+    const d = await addPasskey(user, label);
+    show("sec-info", "Passkey added. You can use it for the 2FA step, or to sign in without a password.");
+    showRecoveryCodes(d.recoveryCodes);
+  } catch (err) {
+    show("sec-error", passkeyError(err));
+  } finally { busy = false; await refreshStatus(); }
+}
+async function renamePasskey(p) {
+  clear();
+  const label = (prompt("New name for this passkey:", p.label) || "").trim();
+  if (!label || label === p.label) return;
+  const r = await mfaApi(user, "/mfa/passkey/rename", { id: p.id, label });
+  if (!r.ok) return apiFail(r);
+  show("sec-info", "Passkey renamed.");
+  await refreshStatus();
+}
+async function removePasskeys(list) {
+  clear();
+  if (!list.length) return render();
+  const what = list.length === 1 ? `the passkey “${list[0].label}”` : `all ${list.length} passkeys`;
+  if (!confirm(`Remove ${what}? Also delete it from your device's password manager if you won't use it again.`)) return render();
+  if (busy) return;
+  busy = true;
+  try {
+    for (const p of list) {
+      const r = await withFresh("/mfa/passkey/delete", { id: p.id });
+      if (!r) return;
+      if (!r.ok) return apiFail(r);
+    }
+    show("sec-info", list.length === 1 ? "Passkey removed." : "Passkeys removed.");
+  } finally { busy = false; await refreshStatus(); }
+}
+$("pk-add").addEventListener("click", addPasskeyFlow);
+$("pk-toggle").addEventListener("change", (e) => {
+  const on = e.target.checked;
+  const pks = (status.passkey && status.passkey.list) || [];
+  if (on && !pks.length) return addPasskeyFlow();
+  if (!on && pks.length) return removePasskeys(pks);
+  render();
 });

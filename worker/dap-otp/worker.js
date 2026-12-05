@@ -39,6 +39,13 @@ export default {
       return json({ ok: true, phone: !!(env.DAP_TWILIO_ACCOUNT_SID && env.DAP_TWILIO_AUTH_TOKEN), email: !!env.DAP_RESEND_API_KEY, admin: !!env.DAP_FIREBASE_SERVICE_ACCOUNT, snapshot: !!env.DAP_SYNC_TOKEN, mfa: !!(env.DAP_MFA_KEY || env.DAP_OTP_PEPPER || env.DAP_SYNC_TOKEN), mfaKey: env.DAP_MFA_KEY ? "dedicated" : env.DAP_OTP_PEPPER ? "pepper" : env.DAP_SYNC_TOKEN ? "sync" : "none" }, 200, cors);
     }
 
+    if (url.pathname.startsWith("/passkey/")) {
+      if (!ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
+      if (request.method !== "POST") return json({ error: "not_found" }, 404, cors);
+      try { return await mfa.handlePublic(request, url.pathname, env, cors, request.headers.get("CF-Connecting-IP") || "unknown"); }
+      catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
+    }
+
     if (url.pathname.startsWith("/mfa/")) {
       if (!ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
       if (request.method !== "POST" && !(request.method === "GET" && url.pathname === "/mfa/status")) return json({ error: "not_found" }, 404, cors);

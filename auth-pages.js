@@ -1,6 +1,6 @@
 // Logic for signin.html and signup.html
-import { isConfigured, watchUser, signIn, signOutUser, resetPassword, friendlyError, signInWithGoogle, finishRedirectSignIn } from "./auth.js?v=8";
-import { mfaApi, getStatus, mfaMessage } from "./twofa.js?v=8";
+import { isConfigured, watchUser, signIn, signInWithCustom, signOutUser, resetPassword, friendlyError, signInWithGoogle, finishRedirectSignIn } from "./auth.js?v=9";
+import { mfaApi, getStatus, mfaMessage, passkeySupported, passkeySecondFactor, passkeyLogin, passkeyError } from "./twofa.js?v=9";
 
 const form = document.getElementById("auth-form");
 const mode = form.dataset.mode; // "signin" | "signup"
@@ -49,6 +49,8 @@ function syncMethod() {
   $m("mfa-send").hidden = m !== "sms";
   const code = $m("mfa-code");
   code.value = "";
+  code.closest(".field").hidden = m === "passkey";
+  $m("mfa-verify").textContent = m === "passkey" ? "Use passkey" : "Verify & continue";
   if (m === "recovery") {
     $m("mfa-code-label").textContent = "Recovery code (like abcd-efgh)";
     code.inputMode = "text"; code.autocomplete = "off";
@@ -65,6 +67,7 @@ function showCodeStep(user, st) {
   const sel = $m("mfa-method");
   sel.innerHTML = "";
   const add = (v, t) => { const o = document.createElement("option"); o.value = v; o.textContent = t; sel.appendChild(o); };
+  if (st.passkey && st.passkey.enabled && passkeySupported()) add("passkey", "Passkey (fingerprint / face / security key)");
   if (st.totp && st.totp.enabled) add("totp", "Authenticator app");
   if (st.sms && st.sms.enabled) add("sms", `Text message to ${st.sms.phone || "your phone"}`);
   add("recovery", `Recovery code (${st.recoveryLeft || 0} left)`);
@@ -106,6 +109,14 @@ $m("mfa-send").addEventListener("click", async () => {
 $m("mfa-verify").addEventListener("click", async () => {
   show(errorBox, "");
   const method = $m("mfa-method").value;
+  if (method === "passkey") {
+    const btn = $m("mfa-verify");
+    btn.disabled = true;
+    try { await passkeySecondFactor(mfaUser); window.location.replace(NEXT); }
+    catch (err) { show(errorBox, passkeyError(err)); }
+    finally { btn.disabled = false; }
+    return;
+  }
   const code = $m("mfa-code").value.trim();
   if (method !== "recovery" && !/^\d{6}$/.test(code)) return show(errorBox, "Enter the 6-digit code.");
   if (method === "recovery" && code.replace(/[^a-z0-9]/gi, "").length !== 8) return show(errorBox, "Enter one of your 8-character recovery codes.");
@@ -155,6 +166,39 @@ if (googleBtn) {
       googleBtn.disabled = false;
     }
   });
+}
+
+/* ----------------------- passwordless passkey sign-in ----------------------- */
+const passkeyBtn = document.getElementById("passkey-btn");
+let conditionalAbort = null;
+async function completePasskeyLogin(data) {
+  const user = await signInWithCustom(data.customToken); // 2FA session token already stored
+  await afterSignIn(user);
+}
+if (passkeyBtn && mode === "signin" && isConfigured && passkeySupported()) {
+  passkeyBtn.hidden = false;
+  passkeyBtn.addEventListener("click", async () => {
+    show(errorBox, ""); show(infoBox, "");
+    if (conditionalAbort) { conditionalAbort.abort(); conditionalAbort = null; }
+    passkeyBtn.disabled = true;
+    try { await completePasskeyLogin(await passkeyLogin()); }
+    catch (err) { show(errorBox, passkeyError(err)); }
+    finally { passkeyBtn.disabled = false; }
+  });
+  // Conditional UI: passkeys offered in the email field's autofill, where supported.
+  (async () => {
+    try {
+      if (!(window.PublicKeyCredential.isConditionalMediationAvailable && await PublicKeyCredential.isConditionalMediationAvailable())) return;
+      conditionalAbort = new AbortController();
+      const data = await passkeyLogin({ conditional: true, signal: conditionalAbort.signal });
+      conditionalAbort = null;
+      await completePasskeyLogin(data);
+    } catch (err) {
+      // Background request: only speak up if a passkey was actually used and failed.
+      const c = (err && err.code) || "";
+      if (["passkey_invalid", "custom_token_failed", "passkey_login_setup"].includes(c) || c.startsWith("auth/")) show(errorBox, passkeyError(err));
+    }
+  })();
 }
 
 // Already signed in? Ask for the second factor if needed, then continue.

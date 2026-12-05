@@ -62,6 +62,8 @@ Firebase stays on the free **Spark** plan (no Identity Platform). 2FA is a custo
 - **Rules:** changing methods while 2FA is on needs a valid 2FA session; turning one off needs a fresh code (or a 2FA session < 15 min old).
 - **Enforcement:** `signin.html` asks for the code after email/password or Google sign-in; `dashboard.html` and `security.html` send you back to the code step without a valid 2FA session; `GET /rh/balance` refuses (`mfa_required`) without one. Firebase itself still accepts the password alone, so anything that talks to Firebase directly isn't covered by this layer.
 
+- **Passkeys (WebAuthn):** third switch on Security. `worker/dap-otp/passkey.js` parses CBOR/COSE itself and checks signatures with WebCrypto (ES256 + RS256), plus origin, rpIdHash, UP/UV flags and signCount. rpID is `digitalassetpro.io` (www redirects to the apex). Challenges live in KV for 5 minutes; credentials are stored per uid (`mfa:<uid>`, index `pkid:<credentialId>`). A passkey works as the 2FA step, or for **passwordless sign-in** ("Sign in with a passkey" / autofill): the Worker verifies the discoverable credential with user verification, mints a Firebase **custom token** with `DAP_FIREBASE_SERVICE_ACCOUNT`, and returns it with a 2FA session token (passkey + biometrics/PIN counts as both factors).
+
 **Security** (`security.html`) also has **Account info** with the linked **Google account**: Change (unlink, then pick another; a Google address can't be edited in place) and Remove (blocked if it's the only sign-in method).
 
 ## Verified sign-up (email code + SMS code)

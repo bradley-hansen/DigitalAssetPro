@@ -13,9 +13,17 @@
 //   POST /mfa/sms/disable   {code?}
 //   POST /mfa/challenge/send                  -> texts a sign-in code to the enrolled phone
 //   POST /mfa/verify        {method: "sms"|"totp"|"recovery", code} -> {ok, token, exp}
+//   POST /mfa/passkey/register/options|verify  (add a passkey; first method returns recovery codes)
+//   POST /mfa/passkey/auth/options|verify      (passkey as the second step -> {token, exp})
+//   POST /mfa/passkey/rename {id, label}, /mfa/passkey/delete {id, method?, code?}
+// Public (no ID token):
+//   POST /passkey/login/options               -> discoverable-credential request options
+//   POST /passkey/login/verify {credential}   -> {customToken, token, exp} (passkey + user verification = both factors)
 //
 // KV: mfa:<uid> (settings; TOTP secret AES-GCM encrypted), mfa:tp:<uid> (pending TOTP),
 //     mfa:sp:<uid> (pending SMS phone), mfa:last:<uid> (last TOTP step, anti-replay), rl:* (rate limits).
+
+import { RP_ID, RP_NAME, b64u as pkB64u, b64uDec as pkB64uDec, randomChallenge, verifyRegistration, verifyAssertion, mintCustomToken } from "./passkey.js";
 
 const SESSION_TTL = 12 * 3600;
 const FRESH_SEC = 15 * 60;
@@ -140,7 +148,27 @@ export function createMfa(deps) {
 
   const load = async (env, uid) => JSON.parse((await env.OTP_KV.get("mfa:" + uid)) || "null") || {};
   const save = (env, uid, s) => env.OTP_KV.put("mfa:" + uid, JSON.stringify(s));
-  const anyOn = (s) => !!((s.sms && s.sms.enabled) || (s.totp && s.totp.enabled));
+  const anyOn = (s) => !!((s.sms && s.sms.enabled) || (s.totp && s.totp.enabled) || (s.passkeys && s.passkeys.length));
+  const pkPublic = (s) => (s.passkeys || []).map((c) => ({ id: c.id, label: c.label, created: c.created, lastUsed: c.lastUsed || null, synced: !!c.backedUp }));
+  const cleanLabel = (l) => String(l || "").replace(/[\u0000-\u001f<>]/g, "").trim().slice(0, 40) || "Passkey";
+  const credIn = (c) => {
+    if (!c || typeof c !== "object" || !c.response || typeof c.id !== "string" || c.id.length > 1400) throw new Error("bad_credential");
+    return c;
+  };
+  const assertionOpts = (challenge, creds, uv) => ({
+    challenge, rpId: RP_ID, timeout: 120000, userVerification: uv,
+    allowCredentials: creds.map((c) => ({ type: "public-key", id: c.id })),
+  });
+  async function finishAssertion(env, uid, s, cred, c, challenge, requireUV) {
+    const r = await verifyAssertion({
+      clientDataJSON: c.response.clientDataJSON, authenticatorData: c.response.authenticatorData,
+      signature: c.response.signature, challenge, cred, requireUV,
+    });
+    cred.signCount = r.signCount;
+    cred.lastUsed = new Date().toISOString();
+    await save(env, uid, s);
+    return r;
+  }
   const mask = (p) => (p ? "••• " + String(p).slice(-4) : "");
   const mfaHeader = (req) => req.headers.get("X-DAP-MFA") || "";
 
@@ -217,6 +245,7 @@ export function createMfa(deps) {
           enabled: anyOn(s),
           sms: { enabled: !!(s.sms && s.sms.enabled), phone: mask(s.sms && s.sms.phone) },
           totp: { enabled: !!(s.totp && s.totp.enabled) },
+          passkey: { enabled: !!(s.passkeys && s.passkeys.length), list: pkPublic(s) },
           recoveryLeft: (s.recovery || []).length,
           session: session ? { valid: true, exp: session.exp, fresh: !!fresh } : { valid: false },
           defaultPhone: mask(claims.phone_number || ""),
@@ -282,7 +311,9 @@ export function createMfa(deps) {
         delete s[which];
         if (!anyOn(s)) delete s.recovery;
         await save(env, uid, s);
-        return json({ ok: true, enabled: anyOn(s) }, 200, cors);
+        // A code just proved it's the user: hand back a fresh 2FA session for follow-up changes.
+        const sess = !fresh && anyOn(s) ? await signSession(env, uid) : {};
+        return json({ ok: true, enabled: anyOn(s), ...sess }, 200, cors);
       }
       case "/mfa/challenge/send": {
         if (!(s.sms && s.sms.enabled)) return json({ error: "sms_not_enabled" }, 400, cors);
@@ -299,9 +330,134 @@ export function createMfa(deps) {
         const sess = await signSession(env, uid);
         return json({ ok: true, ...sess, recoveryLeft: (s.recovery || []).length }, 200, cors);
       }
+      case "/mfa/passkey/register/options": {
+        if (needSession()) return json({ error: "mfa_required" }, 401, cors);
+        if ((s.passkeys || []).length >= 10) return json({ error: "too_many_passkeys" }, 400, cors);
+        if (!(await rateLimit(env, "pk-reg:" + uid, 20, 3600))) return json({ error: "rate_limited" }, 429, cors);
+        const challenge = randomChallenge();
+        await env.OTP_KV.put("pkc:reg:" + uid, challenge, { expirationTtl: 300 });
+        return json({
+          challenge,
+          rp: { id: RP_ID, name: RP_NAME },
+          user: { id: pkB64u(enc.encode(uid)), name: claims.email || uid, displayName: claims.name || claims.email || "DigitalAssetPro user" },
+          pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
+          authenticatorSelection: { residentKey: "required", requireResidentKey: true, userVerification: "required" },
+          excludeCredentials: (s.passkeys || []).map((c) => ({ type: "public-key", id: c.id })),
+          attestation: "none",
+          timeout: 120000,
+        }, 200, cors);
+      }
+      case "/mfa/passkey/register/verify": {
+        if (needSession()) return json({ error: "mfa_required" }, 401, cors);
+        const challenge = await env.OTP_KV.get("pkc:reg:" + uid);
+        if (!challenge) return json({ error: "setup_expired" }, 400, cors);
+        await env.OTP_KV.delete("pkc:reg:" + uid);
+        let rec;
+        try {
+          const c = credIn(body.credential);
+          rec = await verifyRegistration({ clientDataJSON: c.response.clientDataJSON, attestationObject: c.response.attestationObject, challenge });
+          if (rec.id !== c.id) throw new Error("id_mismatch");
+        } catch (e) {
+          console.error("passkey register", e && e.message);
+          return json({ error: "passkey_invalid", detail: String(e && e.message) }, 400, cors);
+        }
+        if ((s.passkeys || []).some((c) => c.id === rec.id) || (await env.OTP_KV.get("pkid:" + rec.id))) return json({ error: "passkey_exists" }, 409, cors);
+        s.passkeys = s.passkeys || [];
+        s.passkeys.push({ ...rec, label: cleanLabel(body.label), created: new Date().toISOString() });
+        await env.OTP_KV.put("pkid:" + rec.id, uid);
+        return finishEnable(env, uid, s, cors);
+      }
+      case "/mfa/passkey/auth/options": {
+        if (!(s.passkeys && s.passkeys.length)) return json({ error: "passkey_not_enabled" }, 400, cors);
+        if (!(await rateLimit(env, "pk-auth:" + uid, 30, 900))) return json({ error: "rate_limited" }, 429, cors);
+        const challenge = randomChallenge();
+        await env.OTP_KV.put("pkc:auth:" + uid, challenge, { expirationTtl: 300 });
+        return json(assertionOpts(challenge, s.passkeys, "preferred"), 200, cors);
+      }
+      case "/mfa/passkey/auth/verify": {
+        if (!(await rateLimit(env, "mfa-try:" + uid, 10, 900))) return json({ error: "too_many_attempts" }, 429, cors);
+        const challenge = await env.OTP_KV.get("pkc:auth:" + uid);
+        if (!challenge) return json({ error: "setup_expired" }, 400, cors);
+        await env.OTP_KV.delete("pkc:auth:" + uid);
+        try {
+          const c = credIn(body.credential);
+          const cred = (s.passkeys || []).find((x) => x.id === c.id);
+          if (!cred) throw new Error("unknown_credential");
+          await finishAssertion(env, uid, s, cred, c, challenge, false);
+        } catch (e) {
+          console.error("passkey auth", e && e.message);
+          return json({ error: "passkey_invalid", detail: String(e && e.message) }, 400, cors);
+        }
+        const sess = await signSession(env, uid);
+        return json({ ok: true, ...sess, recoveryLeft: (s.recovery || []).length }, 200, cors);
+      }
+      case "/mfa/passkey/rename": {
+        if (!session) return json({ error: "mfa_required" }, 401, cors);
+        const cred = (s.passkeys || []).find((x) => x.id === body.id);
+        if (!cred) return json({ error: "not_found" }, 404, cors);
+        cred.label = cleanLabel(body.label);
+        await save(env, uid, s);
+        return json({ ok: true, list: pkPublic(s) }, 200, cors);
+      }
+      case "/mfa/passkey/delete": {
+        const idx = (s.passkeys || []).findIndex((x) => x.id === body.id);
+        if (idx < 0) return json({ ok: true, enabled: anyOn(s) }, 200, cors);
+        if (!fresh) {
+          if (!body.code) return json({ error: "fresh_required" }, 401, cors);
+          if (!(await rateLimit(env, "mfa-try:" + uid, 10, 900))) return json({ error: "too_many_attempts" }, 429, cors);
+          if (!(await checkCode(env, uid, s, String(body.method || ""), body.code))) return json({ error: "invalid_code" }, 400, cors);
+        }
+        const [gone] = s.passkeys.splice(idx, 1);
+        if (!s.passkeys.length) delete s.passkeys;
+        await env.OTP_KV.delete("pkid:" + gone.id);
+        if (!anyOn(s)) delete s.recovery;
+        await save(env, uid, s);
+        const sess = !fresh && anyOn(s) ? await signSession(env, uid) : {};
+        return json({ ok: true, enabled: anyOn(s), ...sess }, 200, cors);
+      }
       default:
         return json({ error: "not_found" }, 404, cors);
     }
+  }
+
+  // Passwordless sign-in with a discoverable passkey (no Firebase ID token yet).
+  async function handlePublic(request, path, env, cors, ip) {
+    let body = {};
+    try { body = await request.json(); } catch { body = {}; }
+    if (path === "/passkey/login/options") {
+      if (!(await rateLimit(env, "pk-login-o:" + ip, 60, 3600))) return json({ error: "rate_limited" }, 429, cors);
+      const challenge = randomChallenge();
+      await env.OTP_KV.put("pkc:login:" + challenge, "1", { expirationTtl: 300 });
+      return json({ challenge, rpId: RP_ID, timeout: 120000, userVerification: "required", allowCredentials: [] }, 200, cors);
+    }
+    if (path === "/passkey/login/verify") {
+      if (!(await rateLimit(env, "pk-login-v:" + ip, 30, 3600))) return json({ error: "too_many_attempts" }, 429, cors);
+      if (!env.DAP_FIREBASE_SERVICE_ACCOUNT) return json({ error: "passkey_login_setup" }, 503, cors);
+      let uid, s, cred, c;
+      try {
+        c = credIn(body.credential);
+        const cd = JSON.parse(dec.decode(pkB64uDec(c.response.clientDataJSON)));
+        const challenge = String(cd.challenge || "");
+        if (!challenge || !(await env.OTP_KV.get("pkc:login:" + challenge))) throw new Error("challenge_expired");
+        await env.OTP_KV.delete("pkc:login:" + challenge);
+        uid = await env.OTP_KV.get("pkid:" + c.id);
+        if (!uid) throw new Error("unknown_credential");
+        if (c.response.userHandle && dec.decode(pkB64uDec(c.response.userHandle)) !== uid) throw new Error("user_handle");
+        s = await load(env, uid);
+        cred = (s.passkeys || []).find((x) => x.id === c.id);
+        if (!cred) throw new Error("unknown_credential");
+        await finishAssertion(env, uid, s, cred, c, challenge, true);
+      } catch (e) {
+        console.error("passkey login", e && e.message);
+        return json({ error: "passkey_invalid", detail: String(e && e.message) }, 400, cors);
+      }
+      let customToken;
+      try { customToken = await mintCustomToken(env.DAP_FIREBASE_SERVICE_ACCOUNT, uid); }
+      catch (e) { console.error("custom token", e && e.message); return json({ error: "custom_token_failed" }, 500, cors); }
+      const sess = await signSession(env, uid);
+      return json({ ok: true, customToken, uid, ...sess }, 200, cors);
+    }
+    return json({ error: "not_found" }, 404, cors);
   }
 
   // Server-side enforcement for other APIs: returns null if OK, or an error Response.
@@ -312,5 +468,5 @@ export function createMfa(deps) {
     return json({ error: "mfa_required" }, 401, cors);
   }
 
-  return { handle, guard };
+  return { handle, handlePublic, guard };
 }

@@ -95,6 +95,16 @@
           <div class="sec-actions"><button id="totp-verify" class="btn-primary" type="button">Verify &amp; turn on</button><button id="totp-cancel" class="btn-ghost" type="button">Cancel</button></div>
         </div>
 
+        <div class="switch-row">
+          <div class="switch-text"><b>Passkey (fingerprint / face / security key)</b><span id="pk-status" class="muted-s">Off</span></div>
+          <label class="tgl"><input id="pk-toggle" type="checkbox" role="switch" aria-label="Passkey two-factor" disabled /><span class="slider"></span></label>
+        </div>
+        <div id="pk-box" class="setup" hidden>
+          <ul id="pk-list" class="factor-list" style="margin-top:0"></ul>
+          <div class="sec-actions" style="margin-top:10px"><button id="pk-add" class="btn-google" type="button">Add another passkey</button></div>
+          <p class="sub" style="margin-top:8px">A passkey saved in Google Password Manager syncs to your other Android devices and to Chrome where you're signed in to Google. You can also sign in with it from the sign-in page, with no password.</p>
+        </div>
+
         <h3 class="sec-sub">Active methods</h3>
         <ul id="factor-list" class="factor-list"></ul>
         <p class="sub" id="recovery-left" hidden></p>
@@ -135,6 +145,6 @@
     </main>
   </div>
 
-  <script type="module" src="security.js?v=8"></script>
+  <script type="module" src="security.js?v=9"></script>
 </body>
 </html>
