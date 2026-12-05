@@ -1,6 +1,6 @@
 // Logic for signin.html and signup.html
-import { isConfigured, watchUser, signIn, signInWithCustom, signOutUser, resetPassword, friendlyError, signInWithGoogle, finishRedirectSignIn } from "./auth.js?v=18";
-import { mfaApi, getStatus, mfaMessage, passkeySupported, passkeySecondFactor, passkeyLogin, passkeyError, deviceLabel, trustLabel } from "./twofa.js?v=18";
+import { isConfigured, watchUser, signIn, signInWithCustom, signOutUser, resetPassword, friendlyError, signInWithGoogle, finishRedirectSignIn } from "./auth.js?v=19";
+import { mfaApi, getStatus, mfaMessage, passkeySupported, passkeySecondFactor, passkeyLogin, passkeyError, deviceLabel, trustLabel } from "./twofa.js?v=19";
 
 const form = document.getElementById("auth-form");
 const mode = form.dataset.mode; // "signin" | "signup"
