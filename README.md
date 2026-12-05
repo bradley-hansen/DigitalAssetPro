@@ -34,7 +34,7 @@ The **AI Invest** dashboard (`dashboard.html`) is signed-in only (plus the 2FA c
 
 - **My Balance** shows a snapshot of a single dedicated Robinhood account (cash, buying power, and holdings when present). The snapshot is pushed to the Worker and read by the dashboard; it is not live brokerage access from the page.
 - Watchlist prices, AI recommendations, the growth chart, the portfolio-manager chat, and the Auto-Trader toggle are **sample data**. They will be replaced by a value-investing engine (Buffett-style fundamentals plus candlestick pattern signals).
-- No orders are placed from the dashboard. Any real trade requires Bradley’s explicit approval in chat before an order is sent to that Robinhood account.
+- **Trade ticket and Orders panel** (stocks and crypto): the ticket only *queues* an order request (buy/sell, dollars or shares/coins, market or limit). Every request waits as “Awaiting approval” until Bradley approves it in the Grok Bot chat; only then is it placed in the Robinhood MCP account. Grok Bot can also suggest orders, which appear in the same queue. The Orders panel shows each order’s status (Awaiting approval, Placed, Filled, Declined, …) and lets you cancel requests that are still awaiting approval.
 
 ## For developers
 

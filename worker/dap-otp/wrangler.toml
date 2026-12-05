@@ -1,7 +1,8 @@
 # Reference config (deployed via the Cloudflare API). Secrets are set separately:
 #   DAP_RESEND_API_KEY, DAP_TWILIO_ACCOUNT_SID, DAP_TWILIO_AUTH_TOKEN, DAP_OTP_PEPPER,
 #   optional DAP_TWILIO_VERIFY_SID, optional DAP_FIREBASE_SERVICE_ACCOUNT,
-#   DAP_SYNC_TOKEN, DAP_MFA_KEY (custom 2FA encryption + session signing)
+#   DAP_SYNC_TOKEN, DAP_MFA_KEY (custom 2FA encryption + session signing),
+#   optional DAP_ORDER_WEBHOOK_URL, DAP_ORDER_WEBHOOK_SECRET (order-created notification)
 # Vars also include DAP_OWNER_EMAILS (comma-separated emails and/or UIDs).
 name = "dap-otp"
 main = "worker.js"

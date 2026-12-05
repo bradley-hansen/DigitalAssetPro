@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="styles.css?v=15" />
 </head>
 <body>
   <div id="loading" class="loading">Checking your session…</div>
@@ -31,7 +31,7 @@
       </div>
     </header>
 
-    <div class="demo-banner">Your balance is from the <b>Robinhood MCP account</b> when a sync is available. The watchlist, growth chart and AI recommendations below are <b>clearly labeled sample data</b>. No trades are placed from this page.</div>
+    <div class="demo-banner">Your balance is from the <b>Robinhood MCP account</b> when a sync is available. The watchlist, growth chart and AI recommendations below are <b>clearly labeled sample data</b>. Trades you request below <b>wait for your approval in the Grok Bot chat</b> before anything is placed in Robinhood.</div>
 
     <main class="grid">
       <div class="left">
@@ -64,9 +64,62 @@
             <div class="tip" id="tip" hidden></div>
           </div>
         </section>
+
+        <section class="card" id="orders-card" aria-label="Orders">
+          <div class="chart-head">
+            <h3>Orders <span class="range">Robinhood MCP account</span></h3>
+            <button id="orders-refresh" class="btn-ghost" type="button">Refresh</button>
+          </div>
+          <div id="orders-status" class="muted">Loading…</div>
+          <ul id="orders-list" class="orders"></ul>
+        </section>
       </div>
 
       <aside class="right">
+        <section class="card ticket" id="ticket" aria-label="Trade ticket">
+          <h3>Trade</h3>
+          <form id="ticket-form" novalidate>
+            <div class="seg" role="group" aria-label="Asset type">
+              <button type="button" data-asset="stock" class="on" aria-pressed="true">Stock</button>
+              <button type="button" data-asset="crypto" aria-pressed="false">Crypto</button>
+            </div>
+            <div class="seg side" role="group" aria-label="Buy or sell">
+              <button type="button" data-side="buy" class="on buyside" aria-pressed="true">Buy</button>
+              <button type="button" data-side="sell" class="sellside" aria-pressed="false">Sell</button>
+            </div>
+            <label class="tf"><span id="t-sym-label">Symbol</span>
+              <input id="t-symbol" type="text" inputmode="text" autocapitalize="characters" autocomplete="off" maxlength="10" placeholder="AAPL" required />
+            </label>
+            <div class="tf-row">
+              <label class="tf"><span>Amount in</span>
+                <select id="t-amount-type"><option value="dollars">Dollars ($)</option><option value="shares" id="t-units-opt">Shares</option></select>
+              </label>
+              <label class="tf"><span id="t-amount-label">Amount ($)</span>
+                <input id="t-amount" type="text" inputmode="decimal" autocomplete="off" placeholder="25.00" required />
+              </label>
+            </div>
+            <div class="tf-row">
+              <label class="tf"><span>Order type</span>
+                <select id="t-order-type"><option value="market">Market</option><option value="limit">Limit</option></select>
+              </label>
+              <label class="tf" id="t-limit-wrap" hidden><span>Limit price ($)</span>
+                <input id="t-limit" type="text" inputmode="decimal" autocomplete="off" placeholder="0.00" />
+              </label>
+            </div>
+            <label class="tf"><span>Note (optional)</span>
+              <input id="t-note" type="text" maxlength="280" autocomplete="off" placeholder="Why this trade?" />
+            </label>
+            <div id="t-hint" class="muted small"></div>
+            <div id="t-error" class="t-error" role="alert" hidden></div>
+            <div id="t-review" class="t-review" hidden></div>
+            <div class="t-actions">
+              <button id="t-review-btn" type="submit" class="t-primary">Review order</button>
+              <button id="t-back" type="button" class="btn-ghost" hidden>Edit</button>
+              <button id="t-submit" type="button" class="t-primary" hidden>Send for approval</button>
+            </div>
+            <p class="muted small t-copy">Your order waits for your approval in the Grok Bot chat before anything is placed.</p>
+          </form>
+        </section>
         <section class="card watch" aria-label="Watchlist">
           <div class="watch-head"><span>Stock</span><span>Price</span><span>24h change</span></div>
           <div class="rows" id="rows"></div>
@@ -80,6 +133,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" hidden></div>
-  <script type="module" src="dashboard.js?v=14"></script>
+  <script type="module" src="dashboard.js?v=15"></script>
 </body>
 </html>

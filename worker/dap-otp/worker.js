@@ -21,8 +21,10 @@
 //                       plus X-DAP-MFA: <2FA session token> when the user has 2FA on
 //
 // Custom 2FA (SMS via Twilio Verify + TOTP): see mfa.js for the /mfa/* endpoints.
+// Order queue (approval-based, KV only): see orders.js for /orders and /bot/orders.
 
 import { createMfa } from "./mfa.js";
+import { createOrders } from "./orders.js";
 
 const ALLOWED_ORIGINS = ["https://digitalassetpro.io", "https://www.digitalassetpro.io"];
 const OTP_TTL = 600;          // 10 minutes
@@ -30,13 +32,13 @@ const VERIFIED_TTL = 1800;    // 30 minutes to finish sign-up after verifying
 const MAX_ATTEMPTS = 5;
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const origin = request.headers.get("Origin") || "";
     const cors = corsHeaders(origin);
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/health") {
-      return json({ ok: true, phone: !!(env.DAP_TWILIO_ACCOUNT_SID && env.DAP_TWILIO_AUTH_TOKEN), email: !!env.DAP_RESEND_API_KEY, admin: !!env.DAP_FIREBASE_SERVICE_ACCOUNT, snapshot: !!env.DAP_SYNC_TOKEN, mfa: !!(env.DAP_MFA_KEY || env.DAP_OTP_PEPPER || env.DAP_SYNC_TOKEN), mfaKey: env.DAP_MFA_KEY ? "dedicated" : env.DAP_OTP_PEPPER ? "pepper" : env.DAP_SYNC_TOKEN ? "sync" : "none" }, 200, cors);
+      return json({ ok: true, phone: !!(env.DAP_TWILIO_ACCOUNT_SID && env.DAP_TWILIO_AUTH_TOKEN), email: !!env.DAP_RESEND_API_KEY, admin: !!env.DAP_FIREBASE_SERVICE_ACCOUNT, snapshot: !!env.DAP_SYNC_TOKEN, mfa: !!(env.DAP_MFA_KEY || env.DAP_OTP_PEPPER || env.DAP_SYNC_TOKEN), orders: true, orderWebhook: !!env.DAP_ORDER_WEBHOOK_URL, mfaKey: env.DAP_MFA_KEY ? "dedicated" : env.DAP_OTP_PEPPER ? "pepper" : env.DAP_SYNC_TOKEN ? "sync" : "none" }, 200, cors);
     }
 
     if (url.pathname.startsWith("/passkey/")) {
@@ -56,6 +58,12 @@ export default {
     if (request.method === "GET" && url.pathname === "/rh/balance") {
       if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
       try { return await rhBalance(request, env, cors); }
+      catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
+    }
+
+    if (url.pathname === "/orders" || url.pathname.startsWith("/orders/") || url.pathname === "/bot/orders" || url.pathname.startsWith("/bot/orders/")) {
+      if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
+      try { return await orders.handle(request, url, env, ctx, cors, { user: (r) => ownerAuth(r, env, cors), bot: (r) => syncAuth(r, env) }); }
       catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
     }
 
@@ -405,6 +413,26 @@ async function rhSnapshot(request, body, env, cors) {
   return json({ ok: true, asOf: snap.asOf }, 200, cors);
 }
 
+// Owner + 2FA gate shared by user APIs. Returns {payload} or {response}.
+async function ownerAuth(request, env, cors) {
+  const token = bearer(request);
+  if (!token) return { response: json({ error: "unauthorized" }, 401, cors) };
+  if (!ownerList(env).length) return { response: json({ error: "not_configured" }, 503, cors) };
+  let payload;
+  try { payload = await verifyFirebaseIdToken(token, env); }
+  catch (err) { return { response: json({ error: (err && err.message) || "unauthorized" }, 401, cors) }; }
+  if (!isOwner(env, payload)) return { response: json({ error: "forbidden" }, 403, cors) };
+  const blocked = await mfa.guard(request, env, payload, cors);
+  if (blocked) return { response: blocked };
+  return { payload };
+}
+
+async function syncAuth(request, env) {
+  if (!env.DAP_SYNC_TOKEN) return false;
+  const token = bearer(request);
+  return !!token && token.length === env.DAP_SYNC_TOKEN.length && timingSafeEqual(token, env.DAP_SYNC_TOKEN);
+}
+
 async function rhBalance(request, env, cors) {
   const token = bearer(request);
   if (!token) return json({ error: "unauthorized" }, 401, cors);
@@ -516,3 +544,4 @@ async function verifyIdTokenFromRequest(request, env) {
   return verifyFirebaseIdToken(t, env);
 }
 const mfa = createMfa({ json, verifyIdToken: verifyIdTokenFromRequest, rateLimit, sha256, pepper, twilioSend, twilioCheck });
+const orders = createOrders({ json, rateLimit });

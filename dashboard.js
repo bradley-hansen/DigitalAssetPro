@@ -1,7 +1,8 @@
 // AI Invest dashboard. Protected: signed-out visitors are sent to signin.html.
-// ALL market data below is clearly-labeled SAMPLE data. No brokerage is connected.
-import { watchUser, signOutUser } from "./auth.js?v=14";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=14";
+// Watchlist, chart and AI chat are clearly-labeled SAMPLE data. Balance comes from the Robinhood MCP
+// snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
+import { watchUser, signOutUser } from "./auth.js?v=15";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=15";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -136,7 +137,7 @@ function renderRows(filter = "") {
 function simulateOrder(act, sym) {
   const s = STOCKS.find((x) => x.sym === sym);
   if (!s) return;
-  const verb = act === "buy" ? "Buy" : "Sell";
+  const verb = act === "buy" ? "Buy" : "Sell"; // legacy demo helper (unused; watchlist buttons now prefill the Trade ticket)
   const msg = `Simulated order: ${verb} 1 ${sym} @ ${money(s.price)} (demo only, no real trade)`;
   addMsg(msg, "ai", "sample · not sent to any broker");
   toast(msg);
@@ -148,8 +149,8 @@ function aiReply(q) {
   const sym = STOCKS.find((s) => t.includes(s.sym.toLowerCase()));
   if (/risk|safer|conservative/.test(t)) return "Sample reply: I'd lower risk by trimming high-volatility names (e.g. TSLA) and holding more quality compounders like AAPL and MSFT.";
   if (/aggress|growth|more risk/.test(t)) return "Sample reply: For more growth I'd tilt toward NVDA and AMZN, sized so no single position exceeds ~20% of the portfolio.";
-  if (sym && /buy/.test(t)) return `Sample reply: ${sym.sym} is rated ${sym.rec} in this demo. Use the Buy button to place a simulated order.`;
-  if (sym && /sell/.test(t)) return `Sample reply: ${sym.sym} is rated ${sym.rec} in this demo. Use the Sell button to place a simulated order.`;
+  if (sym && /buy/.test(t)) return `Sample reply: ${sym.sym} is rated ${sym.rec} in this demo. Use the Buy button to open a real order request (it waits for your approval in the Grok Bot chat).`;
+  if (sym && /sell/.test(t)) return `Sample reply: ${sym.sym} is rated ${sym.rec} in this demo. Use the Sell button to open a real order request (it waits for your approval in the Grok Bot chat).`;
   if (sym) return `Sample reply: ${sym.sym} (${sym.name}) is currently rated ${sym.rec} in this demo.`;
   return "Sample reply: try “adjust risk”, “buy NVDA” or “sell TSLA”. Real AI analysis isn't connected yet.";
 }
@@ -296,6 +297,7 @@ async function loadBalance() {
 /* ------------------------------ init ------------------------------ */
 function init() {
   loadBalance();
+  initTrading();
   CHAT_SEED.forEach((m) => addMsg(m.text, m.who, m.meta));
   renderRows();
   drawChart();
@@ -303,7 +305,7 @@ function init() {
   $("search").addEventListener("input", (e) => renderRows(e.target.value));
   $("rows").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-act]");
-    if (b) simulateOrder(b.dataset.act, b.dataset.sym);
+    if (b) prefillTicket(b.dataset.act, b.dataset.sym);
   });
   $("ask-form").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -330,4 +332,259 @@ function init() {
     apply(on);
     toast(on ? "AI Auto-Trader ON (simulated)" : "AI Auto-Trader OFF");
   });
+}
+
+/* ------------------------------ trade ticket + orders ------------------------------ */
+// Orders are only QUEUED here. Nothing is placed until Bradley approves it in the Grok Bot chat.
+const ticket = { asset: "stock", side: "buy", pending: null };
+const STATUS_LABEL = {
+  awaiting_approval: ["Awaiting approval", "wait"],
+  approved: ["Approved", "prog"],
+  awaiting_robinhood_app: ["Approve in Robinhood app", "wait"],
+  placed: ["Placed", "prog"],
+  partially_filled: ["Partially filled", "prog"],
+  filled: ["Filled", "ok"],
+  declined: ["Declined", "off"],
+  rejected: ["Rejected", "bad"],
+  failed: ["Failed", "bad"],
+  canceled: ["Canceled", "off"],
+  canceled_by_user: ["Canceled by you", "off"],
+};
+const ERR_TEXT = {
+  invalid_symbol: "Enter a valid symbol (stocks: up to 5 letters like AAPL or BRK.B; crypto: like BTC, ETH, ZEC).",
+  invalid_amount: "Enter a positive amount (dollars: up to 2 decimals).",
+  amount_too_small: "The minimum is $1.",
+  amount_too_large: "That's over the $10,000 per-order cap.",
+  too_many_decimals: "Too many decimal places for that amount.",
+  invalid_limit_price: "Enter a valid limit price.",
+  stock_dollar_orders_market_only: "Robinhood only allows dollar-amount stock orders as market orders. Switch to shares for a limit order.",
+  stock_limit_whole_shares: "Stock limit orders must be whole shares.",
+  too_many_pending: "You already have 25 orders awaiting approval. Cancel some first.",
+  rate_limited: "Too many orders this hour. Try again later.",
+  mfa_required: "Two-factor check needed. Sign out and sign back in.",
+};
+
+function decs(s) { const i = String(s).indexOf("."); return i < 0 ? 0 : String(s).length - i - 1; }
+
+function readTicket() {
+  const asset = ticket.asset;
+  let symbol = $("t-symbol").value.trim().toUpperCase();
+  if (asset === "crypto") symbol = symbol.replace(/-USD$/, "");
+  const amountType = $("t-amount-type").value;
+  const amountRaw = $("t-amount").value.trim().replace(/[$,\s]/g, "");
+  const orderType = $("t-order-type").value;
+  const limitRaw = $("t-limit").value.trim().replace(/[$,\s]/g, "");
+  const note = $("t-note").value.trim();
+  const amount = Number(amountRaw);
+  const limitPrice = orderType === "limit" ? Number(limitRaw) : null;
+  const symOk = asset === "stock" ? /^[A-Z]{1,5}(\.[A-Z]{1,2})?$/.test(symbol) : /^[A-Z0-9]{2,10}$/.test(symbol);
+  if (!symOk) return { error: ERR_TEXT.invalid_symbol };
+  if (!amountRaw || !Number.isFinite(amount) || amount <= 0) return { error: ERR_TEXT.invalid_amount };
+  if (orderType === "limit" && (!limitRaw || !Number.isFinite(limitPrice) || limitPrice <= 0)) return { error: ERR_TEXT.invalid_limit_price };
+  if (amountType === "dollars") {
+    if (decs(amountRaw) > 2) return { error: ERR_TEXT.invalid_amount };
+    if (amount < 1) return { error: ERR_TEXT.amount_too_small };
+    if (amount > 10000) return { error: ERR_TEXT.amount_too_large };
+    if (asset === "stock" && orderType === "limit") return { error: ERR_TEXT.stock_dollar_orders_market_only };
+  } else {
+    if (decs(amountRaw) > (asset === "crypto" ? 8 : 6)) return { error: ERR_TEXT.too_many_decimals };
+    if (asset === "stock" && orderType === "limit" && !Number.isInteger(amount)) return { error: ERR_TEXT.stock_limit_whole_shares };
+    if (orderType === "limit" && amount * limitPrice > 10000) return { error: ERR_TEXT.amount_too_large };
+  }
+  return { order: { assetClass: asset, side: ticket.side, symbol, amountType, amount, orderType, limitPrice, note } };
+}
+
+function describe(o) {
+  const unit = o.assetClass === "crypto" ? o.symbol : (o.amount === 1 ? "share" : "shares");
+  const qty = o.amountType === "dollars" ? money(Number(o.amount)) + " of " + o.symbol : `${o.amount} ${unit}${o.assetClass === "crypto" ? "" : " of " + o.symbol}`;
+  const how = o.orderType === "limit" ? `limit at ${money(Number(o.limitPrice))}` : "market";
+  return `${o.side === "buy" ? "Buy" : "Sell"} ${qty} · ${how}`;
+}
+
+function syncTicketUi() {
+  document.querySelectorAll("#ticket-form [data-asset]").forEach((b) => { const on = b.dataset.asset === ticket.asset; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); });
+  document.querySelectorAll("#ticket-form [data-side]").forEach((b) => { const on = b.dataset.side === ticket.side; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); });
+  const crypto = ticket.asset === "crypto";
+  $("t-symbol").placeholder = crypto ? "BTC, ETH, ZEC" : "AAPL";
+  $("t-sym-label").textContent = crypto ? "Coin" : "Symbol";
+  $("t-units-opt").textContent = crypto ? "Coins" : "Shares";
+  const dollars = $("t-amount-type").value === "dollars";
+  $("t-amount-label").textContent = dollars ? "Amount ($)" : crypto ? "Coins" : "Shares";
+  $("t-amount").placeholder = dollars ? "25.00" : crypto ? "0.05" : "1";
+  const limit = $("t-order-type").value === "limit";
+  $("t-limit-wrap").hidden = !limit;
+  let hint = "";
+  if (!crypto && dollars) hint = "Dollar-amount stock orders are market orders during regular hours (9:30–4:00 ET). Use shares for a limit order.";
+  else if (!crypto && limit) hint = "Stock limit orders take whole shares.";
+  else if (crypto) hint = "Crypto trades 24/7. Minimum size depends on the coin.";
+  $("t-hint").textContent = hint;
+  $("t-review-btn").textContent = ticket.side === "buy" ? "Review buy" : "Review sell";
+}
+
+function showTicketError(msg) { const e = $("t-error"); e.textContent = msg || ""; e.hidden = !msg; }
+
+function resetReview() {
+  ticket.pending = null;
+  $("t-review").hidden = true;
+  $("t-submit").hidden = true;
+  $("t-back").hidden = true;
+  $("t-review-btn").hidden = false;
+  document.querySelectorAll("#ticket-form input, #ticket-form select, #ticket-form [data-asset], #ticket-form [data-side]").forEach((el) => (el.disabled = false));
+}
+
+function reviewTicket() {
+  showTicketError("");
+  const r = readTicket();
+  if (r.error) return showTicketError(r.error);
+  ticket.pending = r.order;
+  const box = $("t-review");
+  box.replaceChildren();
+  const head = document.createElement("div");
+  head.innerHTML = `<b></b>`;
+  head.querySelector("b").textContent = describe(r.order);
+  const meta = document.createElement("div");
+  meta.className = "muted small";
+  meta.textContent = `${r.order.assetClass === "crypto" ? "Crypto" : "Stock"} · Robinhood MCP account${r.order.note ? " · Note: " + r.order.note : ""}`;
+  const warn = document.createElement("div");
+  warn.className = "warn";
+  warn.textContent = "This sends a request to the Grok Bot chat. Nothing is placed in Robinhood until you approve it there.";
+  box.append(head, meta, warn);
+  box.hidden = false;
+  $("t-review-btn").hidden = true;
+  $("t-back").hidden = false;
+  $("t-submit").hidden = false;
+  document.querySelectorAll("#ticket-form input, #ticket-form select, #ticket-form [data-asset], #ticket-form [data-side]").forEach((el) => (el.disabled = true));
+}
+
+async function authHeaders() {
+  return mfaHeaders(currentUser.uid, await currentUser.getIdToken());
+}
+
+async function submitTicket() {
+  if (!ticket.pending || !currentUser) return;
+  const btn = $("t-submit");
+  btn.disabled = true; btn.textContent = "Sending…";
+  try {
+    const headers = { ...(await authHeaders()), "Content-Type": "application/json" };
+    const r = await fetch(API + "/orders", { method: "POST", headers, body: JSON.stringify(ticket.pending) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      resetReview();
+      return showTicketError(ERR_TEXT[d.error] || "Couldn't send the order (" + (d.error || r.status) + ").");
+    }
+    toast("Order sent. Approve it in the Grok Bot chat.");
+    addMsg(`Order request: ${describe(d.order)}. Waiting for your approval in the Grok Bot chat.`, "ai", "order queued");
+    resetReview();
+    $("t-amount").value = ""; $("t-limit").value = ""; $("t-note").value = "";
+    loadOrders();
+  } catch {
+    resetReview();
+    showTicketError("Network error. The order was not sent.");
+  } finally {
+    btn.disabled = false; btn.textContent = "Send for approval";
+  }
+}
+
+function prefillTicket(side, sym) {
+  ticket.asset = "stock"; ticket.side = side === "sell" ? "sell" : "buy";
+  resetReview(); showTicketError("");
+  $("t-symbol").value = sym;
+  syncTicketUi();
+  $("ticket").scrollIntoView({ behavior: "smooth", block: "start" });
+  setTimeout(() => $("t-amount").focus({ preventScroll: true }), 300);
+}
+
+function renderOrders(list) {
+  const ul = $("orders-list");
+  ul.replaceChildren();
+  if (!list.length) { $("orders-status").textContent = "No orders yet. Use the Trade ticket to request one."; return; }
+  $("orders-status").textContent = "";
+  list.slice(0, 30).forEach((o) => {
+    const li = document.createElement("li");
+    const main = document.createElement("div");
+    main.className = "o-main";
+    const b = document.createElement("b");
+    b.textContent = describe(o);
+    main.append(b);
+    const tag = document.createElement("span");
+    tag.className = "tag"; tag.textContent = o.assetClass === "crypto" ? "Crypto" : "Stock";
+    main.append(tag);
+    if (o.source === "bot") { const t2 = document.createElement("span"); t2.className = "tag"; t2.textContent = "Suggested by Grok Bot"; main.append(t2); }
+    const right = document.createElement("div");
+    right.className = "o-right";
+    const [label, cls] = STATUS_LABEL[o.status] || [o.status, "off"];
+    const st = document.createElement("span");
+    st.className = "ost " + cls; st.textContent = label;
+    right.append(st);
+    if (o.status === "awaiting_approval") {
+      const c = document.createElement("button");
+      c.type = "button"; c.className = "o-cancel"; c.dataset.cancel = o.id; c.textContent = "Cancel";
+      right.append(c);
+    }
+    const meta = document.createElement("div");
+    meta.className = "o-meta";
+    const bits = [formatEt(o.createdAt).replace(/^Updated /, "")];
+    if (o.filledQty != null) bits.push(`Filled ${o.filledQty}${o.avgPrice != null ? " @ " + money(Number(o.avgPrice)) : ""}`);
+    if (o.message) bits.push(o.message);
+    if (o.note) bits.push("Note: " + o.note);
+    meta.textContent = bits.filter(Boolean).join(" · ");
+    li.append(main, right, meta);
+    ul.append(li);
+  });
+}
+
+let ordersBusy = false;
+async function loadOrders() {
+  if (!currentUser || ordersBusy) return;
+  ordersBusy = true;
+  try {
+    const r = await fetch(API + "/orders", { headers: await authHeaders() });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { $("orders-status").textContent = d.error === "mfa_required" ? ERR_TEXT.mfa_required : "Couldn't load orders."; return; }
+    const list = Array.isArray(d.orders) ? d.orders : [];
+    const prev = loadOrders.last || {};
+    const changed = list.some((o) => prev[o.id] && prev[o.id] !== o.status && ["placed", "filled", "partially_filled"].includes(o.status));
+    loadOrders.last = Object.fromEntries(list.map((o) => [o.id, o.status]));
+    renderOrders(list);
+    if (changed) loadBalance();
+  } catch {
+    $("orders-status").textContent = "Couldn't load orders (network).";
+  } finally { ordersBusy = false; }
+}
+
+async function cancelOrder(id, btn) {
+  if (!confirm("Cancel this order request?")) return;
+  btn.disabled = true;
+  try {
+    const r = await fetch(API + "/orders/" + encodeURIComponent(id) + "/cancel", { method: "POST", headers: { ...(await authHeaders()), "Content-Type": "application/json" }, body: "{}" });
+    const d = await r.json().catch(() => ({}));
+    toast(r.ok ? "Order canceled." : d.error === "not_cancelable" ? "Too late to cancel here: it's already " + (STATUS_LABEL[d.status] || [d.status])[0] + "." : "Couldn't cancel the order.");
+  } catch { toast("Network error."); }
+  loadOrders();
+}
+
+function initTrading() {
+  const form = $("ticket-form");
+  form.addEventListener("click", (e) => {
+    const a = e.target.closest("[data-asset]"), s = e.target.closest("[data-side]");
+    if (a && !a.disabled) { ticket.asset = a.dataset.asset; if (ticket.asset === "stock" && $("t-amount-type").value === "dollars" && $("t-order-type").value === "limit") $("t-order-type").value = "market"; syncTicketUi(); }
+    if (s && !s.disabled) { ticket.side = s.dataset.side; syncTicketUi(); }
+  });
+  $("t-amount-type").addEventListener("change", () => {
+    if (ticket.asset === "stock" && $("t-amount-type").value === "dollars") $("t-order-type").value = "market";
+    syncTicketUi();
+  });
+  $("t-order-type").addEventListener("change", () => {
+    if (ticket.asset === "stock" && $("t-order-type").value === "limit") $("t-amount-type").value = "shares";
+    syncTicketUi();
+  });
+  form.addEventListener("submit", (e) => { e.preventDefault(); reviewTicket(); });
+  $("t-back").addEventListener("click", resetReview);
+  $("t-submit").addEventListener("click", submitTicket);
+  $("orders-refresh").addEventListener("click", loadOrders);
+  $("orders-list").addEventListener("click", (e) => { const b = e.target.closest("button[data-cancel]"); if (b) cancelOrder(b.dataset.cancel, b); });
+  syncTicketUi();
+  loadOrders();
+  setInterval(() => { if (!document.hidden) loadOrders(); }, 30000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) loadOrders(); });
 }

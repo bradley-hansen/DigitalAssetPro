@@ -1,6 +1,6 @@
 // Sign-up: email OTP (Resend) + phone SMS code (Twilio Verify) via the dap-otp Worker,
 // which then creates the Firebase account server-side. The browser never creates users directly.
-import { signIn, friendlyError, isConfigured } from "./auth.js?v=14";
+import { signIn, friendlyError, isConfigured } from "./auth.js?v=15";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 const $ = (id) => document.getElementById(id);
