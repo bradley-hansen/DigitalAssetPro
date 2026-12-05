@@ -3,8 +3,8 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=23";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=23";
+import { watchUser, signOutUser } from "./auth.js?v=24";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=24";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -81,6 +81,46 @@ const recFor = (sym, asset) => (recsDoc && Array.isArray(recsDoc.recs) ? recsDoc
 const stockRecs = () => (recsDoc && Array.isArray(recsDoc.recs) ? recsDoc.recs.filter((r) => r.assetClass === "stock") : []);
 const pctTxt = (x, d = 0) => (x == null || !Number.isFinite(x) ? "—" : (x * 100).toFixed(d) + "%");
 
+// Stock bands: Low <30%, Medium 30–60%, High >60%.
+// Crypto bands are wider (365-day annualized, typically much higher): Low <60%, Medium 60–120%, High >120%.
+function volBand(rec) {
+  const v = rec && rec.volatility && rec.volatility.annualized;
+  if (v == null || !Number.isFinite(v)) return null;
+  const pct = v * 100;
+  const crypto = rec.assetClass === "crypto";
+  const low = crypto ? 60 : 30;
+  const mid = crypto ? 120 : 60;
+  const label = pct < low ? "Low" : pct <= mid ? "Medium" : "High";
+  const cls = label === "Low" ? "vol-low" : label === "Medium" ? "vol-med" : "vol-high";
+  return { label, cls, pct };
+}
+
+function volBadge(rec) {
+  const b = volBand(rec);
+  if (!b) {
+    const s = el("span", "vol-badge vol-na", "Vol —");
+    s.title = "Volatility unavailable";
+    return s;
+  }
+  const s = el("span", "vol-badge " + b.cls, `Vol ${Math.round(b.pct)}%`);
+  s.title = `${b.label} volatility (${b.pct.toFixed(0)}% annualized)`;
+  return s;
+}
+
+function volLines(rec) {
+  const v = rec && rec.volatility;
+  if (!v || v.annualized == null || !Number.isFinite(v.annualized)) return null;
+  const b = volBand(rec);
+  const periods = v.periodsPerYear === 365 ? "365 calendar days a year" : "252 trading days a year";
+  const days = v.sampleDays != null ? `${v.daysOver5Pct} of ${v.sampleDays - 1} daily moves` : String(v.daysOver5Pct);
+  const move = (v.biggestMove >= 0 ? "+" : "") + pctTxt(v.biggestMove, 1) + (v.biggestDate ? ` on ${v.biggestDate}` : "");
+  return {
+    annualized: `${pctTxt(v.annualized, 0)} (${b ? b.label : "—"} · ${periods})`,
+    daysOver5: days,
+    biggest: move,
+  };
+}
+
 function etShort(iso) {
   try {
     return new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(new Date(iso)) + " ET";
@@ -133,15 +173,25 @@ function recDetail(rec) {
   if (rec.confidence) head.append(el("span", "rec-conf", `${rec.confidence} confidence`));
   if (rec.timing) head.append(el("span", "rec-timing", rec.timing));
   d.append(head);
+  const kv = el("dl", "rec-kv");
+  const add = (k, v) => { kv.append(el("dt", null, k), el("dd", null, v)); };
   if (rec.assetClass === "stock") {
-    const kv = el("dl", "rec-kv");
-    const add = (k, v) => { kv.append(el("dt", null, k), el("dd", null, v)); };
     add("Price", rec.price != null ? money(rec.price) + (rec.priceDate ? ` (close ${rec.priceDate})` : "") : "—");
     add("Intrinsic value", rec.intrinsicValue != null ? money(rec.intrinsicValue) : "Insufficient data");
     add("Margin of safety", rec.marginOfSafety != null ? pctTxt(rec.marginOfSafety) : "—");
     if (rec.method) add("Method", rec.method);
-    d.append(kv);
+  } else if (rec.price != null) {
+    add("Price", (typeof moneyCrypto === "function" ? moneyCrypto(rec.price) : money(rec.price)) + (rec.priceDate ? ` (${rec.priceDate})` : ""));
   }
+  const vol = volLines(rec);
+  if (vol) {
+    add("Annualized volatility", vol.annualized);
+    add("Days with a move over 5%", vol.daysOver5);
+    add("Biggest single-day move", vol.biggest);
+  } else if (rec.price != null) {
+    add("Annualized volatility", "Insufficient data");
+  }
+  if (kv.childNodes.length) d.append(kv);
   const sec = (title, items) => {
     if (!items || !items.length) return;
     d.append(el("div", "rec-sub", title));
@@ -209,7 +259,7 @@ function renderRows(filter = "") {
     }
     const spark = el("div");
     if (Array.isArray(r.sparkline) && r.sparkline.length >= 2) spark.innerHTML = sparkSvg(r.sparkline, r.sparkline[r.sparkline.length - 1] >= r.sparkline[0]);
-    main.append(sym, price, spark);
+    main.append(sym, price, spark, volBadge(r));
     const actions = el("div", "row-actions");
     const buy = el("button", "buy", "Buy"); buy.type = "button"; buy.dataset.act = "buy"; buy.dataset.sym = r.symbol;
     const sell = el("button", "sell", "Sell"); sell.type = "button"; sell.dataset.act = "sell"; sell.dataset.sym = r.symbol;
@@ -1112,7 +1162,7 @@ function renderCryptoRows(filter = "") {
     const spark = el("div");
     const sparkPts = (live && qte.spark && qte.spark.length >= 2) ? qte.spark : (Array.isArray(r.sparkline) && r.sparkline.length >= 2 ? r.sparkline : null);
     if (sparkPts) spark.innerHTML = sparkSvg(sparkPts, up !== false);
-    main.append(sym, price, spark);
+    main.append(sym, price, spark, volBadge(r));
     const actions = el("div", "row-actions");
     const buy = el("button", "buy", "Buy"); buy.type = "button"; buy.dataset.act = "buy"; buy.dataset.sym = r.symbol; buy.dataset.asset = "crypto";
     const sell = el("button", "sell", "Sell"); sell.type = "button"; sell.dataset.act = "sell"; sell.dataset.sym = r.symbol; sell.dataset.asset = "crypto";
