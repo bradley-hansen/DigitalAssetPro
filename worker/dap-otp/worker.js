@@ -92,7 +92,7 @@ export default {
 
 /* ------------------------------ helpers ------------------------------ */
 function corsHeaders(origin) {
-  const h = { "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, Authorization, X-DAP-MFA", "Access-Control-Max-Age": "86400", "Vary": "Origin" };
+  const h = { "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, Authorization, X-DAP-MFA, X-DAP-DEVICE", "Access-Control-Max-Age": "86400", "Vary": "Origin" };
   if (ALLOWED_ORIGINS.includes(origin)) h["Access-Control-Allow-Origin"] = origin;
   return h;
 }

@@ -1,6 +1,6 @@
 // Logic for signin.html and signup.html
-import { isConfigured, watchUser, signIn, signInWithCustom, signOutUser, resetPassword, friendlyError, signInWithGoogle, finishRedirectSignIn } from "./auth.js?v=12";
-import { mfaApi, getStatus, mfaMessage, passkeySupported, passkeySecondFactor, passkeyLogin, passkeyError } from "./twofa.js?v=12";
+import { isConfigured, watchUser, signIn, signInWithCustom, signOutUser, resetPassword, friendlyError, signInWithGoogle, finishRedirectSignIn } from "./auth.js?v=13";
+import { mfaApi, getStatus, mfaMessage, passkeySupported, passkeySecondFactor, passkeyLogin, passkeyError, deviceLabel, trustLabel } from "./twofa.js?v=13";
 
 const form = document.getElementById("auth-form");
 const mode = form.dataset.mode; // "signin" | "signup"
@@ -38,6 +38,7 @@ mfaBox.innerHTML = `
   <button id="mfa-send" class="btn-google" type="button" hidden>Text me a code</button>
   <div class="field" style="margin-top:12px"><label for="mfa-code" id="mfa-code-label">6-digit code</label><input id="mfa-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="12" autocapitalize="none" spellcheck="false" /></div>
   <button id="mfa-verify" class="btn-primary" type="button">Verify &amp; continue</button>
+  <label class="remember"><input id="mfa-remember" type="checkbox" checked /> Remember this device for 30 days</label>
   <div class="auth-links"><a id="mfa-cancel" href="#">Cancel and sign out</a></div>`;
 form.after(mfaBox);
 const $m = (id) => document.getElementById(id);
@@ -88,7 +89,7 @@ async function afterSignIn(user) {
     if (r.data.error === "unauthorized") { await signOutUser().catch(() => {}); return show(errorBox, mfaMessage("unauthorized")); }
     return show(errorBox, "Couldn't check two-factor status: " + mfaMessage(r.data.error) + " Reload to try again.");
   }
-  if (!r.data.enabled || (r.data.session && r.data.session.valid)) {
+  if (!r.data.enabled || r.data.satisfied) {
     window.location.replace(NEXT);
     return;
   }
@@ -112,7 +113,7 @@ $m("mfa-verify").addEventListener("click", async () => {
   if (method === "passkey") {
     const btn = $m("mfa-verify");
     btn.disabled = true;
-    try { await passkeySecondFactor(mfaUser); window.location.replace(NEXT); }
+    try { await passkeySecondFactor(mfaUser, { remember: $m("mfa-remember").checked, deviceLabel: trustLabel() }); window.location.replace(NEXT); }
     catch (err) { show(errorBox, passkeyError(err)); }
     finally { btn.disabled = false; }
     return;
@@ -122,7 +123,7 @@ $m("mfa-verify").addEventListener("click", async () => {
   if (method === "recovery" && code.replace(/[^a-z0-9]/gi, "").length !== 8) return show(errorBox, "Enter one of your 8-character recovery codes.");
   const btn = $m("mfa-verify");
   btn.disabled = true;
-  const r = await mfaApi(mfaUser, "/mfa/verify", { method, code });
+  const r = await mfaApi(mfaUser, "/mfa/verify", { method, code, remember: $m("mfa-remember").checked, deviceLabel: trustLabel() });
   btn.disabled = false;
   if (!r.ok) return show(errorBox, mfaMessage(r.data.error));
   if (method === "recovery") show(infoBox, `Recovery code used. ${r.data.recoveryLeft} left.`);

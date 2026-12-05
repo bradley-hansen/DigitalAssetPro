@@ -193,6 +193,7 @@ export async function mintCustomToken(serviceAccountJson, uid, nowSec = Math.flo
     iat: nowSec,
     exp: nowSec + 3600,
     uid,
+    dap_passkey: true,
   })));
   const pem = sa.private_key.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
   const der = Uint8Array.from(atob(pem), (c) => c.charCodeAt(0));

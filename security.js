@@ -1,11 +1,11 @@
 // Security page: Google account (link / change / remove), account info,
 // and custom two-factor switches (SMS via Twilio + authenticator app) backed by the dap-otp Worker.
-import { watchUser, signOutUser } from "./auth.js?v=12";
+import { watchUser, signOutUser } from "./auth.js?v=13";
 import {
   googleInfo, canRemoveGoogle, methodsLabel, hasPassword, linkGoogle, finishLinkRedirect, unlinkGoogle,
   linkError, reauthWithPassword, reauthWithGoogle, normalizePhone,
-} from "./account.js?v=12";
-import { mfaApi, requireSecondFactor, getStatus, mfaMessage, passkeySupported, addPasskey, passkeySecondFactor, passkeyError, deviceLabel } from "./twofa.js?v=12";
+} from "./account.js?v=13";
+import { mfaApi, requireSecondFactor, getStatus, mfaMessage, passkeySupported, addPasskey, passkeySecondFactor, passkeyError, deviceLabel, clearDeviceToken } from "./twofa.js?v=13";
 
 const $ = (id) => document.getElementById(id);
 let user = null;
@@ -138,6 +138,22 @@ function render() {
   const rl = $("recovery-left");
   rl.hidden = !status.enabled;
   rl.textContent = `Recovery codes left: ${status.recoveryLeft}`;
+
+  const devices = status.devices || [];
+  $("devices-card").hidden = !devices.length;
+  const dl = $("device-list");
+  dl.innerHTML = "";
+  devices.forEach((d) => {
+    const li = document.createElement("li");
+    const label = document.createElement("span");
+    const when = d.lastUsed || d.created;
+    label.textContent = `${d.label || "Device"}${d.current ? " · this device" : ""} · last used ${when ? new Date(when).toLocaleDateString() : "—"}`;
+    const btn = document.createElement("button");
+    btn.className = "btn-ghost"; btn.type = "button"; btn.textContent = "Forget";
+    btn.addEventListener("click", () => forgetDevice(d));
+    li.append(label, btn);
+    dl.appendChild(li);
+  });
 }
 
 function showRecoveryCodes(codes) {
@@ -454,4 +470,23 @@ $("pk-toggle").addEventListener("change", (e) => {
   if (on && !pks.length) return addPasskeyFlow();
   if (!on && pks.length) return removePasskeys(pks);
   render();
+});
+
+async function forgetDevice(d) {
+  clear();
+  if (!confirm(`Forget “${d.label || "this device"}”? The next sign-in there will ask for a code or passkey again.`)) return;
+  const r = await mfaApi(user, "/mfa/device/forget", { id: d.id });
+  if (!r.ok) return apiFail(r);
+  if (d.current) clearDeviceToken(user.uid);
+  show("sec-info", "Device forgotten.");
+  await refreshStatus();
+}
+$("device-forget-all").addEventListener("click", async () => {
+  clear();
+  if (!confirm("Forget all trusted devices? The next sign-in on each one will ask for a code or passkey again.")) return;
+  const r = await mfaApi(user, "/mfa/device/forget-all");
+  if (!r.ok) return apiFail(r);
+  clearDeviceToken(user.uid);
+  show("sec-info", "All trusted devices forgotten.");
+  await refreshStatus();
 });

@@ -12,7 +12,8 @@
 //   POST /mfa/sms/enable    {code}            -> {ok, token, recoveryCodes?}
 //   POST /mfa/sms/disable   {code?}
 //   POST /mfa/challenge/send                  -> texts a sign-in code to the enrolled phone
-//   POST /mfa/verify        {method: "sms"|"totp"|"recovery", code} -> {ok, token, exp}
+//   POST /mfa/verify        {method, code, remember?} -> {ok, token, exp, deviceToken?}
+//   POST /mfa/device/forget {id}   /mfa/device/forget-all
 //   POST /mfa/passkey/register/options|verify  (add a passkey; first method returns recovery codes)
 //   POST /mfa/passkey/auth/options|verify      (passkey as the second step -> {token, exp})
 //   POST /mfa/passkey/rename {id, label}, /mfa/passkey/delete {id, method?, code?}
@@ -26,6 +27,8 @@
 import { RP_ID, RP_NAME, b64u as pkB64u, b64uDec as pkB64uDec, randomChallenge, verifyRegistration, verifyAssertion, mintCustomToken } from "./passkey.js";
 
 const SESSION_TTL = 12 * 3600;
+const DEVICE_TTL = 30 * 24 * 3600;
+const MAX_DEVICES = 10;
 const FRESH_SEC = 15 * 60;
 const PENDING_TTL = 600;
 const enc = new TextEncoder();
@@ -131,15 +134,47 @@ export async function signSession(env, uid, nowSec = Math.floor(Date.now() / 100
   return { token: `${body}.${b64u(sig)}`, exp: nowSec + SESSION_TTL };
 }
 export async function readSession(env, uid, token, nowSec = Math.floor(Date.now() / 1000)) {
-  if (!token || typeof token !== "string" || token.length > 600) return null;
+  if (!token || typeof token !== "string" || token.length > 800) return null;
   const [body, sig] = token.split(".");
   if (!body || !sig) return null;
   let p;
   try { p = JSON.parse(dec.decode(b64uDec(body))); } catch { return null; }
-  if (!p || p.v !== 1 || p.uid !== uid || typeof p.exp !== "number" || p.exp < nowSec || !masterKeys(env)[p.k]) return null;
+  if (!p || (p.v !== 1 && p.v !== 2) || p.uid !== uid || typeof p.exp !== "number" || p.exp < nowSec || !masterKeys(env)[p.k]) return null;
+  if (p.typ && p.typ !== "sess") return null;
   let ok = false;
   try { ok = await crypto.subtle.verify("HMAC", await derive(env, p.k, "mfa-session", "hmac"), b64uDec(sig), enc.encode(body)); } catch { return null; }
   return ok ? p : null;
+}
+
+export async function signDevice(env, uid, did, nowSec = Math.floor(Date.now() / 1000)) {
+  const k = primaryKeyName(env);
+  if (!k) throw new Error("mfa_key_missing");
+  const body = b64u(enc.encode(JSON.stringify({ v: 2, typ: "dev", uid, did, iat: nowSec, exp: nowSec + DEVICE_TTL, k })));
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", await derive(env, k, "mfa-device", "hmac"), enc.encode(body)));
+  return { deviceToken: `${body}.${b64u(sig)}`, deviceExp: nowSec + DEVICE_TTL, deviceId: did };
+}
+export async function readDeviceToken(env, uid, token, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!token || typeof token !== "string" || token.length > 800) return null;
+  const [body, sig] = token.split(".");
+  if (!body || !sig) return null;
+  let p;
+  try { p = JSON.parse(dec.decode(b64uDec(body))); } catch { return null; }
+  if (!p || p.v !== 2 || p.typ !== "dev" || p.uid !== uid || !p.did || typeof p.exp !== "number" || p.exp < nowSec || !masterKeys(env)[p.k]) return null;
+  let ok = false;
+  try { ok = await crypto.subtle.verify("HMAC", await derive(env, p.k, "mfa-device", "hmac"), b64uDec(sig), enc.encode(body)); } catch { return null; }
+  return ok ? p : null;
+}
+
+// Verified from the Firebase ID token only (never from a client field).
+export function googleSatisfies(claims) {
+  const fb = claims && claims.firebase || {};
+  if (fb.sign_in_provider !== "google.com") return false;
+  const ids = fb.identities && fb.identities["google.com"];
+  return !ids || (Array.isArray(ids) && ids.length > 0);
+}
+export function passkeySatisfies(claims) {
+  const fb = claims && claims.firebase || {};
+  return fb.sign_in_provider === "custom" && claims.dap_passkey === true;
 }
 
 /* ------------------------------ handler ------------------------------ */
@@ -171,6 +206,59 @@ export function createMfa(deps) {
   }
   const mask = (p) => (p ? "••• " + String(p).slice(-4) : "");
   const mfaHeader = (req) => req.headers.get("X-DAP-MFA") || "";
+  const deviceHeader = (req) => req.headers.get("X-DAP-DEVICE") || "";
+  const devicesPublic = (s, currentId) => (s.devices || []).map((d) => ({
+    id: d.id, label: d.label, created: d.created, lastUsed: d.lastUsed || null, current: d.id === currentId,
+  }));
+
+  async function resolveDevice(env, uid, s, token, nowSec) {
+    const p = await readDeviceToken(env, uid, token, nowSec);
+    if (!p) return null;
+    if (!(s.devices || []).some((d) => d.id === p.did)) return null;
+    return p;
+  }
+
+  async function assess(request, env, uid, s, claims, nowSec = Math.floor(Date.now() / 1000)) {
+    const session = await readSession(env, uid, mfaHeader(request), nowSec);
+    const device = await resolveDevice(env, uid, s, deviceHeader(request), nowSec);
+    const viaGoogle = googleSatisfies(claims);
+    const viaPasskey = passkeySatisfies(claims);
+    const satisfied = !anyOn(s) || !!session || !!device || viaGoogle || viaPasskey;
+    const authTime = Number(claims && claims.auth_time);
+    const recentAuth = Number.isFinite(authTime) && nowSec - authTime <= FRESH_SEC;
+    const fresh = !!(session && nowSec - session.iat <= FRESH_SEC) || ((viaGoogle || viaPasskey) && recentAuth);
+    let via = "none";
+    if (!anyOn(s)) via = "off";
+    else if (viaGoogle) via = "google";
+    else if (viaPasskey) via = "passkey";
+    else if (session) via = "session";
+    else if (device) via = "device";
+    return { session, device, viaGoogle, viaPasskey, satisfied, fresh, via };
+  }
+
+  async function issueDevice(env, uid, s, label, existing) {
+    let did;
+    if (existing && (s.devices || []).some((d) => d.id === existing.did)) {
+      did = existing.did;
+      const d = s.devices.find((x) => x.id === did);
+      d.lastUsed = new Date().toISOString();
+      if (label) d.label = cleanLabel(label);
+    } else {
+      did = b64u(rand(16));
+      s.devices = s.devices || [];
+      while (s.devices.length >= MAX_DEVICES) s.devices.shift();
+      s.devices.push({ id: did, label: cleanLabel(label), created: new Date().toISOString(), lastUsed: new Date().toISOString() });
+    }
+    await save(env, uid, s);
+    return signDevice(env, uid, did);
+  }
+
+  async function maybeRemember(env, uid, s, body, request, claims) {
+    if (body && body.remember === false) return {};
+    const nowSec = Math.floor(Date.now() / 1000);
+    const existing = await resolveDevice(env, uid, s, deviceHeader(request), nowSec);
+    return issueDevice(env, uid, s, body && body.deviceLabel, existing);
+  }
 
   async function recoveryHash(env, uid, code) {
     return sha256(`${await pepper(env)}|rc|${uid}|${String(code).toLowerCase().replace(/[^a-z0-9]/g, "")}`);
@@ -234,20 +322,24 @@ export function createMfa(deps) {
     let body = {};
     if (request.method === "POST") { try { body = await request.json(); } catch { body = {}; } }
     const s = await load(env, uid);
-    const session = await readSession(env, uid, mfaHeader(request));
-    const fresh = session && Math.floor(Date.now() / 1000) - session.iat <= FRESH_SEC;
-    // Changing factors while 2FA is on needs a valid 2FA session.
-    const needSession = () => anyOn(s) && !session;
+    const a = await assess(request, env, uid, s, claims);
+    const { session, device, fresh } = a;
+    // Adding a method while 2FA is on needs a satisfied check (session, device, or Google/passkey sign-in).
+    const needSession = () => anyOn(s) && !a.satisfied;
 
     switch (path) {
       case "/mfa/status":
         return json({
           enabled: anyOn(s),
+          satisfied: a.satisfied,
+          via: a.via,
           sms: { enabled: !!(s.sms && s.sms.enabled), phone: mask(s.sms && s.sms.phone) },
           totp: { enabled: !!(s.totp && s.totp.enabled) },
           passkey: { enabled: !!(s.passkeys && s.passkeys.length), list: pkPublic(s) },
           recoveryLeft: (s.recovery || []).length,
           session: session ? { valid: true, exp: session.exp, fresh: !!fresh } : { valid: false },
+          fresh: !!fresh,
+          devices: devicesPublic(s, device && device.did),
           defaultPhone: mask(claims.phone_number || ""),
         }, 200, cors);
 
@@ -328,7 +420,8 @@ export function createMfa(deps) {
         const method = String(body.method || "");
         if (!(await checkCode(env, uid, s, method, body.code))) return json({ error: "invalid_code" }, 400, cors);
         const sess = await signSession(env, uid);
-        return json({ ok: true, ...sess, recoveryLeft: (s.recovery || []).length }, 200, cors);
+        const dev = await maybeRemember(env, uid, s, body, request, claims);
+        return json({ ok: true, ...sess, ...dev, recoveryLeft: (s.recovery || []).length }, 200, cors);
       }
       case "/mfa/passkey/register/options": {
         if (needSession()) return json({ error: "mfa_required" }, 401, cors);
@@ -389,7 +482,8 @@ export function createMfa(deps) {
           return json({ error: "passkey_invalid", detail: String(e && e.message) }, 400, cors);
         }
         const sess = await signSession(env, uid);
-        return json({ ok: true, ...sess, recoveryLeft: (s.recovery || []).length }, 200, cors);
+        const dev = await maybeRemember(env, uid, s, body, request, claims);
+        return json({ ok: true, ...sess, ...dev, recoveryLeft: (s.recovery || []).length }, 200, cors);
       }
       case "/mfa/passkey/rename": {
         if (!session) return json({ error: "mfa_required" }, 401, cors);
@@ -414,6 +508,20 @@ export function createMfa(deps) {
         await save(env, uid, s);
         const sess = !fresh && anyOn(s) ? await signSession(env, uid) : {};
         return json({ ok: true, enabled: anyOn(s), ...sess }, 200, cors);
+      }
+      case "/mfa/device/forget": {
+        if (!a.satisfied) return json({ error: "mfa_required" }, 401, cors);
+        const id = String(body.id || "");
+        s.devices = (s.devices || []).filter((d) => d.id !== id);
+        if (!s.devices.length) delete s.devices;
+        await save(env, uid, s);
+        return json({ ok: true, devices: devicesPublic(s, device && device.did !== id ? device.did : null) }, 200, cors);
+      }
+      case "/mfa/device/forget-all": {
+        if (!a.satisfied) return json({ error: "mfa_required" }, 401, cors);
+        delete s.devices;
+        await save(env, uid, s);
+        return json({ ok: true, devices: [] }, 200, cors);
       }
       default:
         return json({ error: "not_found" }, 404, cors);
@@ -455,16 +563,21 @@ export function createMfa(deps) {
       try { customToken = await mintCustomToken(env.DAP_FIREBASE_SERVICE_ACCOUNT, uid); }
       catch (e) { console.error("custom token", e && e.message); return json({ error: "custom_token_failed" }, 500, cors); }
       const sess = await signSession(env, uid);
-      return json({ ok: true, customToken, uid, ...sess }, 200, cors);
+      const dev = await maybeRemember(env, uid, s, body, request, { firebase: { sign_in_provider: "custom" }, dap_passkey: true, sub: uid });
+      return json({ ok: true, customToken, uid, ...sess, ...dev }, 200, cors);
     }
     return json({ error: "not_found" }, 404, cors);
   }
 
   // Server-side enforcement for other APIs: returns null if OK, or an error Response.
-  async function guard(request, env, uid, cors) {
+  // claimsOrUid: full Firebase ID token claims (preferred) or a uid string (tests).
+  async function guard(request, env, claimsOrUid, cors) {
+    const claims = typeof claimsOrUid === "string" ? { sub: claimsOrUid } : (claimsOrUid || {});
+    const uid = claims.sub;
     const s = await load(env, uid);
     if (!anyOn(s)) return null;
-    if (await readSession(env, uid, mfaHeader(request))) return null;
+    const a = await assess(request, env, uid, s, claims);
+    if (a.satisfied) return null;
     return json({ error: "mfa_required" }, 401, cors);
   }
 

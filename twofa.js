@@ -2,6 +2,7 @@
 // Runs after Firebase sign-in; a verified 2FA session token lives in sessionStorage.
 export const API = "https://dap-otp.brad-g-hansen.workers.dev";
 const KEY = (uid) => "dap_mfa:" + uid;
+const DEV_KEY = (uid) => "dap_device:" + uid;
 
 export function getMfaToken(uid) {
   try {
@@ -18,11 +19,34 @@ export function clearMfaTokens() {
   Object.keys(sessionStorage).filter((k) => k.startsWith("dap_mfa:")).forEach((k) => sessionStorage.removeItem(k));
 }
 
+// 30-day trusted-device token. Lives in localStorage so it survives sign-out and new tabs.
+export function getDeviceToken(uid) {
+  try {
+    const v = JSON.parse(localStorage.getItem(DEV_KEY(uid)) || "null");
+    if (v && v.token && v.exp * 1000 > Date.now()) return v.token;
+  } catch (_) {}
+  try { localStorage.removeItem(DEV_KEY(uid)); } catch (_) {}
+  return "";
+}
+export function storeDeviceToken(uid, token, exp, id) {
+  if (token) localStorage.setItem(DEV_KEY(uid), JSON.stringify({ token, exp, id }));
+}
+export function clearDeviceToken(uid) {
+  try { localStorage.removeItem(DEV_KEY(uid)); } catch (_) {}
+}
+
+export function mfaHeaders(uid, idToken) {
+  const headers = { Authorization: "Bearer " + idToken, "Content-Type": "application/json" };
+  const t = getMfaToken(uid);
+  if (t) headers["X-DAP-MFA"] = t;
+  const d = getDeviceToken(uid);
+  if (d) headers["X-DAP-DEVICE"] = d;
+  return headers;
+}
+
 // Calls a /mfa/* endpoint. Resolves {ok, status, data}; never throws for HTTP errors.
 export async function mfaApi(user, path, body) {
-  const headers = { Authorization: "Bearer " + (await user.getIdToken()), "Content-Type": "application/json" };
-  const t = getMfaToken(user.uid);
-  if (t) headers["X-DAP-MFA"] = t;
+  const headers = mfaHeaders(user.uid, await user.getIdToken());
   let r;
   try {
     r = await fetch(API + path, { method: "POST", headers, body: JSON.stringify(body || {}) });
@@ -32,6 +56,7 @@ export async function mfaApi(user, path, body) {
   let data = {};
   try { data = await r.json(); } catch (_) {}
   if (data && data.token) storeMfaToken(user.uid, data.token, data.exp);
+  if (data && data.deviceToken) storeDeviceToken(user.uid, data.deviceToken, data.deviceExp, data.deviceId);
   return { ok: r.ok, status: r.status, data };
 }
 
@@ -51,7 +76,7 @@ export async function requireSecondFactor(user, next) {
   if (!r.ok) {
     const e = new Error("status"); e.code = r.data.error || "network"; throw e;
   }
-  if (r.data.enabled && !(r.data.session && r.data.session.valid)) {
+  if (r.data.enabled && !r.data.satisfied) {
     if (!bounceAllowed()) { const e = new Error("loop"); e.code = "mfa_loop"; throw e; }
     window.location.replace("signin.html?mfa=1&next=" + encodeURIComponent(next));
     return false;
@@ -129,7 +154,12 @@ export function deviceLabel() {
   if (/Windows/i.test(ua)) return "Windows PC";
   if (/Macintosh/i.test(ua)) return "Mac";
   if (/CrOS/i.test(ua)) return "Chromebook";
+  if (/Linux/i.test(ua)) return "This computer";
   return "Passkey";
+}
+export function trustLabel() {
+  const d = deviceLabel();
+  return d === "Passkey" ? "This browser" : d;
 }
 
 // Only one WebAuthn request may be pending; cancel the background autofill one before a new request.
@@ -160,12 +190,12 @@ export async function addPasskey(user, label) {
 }
 
 // Passkey as the second step for an already signed-in Firebase user. Stores the 2FA session token.
-export async function passkeySecondFactor(user) {
+export async function passkeySecondFactor(user, extra = {}) {
   const o = await mfaApi(user, "/mfa/passkey/auth/options");
   if (!o.ok) throw Object.assign(new Error(o.data.error), { code: o.data.error });
   abortPendingPasskey(); await settle();
   const cred = await navigator.credentials.get({ publicKey: getOptions(o.data) });
-  const v = await mfaApi(user, "/mfa/passkey/auth/verify", { credential: credToJSON(cred) });
+  const v = await mfaApi(user, "/mfa/passkey/auth/verify", { credential: credToJSON(cred), remember: extra.remember !== false, deviceLabel: extra.deviceLabel || trustLabel() });
   if (!v.ok) throw Object.assign(new Error(v.data.error), { code: v.data.error });
   return v.data;
 }
@@ -188,10 +218,11 @@ export async function passkeyLogin({ conditional = false, signal } = {}) {
   const cred = await navigator.credentials.get(req);
   let v;
   try {
-    v = await fetch(API + "/passkey/login/verify", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ credential: credToJSON(cred) }) });
+    v = await fetch(API + "/passkey/login/verify", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ credential: credToJSON(cred), remember: true, deviceLabel: trustLabel() }) });
   } catch (_) { throw Object.assign(new Error("network"), { code: "network" }); }
   const data = await v.json().catch(() => ({}));
   if (!v.ok) throw Object.assign(new Error(data.error), { code: data.error });
   storeMfaToken(data.uid, data.token, data.exp);
+  if (data.deviceToken) storeDeviceToken(data.uid, data.deviceToken, data.deviceExp, data.deviceId);
   return data;
 }

@@ -110,6 +110,13 @@
         <p class="sub" id="recovery-left" hidden></p>
       </section>
 
+      <section class="card sec-card" id="devices-card" hidden>
+        <h2>Trusted devices</h2>
+        <p class="sub">These devices can skip the two-factor code for 30 days. Signing out does not forget a device — use Forget for that.</p>
+        <ul id="device-list" class="factor-list"></ul>
+        <div class="sec-actions"><button id="device-forget-all" class="btn-danger" type="button">Forget all devices</button></div>
+      </section>
+
       <!-- Recovery codes, shown once -->
       <section class="card sec-card" id="recovery-card" hidden>
         <h2>Save your recovery codes</h2>
@@ -145,6 +152,6 @@
     </main>
   </div>
 
-  <script type="module" src="security.js?v=12"></script>
+  <script type="module" src="security.js?v=13"></script>
 </body>
 </html>

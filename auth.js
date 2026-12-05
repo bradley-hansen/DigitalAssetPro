@@ -15,7 +15,7 @@ import {
   signInWithRedirect,
   getRedirectResult,
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
-import { firebaseConfig, isConfigured } from "./firebase-config.js?v=12";
+import { firebaseConfig, isConfigured } from "./firebase-config.js?v=13";
 
 export { isConfigured };
 

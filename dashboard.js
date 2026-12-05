@@ -1,7 +1,7 @@
 // AI Invest dashboard. Protected: signed-out visitors are sent to signin.html.
 // ALL market data below is clearly-labeled SAMPLE data. No brokerage is connected.
-import { watchUser, signOutUser } from "./auth.js?v=12";
-import { requireSecondFactor, getMfaToken, bounceAllowed } from "./twofa.js?v=12";
+import { watchUser, signOutUser } from "./auth.js?v=13";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=13";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -239,10 +239,7 @@ async function loadBalance() {
   $("balance-status").classList.remove("err");
   if (!currentUser || !currentUser.getIdToken) return showNotSynced("Not synced yet");
   try {
-    const token = await currentUser.getIdToken();
-    const headers = { Authorization: "Bearer " + token };
-    const mfaTok = getMfaToken(currentUser.uid);
-    if (mfaTok) headers["X-DAP-MFA"] = mfaTok;
+    const headers = mfaHeaders(currentUser.uid, await currentUser.getIdToken());
     const r = await fetch(API + "/rh/balance", { headers });
     if (r.status === 401) {
       const e = await r.json().catch(() => ({}));
