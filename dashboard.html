@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=27" />
+  <link rel="stylesheet" href="styles.css?v=28" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -187,7 +187,37 @@
     </main>
   </div>
 
+  <div class="cm-backdrop" id="cm" hidden>
+    <div class="cm-dialog" role="dialog" aria-modal="true" aria-labelledby="cm-title">
+      <div class="cm-head">
+        <div class="sym"><span class="ico" id="cm-ico"></span><div><b id="cm-title"></b><small id="cm-sub"></small></div></div>
+        <button type="button" id="cm-close" class="trade-close" aria-label="Close chart">×</button>
+      </div>
+      <div class="cm-price"><b id="cm-price">—</b><span id="cm-change" aria-live="polite"></span></div>
+      <div class="chart-ranges cm-ranges" id="cm-ranges" role="group" aria-label="Chart range">
+        <button type="button" data-r="1d">1D</button>
+        <button type="button" data-r="7d">7D</button>
+        <button type="button" data-r="1m">1M</button>
+        <button type="button" data-r="1y">1Y</button>
+        <button type="button" data-r="all">All</button>
+      </div>
+      <div class="cm-chart" id="cm-chart">
+        <div class="cm-msg muted" id="cm-msg">Loading chart…</div>
+        <div class="cm-tip" id="cm-tip" hidden></div>
+      </div>
+      <p class="muted small cm-src" id="cm-src"></p>
+      <div class="cm-pos" id="cm-pos" hidden>
+        <h4>Your position</h4>
+        <dl id="cm-pos-list"></dl>
+      </div>
+      <div class="cm-actions">
+        <button type="button" class="buy" id="cm-buy">Buy</button>
+        <button type="button" class="sell" id="cm-sell" hidden>Sell</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast" role="status" hidden></div>
-  <script type="module" src="dashboard.js?v=27"></script>
+  <script type="module" src="dashboard.js?v=28"></script>
 </body>
 </html>

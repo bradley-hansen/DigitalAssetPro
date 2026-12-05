@@ -241,7 +241,7 @@ export function createAi(deps) {
     if (!g.ok) {
       const d = g.error === "over_per_order_cap" ? `$${notional} is over the $${cfg.maxOrderUsd} per-order cap`
         : g.error === "over_daily_cap" ? `only $${g.remaining} left of today's $${cfg.maxDailyUsd} Gemini budget`
-        : g.error === "breaches_cash_reserve" ? `would take buying power below the $${cfg.cashReserveUsd} cash reserve (available above reserve: $${g.available})` : "";
+        : g.error === "breaches_cash_reserve" ? `Auto-Trader paused: $${r2(Number(c.snap.buyingPower))} cash left, it keeps a $${cfg.cashReserveUsd} reserve. Your own trades aren't affected.` : "";
       return rej(g.error, d);
     }
     const e = await enqueue(env, body, "gemini", null, { runId: run.id, model: run.model, timeInForce: out.timeInForce || null, quote });

@@ -3,8 +3,8 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=27";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=27";
+import { watchUser, signOutUser } from "./auth.js?v=28";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=28";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -109,6 +109,12 @@ function updateMaxHint() {
   if (!show) { el.hidden = true; el.textContent = ""; return; }
   el.hidden = false;
   el.textContent = "Max you can buy: " + money(max);
+}
+
+/** Makes a watchlist name/icon open the price chart (mouse, touch and keyboard). */
+function chartLink(node, symbol, asset) {
+  node.dataset.chart = symbol; node.dataset.asset = asset;
+  node.tabIndex = 0; node.setAttribute("role", "button"); node.setAttribute("aria-label", `${symbol} price chart`);
 }
 
 function toast(msg) {
@@ -306,7 +312,8 @@ function renderRows(filter = "") {
     const row = el("div", "row rec-row");
     row.dataset.detailRow = r.symbol;
     const main = el("div", "row-main");
-    const sym = el("div", "sym");
+    const sym = el("div", "sym has-chart");
+    chartLink(sym, r.symbol, "stock");
     sym.append(el("span", "ico", r.symbol.replace(".", "").slice(0, 2)));
     const ident = el("div");
     ident.append(el("b", null, r.symbol), el("small", null, r.name || ""));
@@ -680,11 +687,21 @@ async function loadBalance() {
     list.replaceChildren();
     const holdings = Array.isArray(data.holdings) ? data.holdings : [];
     if (!holdings.length) {
+      lastHoldings.clear();
       list.hidden = true;
       return;
     }
+    lastHoldings.clear();
     holdings.forEach((h) => {
       const li = document.createElement("li");
+      const hsym = String(h.symbol || "").toUpperCase();
+      lastHoldings.set(hsym, h);
+      if (hsym) {
+        const assetK = String(h.assetClass || "").toLowerCase() === "crypto" ? "crypto" : "stock";
+        li.className = "has-chart"; li.tabIndex = 0; li.setAttribute("role", "button"); li.setAttribute("aria-label", `${hsym} price chart`);
+        li.addEventListener("click", () => openChart(hsym, assetK));
+        li.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openChart(hsym, assetK); } });
+      }
       const left = document.createElement("span");
       const sym = document.createElement("span");
       sym.className = "sym";
@@ -721,6 +738,7 @@ function init() {
   initTrading();
   initAi();
   initWatchlist();
+  initChartModal();
   renderPmSummary();
   renderWatch();
   loadRecs();
@@ -730,11 +748,17 @@ function init() {
   $("rows").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-act]");
     if (b) return prefillTicket(b.dataset.act, b.dataset.sym, b.dataset.asset);
+    const nm = e.target.closest(".sym[data-chart]");
+    if (nm) return openChart(nm.dataset.chart, nm.dataset.asset);
     const badge = e.target.closest("[data-detail]");
     if (badge) return toggleDetail(badge.dataset.detail);
     if (e.target.closest(".rec-detail, button, a, input")) return;
     const row = e.target.closest("[data-detail-row]");
     if (row && recFor(row.dataset.detailRow)) toggleDetail(row.dataset.detailRow);
+  });
+  $("rows").addEventListener("keydown", (e) => {
+    const nm = e.target.closest && e.target.closest(".sym[data-chart]");
+    if (nm && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openChart(nm.dataset.chart, nm.dataset.asset); }
   });
   $("ask-form").addEventListener("submit", (e) => { e.preventDefault(); askAi(); });
 
@@ -783,7 +807,7 @@ const AI_ERR = {
 const aiState = { history: [], busy: false, status: null, running: false };
 function aiErr(d, status) { return AI_ERR[d && d.error] || (d && d.error === "too_soon" ? `Wait ${d.retryAfterSec || 60}s before running again.` : "Couldn't reach Gemini (" + ((d && d.error) || status) + ")."); }
 const REJECT_TEXT = {
-  over_per_order_cap: "over the per-order cap", over_daily_cap: "over today's Gemini budget", breaches_cash_reserve: "would break the cash reserve",
+  over_per_order_cap: "over the per-order cap", over_daily_cap: "over today's Gemini budget", breaches_cash_reserve: "Auto-Trader paused: it keeps a cash reserve (your own trades aren't affected)",
   duplicate_pending: "an identical order is already waiting", duplicate_in_run: "duplicate in this run", not_held: "not held (no shorting)", exceeds_holding: "more than you hold",
   not_a_buy_signal: "not a BUY signal", not_a_bullish_setup: "not a Bullish setup", not_in_engine_data: "not in the engine data", below_min_quantity: "below the minimum size",
   quote_unavailable: "no fresh quote", quote_stale: "quote too old", spread_too_wide: "spread too wide", amount_too_small: "under the $1 minimum", no_balance_snapshot: "no balance snapshot",
@@ -862,7 +886,7 @@ function renderAi(st) {
   [
     [bold("Per order: "), txt(`max ${m(c.maxOrderUsd)}`)],
     [bold("Per day (ET): "), txt(`max ${m(c.maxDailyUsd)} queued · ${m(st.spentTodayUsd)} used · ${m(st.remainingTodayUsd)} left`)],
-    [bold("Cash reserve: "), txt(`orders can't take buying power below ${m(c.cashReserveUsd)}`)],
+    [bold("Cash reserve: "), txt(`Gemini's auto-trades keep buying power above ${m(c.cashReserveUsd)}. Your own trades aren't affected.`)],
     [bold("Rules: "), txt("sell only what you hold · no margin or shorting · no duplicate pending orders · every order needs your approval in chat")],
     [bold("Automatic runs: "), txt(c.enabled ? "ON after each daily engine run" : "OFF (Run now only)")],
     [bold("Model: "), txt(c.model || "Gemini")],
@@ -1425,7 +1449,8 @@ function renderCryptoRows(filter = "") {
     const row = el("div", "row rec-row");
     row.dataset.detailRow = r.symbol;
     const main = el("div", "row-main");
-    const sym = el("div", "sym");
+    const sym = el("div", "sym has-chart");
+    chartLink(sym, r.symbol, "crypto");
     sym.append(el("span", "ico", r.symbol.slice(0, 2)));
     const ident = el("div");
     ident.append(el("b", null, r.symbol), el("small", null, r.name || ""));
@@ -1496,4 +1521,260 @@ function initWatchlist() {
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && watchTab === "crypto") loadCryptoQuotes();
   });
+}
+
+/* ------------------------------ price chart modal (CoinMarketCap-style) ------------------------------ */
+// Tap a holding, or a coin/stock name in the watchlist -> price history for 1D / 7D / 1M / 1Y / All.
+// Series come from the Worker's cached GET /chart (Coinbase / Kraken / CoinGecko for crypto, Yahoo for stocks).
+// If the Worker's upstreams are throttled, crypto falls back to Coinbase straight from the browser.
+// The change next to the price is ALWAYS the move across the selected range (last point - first point),
+// never the position's gain/loss; that lives in the "Your position" block.
+const lastHoldings = new Map();
+const CM_RANGES = { "1d": "Past 24 hours", "7d": "Past week", "1m": "Past month", "1y": "Past year", all: "All time" };
+const CM_CB_PLAN = { "1d": { gran: 300, span: 86400 }, "7d": { gran: 3600, span: 7 * 86400 }, "1m": { gran: 3600, span: 30 * 86400 }, "1y": { gran: 86400, span: 365 * 86400 }, all: { gran: 86400, span: null } };
+const cmSeriesCache = new Map();   // key -> { at, data }
+const cm = { open: false, sym: null, asset: "crypto", name: "", product: "", range: "7d", data: null, seq: 0, geo: null, hover: null };
+const ET_FMT = (opts) => new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", ...opts });
+const cmFmtAxis = {
+  "1d": ET_FMT({ hour: "numeric", minute: "2-digit" }), "7d": ET_FMT({ month: "short", day: "numeric" }), "1m": ET_FMT({ month: "short", day: "numeric" }),
+  "1y": ET_FMT({ month: "short", year: "2-digit" }), all: ET_FMT({ month: "short", year: "numeric" }),
+};
+const cmFmtTip = ET_FMT({ month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
+
+/** Price with enough decimals for sub-dollar coins (STRK $0.0501); deltas keep two significant digits. */
+function chartMoney(n, delta = false) {
+  if (!Number.isFinite(n)) return "—";
+  const abs = Math.abs(n);
+  let max = abs >= 1 ? 2 : abs >= 0.01 ? 4 : 6;
+  if (delta && abs > 0 && abs < 1) max = Math.min(8, Math.max(2, 1 - Math.floor(Math.log10(abs)) + 1));
+  const min = !delta && abs < 1 ? max : Math.min(2, max);   // sub-dollar prices keep fixed decimals so axis labels line up
+  return "$" + n.toLocaleString("en-US", { minimumFractionDigits: min, maximumFractionDigits: max });
+}
+function rangeChange(points) {
+  if (!points || points.length < 2) return null;
+  const first = points[0][1], last = points[points.length - 1][1];
+  if (!(first > 0) || !Number.isFinite(last)) return null;
+  return { first, last, abs: last - first, pct: ((last - first) / first) * 100 };
+}
+
+async function cmCoinbaseDirect(product, range) {
+  const plan = CM_CB_PLAN[range];
+  const now = Math.floor(Date.now() / 1000);
+  const chunk = 300 * plan.gran;
+  const pts = [];
+  const grab = async (a, b) => {
+    const rows = await getJson(`${CB_API}/products/${encodeURIComponent(product)}-USD/candles?granularity=${plan.gran}&start=${new Date(a * 1000).toISOString()}&end=${new Date(b * 1000).toISOString()}`);
+    if (!Array.isArray(rows)) throw new Error("bad candles");
+    rows.forEach((c) => pts.push([Number(c[0]), Number(c[4])]));
+    return rows.length;
+  };
+  if (plan.span) { for (let s = now - plan.span; s < now; s += chunk) await grab(s, Math.min(s + chunk, now)); }
+  else { let end = now; for (let i = 0; i < 8; i++) { if (!(await grab(end - chunk, end))) break; end -= chunk; } }
+  const seen = new Set();
+  const out = pts.filter((p) => Number.isFinite(p[0]) && Number.isFinite(p[1]) && p[1] > 0 && !seen.has(p[0]) && seen.add(p[0])).sort((a, b) => a[0] - b[0]);
+  if (out.length < 2) throw new Error("no candles");
+  return { source: "coinbase", points: out };
+}
+
+/** -> { points, source } or throws Error with .code "unsupported" | "unavailable" */
+async function cmLoadSeries(sym, asset, range, product) {
+  const key = `${asset}:${sym}:${range}`;
+  const hit = cmSeriesCache.get(key);
+  if (hit && Date.now() - hit.at < 60000) return hit.data;
+  let data = null, unsupported = false;
+  try {
+    const qs = new URLSearchParams({ symbol: sym, range, asset });
+    if (asset === "crypto" && product && product !== sym) qs.set("product", product);
+    const r = await fetch(`${API}/chart?${qs}`, { headers: await authHeaders() });
+    if (r.ok) { const d = await r.json(); if (Array.isArray(d.points) && d.points.length >= 2) data = { points: d.points, source: d.source }; }
+    else if (r.status === 404) unsupported = true;
+  } catch { /* try the browser fallback below */ }
+  if (!data && asset === "crypto") {
+    try { data = await cmCoinbaseDirect(product || sym, range); unsupported = false; } catch { /* keep the Worker's verdict */ }
+  }
+  if (!data) { const e = new Error(unsupported ? "unsupported" : "unavailable"); e.code = unsupported ? "unsupported" : "unavailable"; throw e; }
+  cmSeriesCache.set(key, { at: Date.now(), data });
+  return data;
+}
+
+function cmSetMsg(text) { const m = $("cm-msg"); m.textContent = text || ""; m.hidden = !text; }
+
+function cmRenderHead() {
+  const d = cm.data;
+  const fmt = cm.asset === "stock" ? money : chartMoney;
+  const ch = d ? rangeChange(d.points) : null;
+  const priceEl = $("cm-price"), chEl = $("cm-change");
+  if (!d || !ch) { priceEl.textContent = "—"; chEl.textContent = ""; chEl.className = ""; return; }
+  priceEl.textContent = fmt(ch.last);
+  const up = ch.abs >= 0;
+  const sign = up ? "+" : "−";
+  chEl.className = up ? "up" : "down";
+  const dfmt = cm.asset === "stock" ? (n) => money(Math.abs(n)) : (n) => chartMoney(Math.abs(n), true);
+  chEl.textContent = `${up ? "▲" : "▼"} ${sign}${dfmt(ch.abs)} (${sign}${formatPct(ch.pct)}%)`;
+  chEl.append(el("small", null, CM_RANGES[cm.range]));
+}
+
+function cmRenderPosition() {
+  const h = lastHoldings.get(cm.sym);
+  const box = $("cm-pos");
+  if (!h) { box.hidden = true; $("cm-sell").hidden = true; return; }
+  const list = $("cm-pos-list"); list.replaceChildren();
+  const crypto = String(h.assetClass || "").toLowerCase() === "crypto" || cm.asset === "crypto";
+  const cost = holdingCostBasis(h);
+  const g = formatHoldingGain(h);
+  const row = (k, v, cls) => { const d = el("div"); d.append(el("dt", null, k), el("dd", cls || null, v)); list.append(d); };
+  row(crypto ? "Coins" : "Shares", qtyLabel(h.qty));
+  row("Value", money(Number(h.value) || 0));
+  row("Cost basis", cost != null && Number.isFinite(cost) ? money(cost) : "—", cost == null ? "na" : null);
+  row("Gain / loss", g.text.trim(), g.cls);
+  box.hidden = false;
+  $("cm-sell").hidden = false;
+}
+
+function cmDraw() {
+  const box = $("cm-chart");
+  box.querySelector("svg")?.remove();
+  $("cm-tip").hidden = true;
+  cm.geo = null;
+  const d = cm.data;
+  if (!d) return;
+  const pts = d.points;
+  const W = Math.max(260, box.clientWidth), H = Math.max(160, box.clientHeight);
+  const padL = 6, padR = 58, padT = 10, padB = 22;
+  const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+  const x0 = xs[0], x1 = xs[xs.length - 1];
+  let lo = Math.min(...ys), hi = Math.max(...ys);
+  if (hi === lo) { hi += Math.abs(hi) * 0.01 || 1; lo -= Math.abs(lo) * 0.01 || 1; }
+  const pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
+  const sx = (t) => padL + ((t - x0) / (x1 - x0 || 1)) * (W - padL - padR);
+  const sy = (v) => padT + (1 - (v - lo) / (hi - lo)) * (H - padT - padB);
+  const ch = rangeChange(pts);
+  const color = ch && ch.abs < 0 ? "#ff5d6c" : "#22e3a0";
+  const line = pts.map((p, i) => `${i ? "L" : "M"}${sx(p[0]).toFixed(1)},${sy(p[1]).toFixed(1)}`).join("");
+  const area = `${line}L${sx(x1).toFixed(1)},${H - padB}L${sx(x0).toFixed(1)},${H - padB}Z`;
+  const fmt = cm.asset === "stock" ? money : chartMoney;
+  let g = "";
+  for (let i = 0; i < 4; i++) {
+    const v = hi - ((hi - lo) * (i + 0.5)) / 4 ;
+    const y = sy(v);
+    g += `<line class="cm-grid" x1="${padL}" x2="${W - padR}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}"/><text class="cm-axis" x="${W - padR + 6}" y="${(y + 3.5).toFixed(1)}">${fmt(v)}</text>`;
+  }
+  const af = cmFmtAxis[cm.range];
+  for (let i = 0; i < 4; i++) {
+    const t = x0 + ((x1 - x0) * (i + 0.5)) / 4;
+    g += `<text class="cm-axis" text-anchor="middle" x="${sx(t).toFixed(1)}" y="${H - 5}">${af.format(new Date(t * 1000))}</text>`;
+  }
+  const gid = "cmg" + (++cm.seq);
+  const svg = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${cm.sym} price, ${CM_RANGES[cm.range]}">
+    <defs><linearGradient id="${gid}" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="${color}" stop-opacity=".32"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>
+    ${g}<path d="${area}" fill="url(#${gid})"/><path d="${line}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+    <g id="cm-cross" hidden><line id="cm-vx" y1="${padT}" y2="${H - padB}" stroke="#8a9bb5" stroke-width="1" stroke-dasharray="3 3"/><circle id="cm-dot" r="4.5" fill="${color}" stroke="#0e1a2f" stroke-width="2"/></g>
+  </svg>`;
+  box.insertAdjacentHTML("afterbegin", svg);
+  cm.geo = { pts, W, H, padL, padR, padT, padB, sx, sy, fmt, x0, x1 };
+}
+
+function cmHover(clientX) {
+  const geo = cm.geo; if (!geo) return;
+  const box = $("cm-chart"), svg = box.querySelector("svg"); if (!svg) return;
+  const rect = svg.getBoundingClientRect();
+  const x = ((clientX - rect.left) / rect.width) * geo.W;
+  const t = geo.x0 + ((x - geo.padL) / (geo.W - geo.padL - geo.padR)) * (geo.x1 - geo.x0);
+  let lo = 0, hi = geo.pts.length - 1;
+  while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (geo.pts[mid][0] < t) lo = mid; else hi = mid; }
+  const i = Math.abs(geo.pts[lo][0] - t) <= Math.abs(geo.pts[hi][0] - t) ? lo : hi;
+  const p = geo.pts[i];
+  const px = geo.sx(p[0]), py = geo.sy(p[1]);
+  const cross = svg.querySelector("#cm-cross");
+  cross.removeAttribute("hidden");
+  const vx = svg.querySelector("#cm-vx"); vx.setAttribute("x1", px); vx.setAttribute("x2", px);
+  const dot = svg.querySelector("#cm-dot"); dot.setAttribute("cx", px); dot.setAttribute("cy", py);
+  const tip = $("cm-tip");
+  tip.replaceChildren(el("b", null, geo.fmt(p[1])), el("span", null, cmFmtTip.format(new Date(p[0] * 1000)) + " ET"));
+  tip.hidden = false;
+  const scale = rect.width / geo.W;
+  const tw = tip.offsetWidth;
+  const left = Math.min(Math.max(px * scale - tw / 2, 0), rect.width - tw);
+  tip.style.left = left + "px";
+  tip.dataset.price = String(p[1]); tip.dataset.t = String(p[0]);
+}
+function cmHoverEnd() {
+  const svg = $("cm-chart").querySelector("svg");
+  if (svg) svg.querySelector("#cm-cross")?.setAttribute("hidden", "");
+  $("cm-tip").hidden = true;
+}
+
+async function cmLoad() {
+  const mine = ++cm.seq, sym = cm.sym, asset = cm.asset, range = cm.range;
+  document.querySelectorAll("#cm-ranges button").forEach((b) => { const on = b.dataset.r === range; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); });
+  cm.data = null; cmDraw(); cmRenderHead(); $("cm-src").textContent = "";
+  cmSetMsg("Loading chart…");
+  try {
+    const data = await cmLoadSeries(sym, asset, range, cm.product);
+    if (mine !== cm.seq || !cm.open) return;
+    cm.data = data;
+    cmSetMsg("");
+    cmRenderHead(); cmDraw();
+    const src = { coinbase: "Coinbase", kraken: "Kraken", coingecko: "CoinGecko", yahoo: "Yahoo Finance" }[data.source] || "";
+    const last = data.points[data.points.length - 1][0];
+    $("cm-src").textContent = `${src ? "Data: " + src + " · " : ""}updated ${cmFmtTip.format(new Date(last * 1000))} ET · indicative, not Robinhood's order price.`;
+  } catch (e) {
+    if (mine !== cm.seq || !cm.open) return;
+    cmSetMsg(e.code === "unsupported" ? `No price history is available for ${sym}.` : "Price history is temporarily unavailable. Try again in a moment.");
+  }
+}
+
+function openChart(sym, asset, opts = {}) {
+  sym = String(sym || "").toUpperCase();
+  if (!sym) return;
+  const rec = recFor(sym);
+  const h = lastHoldings.get(sym);
+  asset = asset === "stock" ? "stock" : "crypto";
+  Object.assign(cm, { open: true, sym, asset, name: opts.name || (rec && rec.name) || (COINS.find((c) => c.sym === sym) || {}).name || "", product: (rec && rec.coinbaseProduct) || sym, range: cm.range || "7d" });
+  if (!CM_RANGES[cm.range]) cm.range = "7d";
+  $("cm-ico").textContent = sym.slice(0, 2);
+  $("cm-title").textContent = cm.name ? `${cm.name} (${sym})` : sym;
+  $("cm-sub").textContent = asset === "crypto" ? "Crypto · USD" : "Stock · USD";
+  $("cm-buy").dataset.sym = sym; $("cm-buy").dataset.asset = asset;
+  $("cm-sell").dataset.sym = sym; $("cm-sell").dataset.asset = asset;
+  cmRenderPosition();
+  $("cm").hidden = false;
+  document.body.classList.add("cm-lock");
+  cm.opener = document.activeElement;
+  $("cm-close").focus({ preventScroll: true });
+  cmLoad();
+}
+function closeChart() {
+  if (!cm.open) return;
+  cm.open = false; cm.seq++;
+  $("cm").hidden = true;
+  document.body.classList.remove("cm-lock");
+  if (cm.opener && cm.opener.focus) { try { cm.opener.focus({ preventScroll: true }); } catch { /* element gone */ } }
+}
+
+function initChartModal() {
+  const m = $("cm");
+  if (!m) return;
+  $("cm-close").addEventListener("click", closeChart);
+  m.addEventListener("click", (e) => { if (e.target === m) closeChart(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && cm.open) closeChart(); });
+  $("cm-ranges").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-r]");
+    if (!b || b.dataset.r === cm.range) return;
+    cm.range = b.dataset.r;
+    cmLoad();
+  });
+  const box = $("cm-chart");
+  box.addEventListener("pointermove", (e) => cmHover(e.clientX));
+  box.addEventListener("pointerdown", (e) => cmHover(e.clientX));
+  box.addEventListener("pointerleave", (e) => { if (e.pointerType === "mouse") cmHoverEnd(); });
+  let rz = 0;
+  window.addEventListener("resize", () => { if (!cm.open) return; clearTimeout(rz); rz = setTimeout(cmDraw, 120); });
+  for (const id of ["cm-buy", "cm-sell"]) {
+    $(id).addEventListener("click", (e) => {
+      const b = e.currentTarget, side = id === "cm-sell" ? "sell" : "buy";
+      closeChart();
+      prefillTicket(side, b.dataset.sym, b.dataset.asset);   // only fills the ticket; nothing is sent
+    });
+  }
 }

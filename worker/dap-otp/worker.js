@@ -18,6 +18,8 @@
 // Robinhood snapshot (MCP account only):
 //   POST /rh/snapshot   Authorization: Bearer DAP_SYNC_TOKEN
 //                       {total, buyingPower, holdings:[{symbol, qty, value, assetClass?, averageCost?, costBasis?, dayChange?}], asOf}
+//   GET  /chart?symbol=STRK&range=1d|7d|1m|1y|all[&asset=stock]   price history (public market data via chart.js;
+//                       owner + 2FA like /recs, or the bot Bearer token)
 //   GET  /rh/snapshot , GET /bot/rh/snapshot
 //                       Authorization: Bearer DAP_SYNC_TOKEN  (read back the stored snapshot)
 //                       Holdings P/L on the dashboard is value - costBasis (costBasis = averageCost * qty when only average cost is sent).
@@ -35,6 +37,7 @@
 import { createMfa } from "./mfa.js";
 import { createOrders, pickupWebhookSecret } from "./orders.js";
 import { createAi } from "./ai.js";
+import { createChart } from "./chart.js";
 export { GeminiGuard } from "./guard.js";
 
 const ALLOWED_ORIGINS = ["https://digitalassetpro.io", "https://www.digitalassetpro.io"];
@@ -84,6 +87,17 @@ export default {
       try {
         if (!(await syncAuth(request, env))) return json({ error: "unauthorized" }, 401, cors);
         return await pickupWebhookSecret(env, cors);
+      } catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
+    }
+
+    if (url.pathname === "/chart") {
+      if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
+      try {
+        if (!(await syncAuth(request, env))) {
+          const a = await ownerAuth(request, env, cors);
+          if (a.response) return a.response;
+        }
+        return await chart.handle(request, url, env, cors);
       } catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
     }
 
@@ -726,6 +740,7 @@ async function verifyIdTokenFromRequest(request, env) {
   return verifyFirebaseIdToken(t, env);
 }
 const mfa = createMfa({ json, verifyIdToken: verifyIdTokenFromRequest, rateLimit, sha256, pepper, twilioSend, twilioCheck });
+const chart = createChart({ json });
 let ai;
 const orders = createOrders({ json, rateLimit, onStatus: (env, o) => ai.onStatus(env, o) });
 ai = createAi({ json, rateLimit, enqueue: orders.enqueue, loadOrders: orders.loadList });

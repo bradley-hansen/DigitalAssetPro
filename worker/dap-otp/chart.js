@@ -1,0 +1,206 @@
+// Price history for the dashboard coin/stock chart. Proxies PUBLIC market data only (no keys, no account data).
+//   GET /chart?symbol=STRK&range=1d|7d|1m|1y|all[&asset=crypto|stock][&product=STRK]
+// Auth (done in worker.js): signed-in owner (Firebase ID token + 2FA gate) or the bot Bearer sync token.
+// Crypto: Coinbase Exchange candles (USD pair), then Kraken OHLC, then CoinGecko market_chart (each is tried when the one before
+// fails or throttles our shared Cloudflare IP).  Stocks: Yahoo chart API.
+// Responses are cached (per isolate and in KV) so repeated taps do not hit the upstream APIs.
+// Returns {symbol, asset, range, source, points:[[unixSeconds, price], ...], fetchedAt}.
+
+const CB = "https://api.exchange.coinbase.com";
+const KR = "https://api.kraken.com/0/public/OHLC";
+const CG = "https://api.coingecko.com/api/v3";
+const YH = "https://query1.finance.yahoo.com/v8/finance/chart";
+const UA = "dap-otp-chart/1.0 (+https://digitalassetpro.io)";
+
+export const RANGES = ["1d", "7d", "1m", "1y", "all"];
+// Coinbase granularity (seconds) per range; "all" walks back in 300-candle daily chunks.
+const CB_PLAN = { "1d": { gran: 300, span: 86400 }, "7d": { gran: 3600, span: 7 * 86400 }, "1m": { gran: 3600, span: 30 * 86400 }, "1y": { gran: 86400, span: 365 * 86400 }, all: { gran: 86400, span: null } };
+// Kraken OHLC: {interval minutes, span seconds (null = everything Kraken has)}; returns at most the newest 720 candles.
+const KR_PLAN = { "1d": { iv: 5, span: 86400 }, "7d": { iv: 60, span: 7 * 86400 }, "1m": { iv: 240, span: 30 * 86400 }, "1y": { iv: 1440, span: 365 * 86400 }, all: { iv: 10080, span: null } };
+const KR_ALIAS = { BTC: "XBT", DOGE: "XDG" };
+const CG_DAYS = { "1d": "1", "7d": "7", "1m": "30", "1y": "365", all: "max" };
+const YH_PLAN = { "1d": ["1d", "5m"], "7d": ["5d", "30m"], "1m": ["1mo", "1h"], "1y": ["1y", "1d"], all: ["max", "1wk"] };
+const TTL_SEC = { "1d": 60, "7d": 300, "1m": 900, "1y": 3600, all: 3600 };
+const MAX_POINTS = 900;
+const MAX_ALL_CHUNKS = 10;
+
+// Known CoinGecko ids (others are looked up through CoinGecko search once and remembered).
+const GECKO_IDS = { BTC: "bitcoin", ETH: "ethereum", SOL: "solana", ZEC: "zcash", XRP: "ripple", DOGE: "dogecoin", ADA: "cardano", LINK: "chainlink", STRK: "starknet" };
+
+const mem = new Map();   // per-isolate cache: key -> {at, body}
+
+class Unsupported extends Error {}
+
+async function getJson(url, init) {
+  let r;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    r = await fetch(url, { ...init, headers: { Accept: "application/json", "User-Agent": UA, ...((init && init.headers) || {}) } });
+    // Shared Cloudflare egress IPs get throttled / bounced now and then: one short retry on 429 and 5xx.
+    if (attempt === 0 && (r.status === 429 || r.status >= 500)) { await new Promise((ok) => setTimeout(ok, 350)); continue; }
+    break;
+  }
+  if (r.status === 404) throw new Unsupported("not_found");
+  if (!r.ok) { const e = new Error("upstream_" + r.status); e.status = r.status; throw e; }
+  return r.json();
+}
+
+function downsample(pts, max = MAX_POINTS) {
+  if (pts.length <= max) return pts;
+  const out = [];
+  const step = (pts.length - 1) / (max - 1);
+  for (let i = 0; i < max; i++) out.push(pts[Math.round(i * step)]);
+  return out;
+}
+
+function cleanPoints(pts) {
+  const out = [];
+  let lastT = -1;
+  for (const p of pts) {
+    const t = Math.round(Number(p[0])), v = Number(p[1]);
+    if (!Number.isFinite(t) || !Number.isFinite(v) || v <= 0 || t <= lastT) continue;
+    out.push([t, v]);
+    lastT = t;
+  }
+  return out;
+}
+
+// Coinbase candles are [time, low, high, open, close, volume], newest first, at most 300 per request.
+async function coinbaseCandles(product, range) {
+  const plan = CB_PLAN[range];
+  const nowSec = Math.floor(Date.now() / 1000);
+  const chunkSec = 300 * plan.gran;
+  const all = [];
+  const fetchChunk = async (startSec, endSec) => {
+    const qs = new URLSearchParams({ granularity: String(plan.gran), start: new Date(startSec * 1000).toISOString(), end: new Date(endSec * 1000).toISOString() });
+    const rows = await getJson(`${CB}/products/${encodeURIComponent(product)}-USD/candles?${qs}`);
+    if (!Array.isArray(rows)) throw new Error("bad_candles");
+    for (const c of rows) all.push([Number(c[0]), Number(c[4])]);
+    return rows.length;
+  };
+  if (plan.span) {
+    const start = nowSec - plan.span;
+    for (let s = start; s < nowSec; s += chunkSec) await fetchChunk(s, Math.min(s + chunkSec, nowSec));
+  } else {
+    let end = nowSec;
+    for (let i = 0; i < MAX_ALL_CHUNKS; i++) {
+      const n = await fetchChunk(end - chunkSec, end);
+      if (!n) break;
+      end -= chunkSec;
+    }
+  }
+  const pts = cleanPoints(all.sort((a, b) => a[0] - b[0]));
+  if (pts.length < 2) throw new Unsupported("no_candles");
+  return downsample(pts);
+}
+
+async function krakenSeries(symbol, range) {
+  const plan = KR_PLAN[range];
+  const qs = new URLSearchParams({ pair: (KR_ALIAS[symbol] || symbol) + "USD", interval: String(plan.iv) });
+  if (plan.span) qs.set("since", String(Math.floor(Date.now() / 1000) - plan.span));
+  const d = await getJson(`${KR}?${qs}`);
+  if (d && Array.isArray(d.error) && d.error.length) {
+    if (d.error.some((e) => /Unknown asset pair/i.test(e))) throw new Unsupported("kraken_unknown_pair");
+    throw new Error("upstream_kraken:" + String(d.error[0]).slice(0, 40));
+  }
+  const res = d && d.result;
+  const key = res && Object.keys(res).find((k) => k !== "last");
+  const pts = cleanPoints(((key && res[key]) || []).map((c) => [Number(c[0]), Number(c[4])]));
+  if (pts.length < 2) throw new Unsupported("no_kraken_candles");
+  return downsample(pts);
+}
+
+async function geckoId(env, symbol) {
+  if (GECKO_IDS[symbol]) return GECKO_IDS[symbol];
+  const key = "chart:gid:" + symbol;
+  const cached = await env.OTP_KV.get(key);
+  if (cached) return cached === "-" ? null : cached;
+  const d = await getJson(`${CG}/search?query=${encodeURIComponent(symbol)}`);
+  const hits = ((d && d.coins) || []).filter((c) => String(c.symbol).toUpperCase() === symbol);
+  hits.sort((a, b) => (a.market_cap_rank || 1e9) - (b.market_cap_rank || 1e9));
+  const id = hits[0] ? hits[0].id : null;
+  await env.OTP_KV.put(key, id || "-", { expirationTtl: id ? 7 * 86400 : 3600 });
+  return id;
+}
+
+async function geckoSeries(env, symbol, range) {
+  const id = await geckoId(env, symbol);
+  if (!id) throw new Unsupported("no_gecko_id");
+  const d = await getJson(`${CG}/coins/${encodeURIComponent(id)}/market_chart?vs_currency=usd&days=${CG_DAYS[range]}`);
+  const pts = cleanPoints(((d && d.prices) || []).map((p) => [Number(p[0]) / 1000, Number(p[1])]));
+  if (pts.length < 2) throw new Unsupported("no_prices");
+  return downsample(pts);
+}
+
+async function yahooSeries(symbol, range) {
+  const [r, i] = YH_PLAN[range];
+  const d = await getJson(`${YH}/${encodeURIComponent(symbol)}?range=${r}&interval=${i}&includePrePost=false`, { headers: { "User-Agent": "Mozilla/5.0 (compatible; dap-otp-chart/1.0)" } });
+  const res = d && d.chart && d.chart.result && d.chart.result[0];
+  if (!res || !Array.isArray(res.timestamp)) throw new Unsupported("no_stock");
+  const closes = (res.indicators && res.indicators.quote && res.indicators.quote[0] && res.indicators.quote[0].close) || [];
+  const pts = cleanPoints(res.timestamp.map((t, k) => [t, closes[k]]));
+  if (pts.length < 2) throw new Unsupported("no_prices");
+  return downsample(pts);
+}
+
+export async function loadSeries(env, { symbol, asset, range, product }) {
+  if (asset === "stock") return { source: "yahoo", points: await yahooSeries(symbol, range) };
+  const prod = product || symbol;
+  const errs = [];
+  const sources = [
+    ["coinbase", () => coinbaseCandles(prod, range)],
+    ["kraken", () => krakenSeries(symbol, range)],
+    ["coingecko", () => geckoSeries(env, symbol, range)],
+  ];
+  for (const [name, run] of sources) {
+    try { return { source: name, points: await run() }; }
+    catch (e) { errs.push([name, e instanceof Unsupported ? "unsupported" : String(e && e.message || e)]); }
+  }
+  // Nobody has the coin: unsupported. Any source failing for another reason (blocked, rate limited, down): upstream trouble.
+  if (errs.every(([, m]) => m === "unsupported")) throw new Unsupported("no_source");
+  throw new Error("upstream " + errs.map(([n, m]) => `${n}=${m}`).join(" "));
+}
+
+export function createChart({ json }) {
+  async function handle(request, url, env, cors) {
+    if (request.method !== "GET") return json({ error: "not_found" }, 404, cors);
+    const symbol = String(url.searchParams.get("symbol") || "").trim().toUpperCase().replace(/-USD$/, "");
+    const range = String(url.searchParams.get("range") || "7d").toLowerCase();
+    const asset = String(url.searchParams.get("asset") || "crypto").toLowerCase();
+    let product = String(url.searchParams.get("product") || "").trim().toUpperCase().replace(/-USD$/, "");
+    if (!RANGES.includes(range)) return json({ error: "invalid_range", allowed: RANGES }, 400, cors);
+    if (asset !== "crypto" && asset !== "stock") return json({ error: "invalid_asset" }, 400, cors);
+    const symOk = asset === "stock" ? /^[A-Z]{1,5}([.-][A-Z]{1,2})?$/.test(symbol) : /^[A-Z0-9]{2,10}$/.test(symbol);
+    if (!symOk) return json({ error: "invalid_symbol" }, 400, cors);
+    if (product && !/^[A-Z0-9]{2,10}$/.test(product)) product = "";
+
+    const key = `chart:${asset}:${symbol}:${range}`;
+    const ttl = TTL_SEC[range];
+    const now = Date.now();
+    const headers = { ...cors, "Content-Type": "application/json", "Cache-Control": "private, max-age=30" };
+    const m = mem.get(key);
+    if (m && now - m.at < ttl * 1000) return new Response(m.body, { status: 200, headers });
+    let stale = m ? m.body : null;
+    try {
+      const raw = await env.OTP_KV.get(key);
+      if (raw) {
+        const o = JSON.parse(raw);
+        if (now - Number(o.fetchedAt || 0) < ttl * 1000) { mem.set(key, { at: now, body: raw }); return new Response(raw, { status: 200, headers }); }
+        stale = stale || raw;
+      }
+    } catch { /* cache is best effort */ }
+
+    try {
+      const s = await loadSeries(env, { symbol, asset, range, product });
+      const body = JSON.stringify({ symbol, asset, range, source: s.source, points: s.points, fetchedAt: now });
+      mem.set(key, { at: now, body });
+      try { await env.OTP_KV.put(key, body, { expirationTtl: Math.max(3600, ttl * 4) }); } catch { /* best effort */ }
+      return new Response(body, { status: 200, headers });
+    } catch (e) {
+      if (stale) return new Response(stale, { status: 200, headers });   // serve the last good copy if upstream is down
+      if (e instanceof Unsupported) return json({ error: "unsupported", message: asset === "stock" ? "No price history is available for this stock." : "No price history is available for this coin." }, 404, cors);
+      console.error("chart upstream", String(e && e.message || e));
+      return json({ error: "upstream_error", detail: String(e && e.message || e).slice(0, 80), message: "Price history is temporarily unavailable. Try again shortly." }, 502, cors);
+    }
+  }
+  return { handle };
+}

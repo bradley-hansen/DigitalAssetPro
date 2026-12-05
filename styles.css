@@ -444,3 +444,44 @@ button.badge:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
 .ai-list li{overflow-wrap:anywhere}
 .ai-list b{color:var(--text)}
 .ai-panel .ticket-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px}
+
+/* ---- price chart modal (tap a coin / stock) ---- */
+.holdings li.has-chart,.sym.has-chart{cursor:pointer}
+.holdings li.has-chart:hover{background:rgba(56,189,248,.05)}
+.holdings li.has-chart:focus-visible,.sym.has-chart:focus-visible{outline:2px solid var(--cyan);outline-offset:2px;border-radius:6px}
+body.cm-lock{overflow:hidden}
+.cm-backdrop{position:fixed;inset:0;z-index:60;background:rgba(3,7,16,.72);display:flex;align-items:center;justify-content:center;padding:16px}
+.cm-backdrop[hidden]{display:none}
+.cm-dialog{width:min(680px,100%);max-height:calc(100dvh - 32px);overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px 18px 18px;box-shadow:0 20px 60px rgba(0,0,0,.5)}
+.cm-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.cm-head .sym b{font-size:1.05rem}
+.cm-price{display:flex;align-items:baseline;flex-wrap:wrap;gap:6px 12px;margin:12px 0 10px}
+.cm-price b{font-size:1.9rem;letter-spacing:-.01em}
+.cm-price span{font-size:.95rem;font-weight:600}
+.cm-price span small{color:var(--muted);font-weight:500;margin-left:6px;font-size:.78rem}
+.cm-price .up{color:var(--green)}.cm-price .down{color:var(--red)}
+.cm-ranges{margin:0 0 8px}
+.cm-chart{position:relative;height:250px;margin:4px -4px 0;touch-action:pan-y;user-select:none;-webkit-user-select:none}
+.cm-chart svg{display:block;width:100%;height:100%;overflow:visible}
+.cm-chart .cm-axis{fill:var(--muted);font-size:10.5px}
+.cm-chart .cm-grid{stroke:var(--line);stroke-width:1;stroke-dasharray:2 4}
+.cm-msg{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:0 24px;font-size:.88rem}
+.cm-tip{position:absolute;top:0;pointer-events:none;background:#16273f;border:1px solid var(--line);border-radius:7px;padding:5px 9px;font-size:.75rem;white-space:nowrap;z-index:2;line-height:1.35}
+.cm-tip b{display:block;font-size:.85rem}
+.cm-tip span{color:var(--muted)}
+.cm-src{margin:6px 0 0}
+.cm-pos{margin-top:12px;border-top:1px solid var(--line);padding-top:10px}
+.cm-pos h4{margin:0 0 6px;font-size:.85rem}
+.cm-pos dl{display:grid;grid-template-columns:1fr 1fr;gap:6px 14px;margin:0}
+.cm-pos dl div{min-width:0}
+.cm-pos dt{color:var(--muted);font-size:.72rem}
+.cm-pos dd{margin:0;font-weight:600;font-size:.9rem}
+.cm-pos .up{color:var(--green)}.cm-pos .down{color:var(--red)}.cm-pos .na{color:var(--muted);font-weight:400}
+.cm-actions{display:flex;gap:10px;margin-top:14px}
+.cm-actions button{flex:1;width:auto;padding:11px 12px;border-radius:10px;font-weight:700}
+@media (max-width:560px){
+  .cm-backdrop{padding:0;align-items:flex-end}
+  .cm-dialog{width:100%;max-height:92dvh;border-radius:16px 16px 0 0;padding-bottom:calc(18px + env(safe-area-inset-bottom))}
+  .cm-chart{height:210px}
+  .cm-price b{font-size:1.65rem}
+}
