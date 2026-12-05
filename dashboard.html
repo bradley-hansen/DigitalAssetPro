@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=25" />
+  <link rel="stylesheet" href="styles.css?v=26" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -134,6 +134,7 @@
                 <input id="t-amount" type="text" inputmode="decimal" autocomplete="off" placeholder="25.00" required />
               </label>
             </div>
+            <div id="t-max" class="muted small t-max" hidden></div>
             <div class="tf-row">
               <label class="tf"><span>Order type</span>
                 <select id="t-order-type"><option value="market">Market</option><option value="limit">Limit</option></select>
@@ -187,6 +188,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" hidden></div>
-  <script type="module" src="dashboard.js?v=25"></script>
+  <script type="module" src="dashboard.js?v=26"></script>
 </body>
 </html>

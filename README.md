@@ -38,7 +38,7 @@ The **AI Invest** dashboard (`dashboard.html`) is signed-in only (plus the 2FA c
 
 ## For developers
 
-Cloudflare may cache site files for several hours. Every local module import and `<script>` / config URL shares one cache tag, currently **`?v=21`**. When you change any of those files, bump **all** of the tags together. Mixing versions (a new `dashboard.js` loaded with a stale `auth.js`, for example) will break sign-in or the dashboard on phones and other cached clients.
+Cloudflare may cache site files for several hours. Every local module import and `<script>` / config URL shares one cache tag, currently **`?v=26`**. When you change any of those files, bump **all** of the tags together. Mixing versions (a new `dashboard.js` loaded with a stale `auth.js`, for example) will break sign-in or the dashboard on phones and other cached clients.
 
 To preview locally, serve over HTTP (ES modules will not load from `file://`):
 

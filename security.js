@@ -1,11 +1,11 @@
 // Security page: Google account (link / change / remove), account info,
 // and custom two-factor switches (SMS via Twilio + authenticator app) backed by the dap-otp Worker.
-import { watchUser, signOutUser } from "./auth.js?v=25";
+import { watchUser, signOutUser } from "./auth.js?v=26";
 import {
   googleInfo, canRemoveGoogle, methodsLabel, hasPassword, linkGoogle, finishLinkRedirect, unlinkGoogle,
   linkError, reauthWithPassword, reauthWithGoogle, normalizePhone,
-} from "./account.js?v=25";
-import { mfaApi, requireSecondFactor, getStatus, mfaMessage, passkeySupported, addPasskey, passkeySecondFactor, passkeyError, deviceLabel, clearDeviceToken } from "./twofa.js?v=25";
+} from "./account.js?v=26";
+import { mfaApi, requireSecondFactor, getStatus, mfaMessage, passkeySupported, addPasskey, passkeySecondFactor, passkeyError, deviceLabel, clearDeviceToken } from "./twofa.js?v=26";
 
 const $ = (id) => document.getElementById(id);
 let user = null;

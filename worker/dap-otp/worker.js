@@ -16,7 +16,10 @@
 // KV:      OTP_KV
 //
 // Robinhood snapshot (MCP account only):
-//   POST /rh/snapshot   Authorization: Bearer DAP_SYNC_TOKEN  {total, buyingPower, holdings, asOf}
+//   POST /rh/snapshot   Authorization: Bearer DAP_SYNC_TOKEN
+//                       {total, buyingPower, holdings:[{symbol, qty, value, assetClass?, averageCost?, costBasis?, dayChange?}], asOf}
+//                       Holdings P/L on the dashboard is value - costBasis (costBasis = averageCost * qty when only average cost is sent).
+//                       dayChange is stored but is not used as total gain. assetClass "crypto" labels quantity as coins, not shares.
 //   GET  /rh/balance    Authorization: Bearer <Firebase ID token>; allowlisted owners only;
 //                       plus X-DAP-MFA: <2FA session token> when the user has 2FA on
 //   GET  /rh/history    same gate as /rh/balance; ?range=1w|1m|3m|6m|1y|all
@@ -544,6 +547,23 @@ function isOwner(env, payload) {
   return allowed.some((a) => a === uid || a.toLowerCase() === email);
 }
 
+
+export function normalizeRhHolding(h) {
+  const symbol = String((h && h.symbol) || "").slice(0, 16);
+  const qty = Number(h && h.qty) || 0;
+  const value = Number(h && h.value) || 0;
+  const assetClass = String((h && h.assetClass) || "").toLowerCase() === "crypto" ? "crypto" : "stock";
+  const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; };
+  let averageCost = num(h && (h.averageCost != null ? h.averageCost : (h.avgCost != null ? h.avgCost : h.average_cost)));
+  let costBasis = num(h && (h.costBasis != null ? h.costBasis : h.cost_basis));
+  if (costBasis == null && averageCost != null) costBasis = averageCost * qty;
+  if (averageCost == null && costBasis != null && qty) averageCost = costBasis / qty;
+  const out = { symbol, qty, value, assetClass, dayChange: Number(h && h.dayChange) || 0 };
+  if (averageCost != null) out.averageCost = averageCost;
+  if (costBasis != null) out.costBasis = costBasis;
+  return out;
+}
+
 async function rhSnapshot(request, body, env, cors) {
   if (!env.DAP_SYNC_TOKEN) return json({ error: "sync_setup" }, 503, cors);
   const token = bearer(request);
@@ -554,12 +574,7 @@ async function rhSnapshot(request, body, env, cors) {
   const buyingPower = Number(body.buyingPower);
   if (!Number.isFinite(total) || !Number.isFinite(buyingPower)) return json({ error: "invalid_snapshot" }, 400, cors);
   const holdingsIn = Array.isArray(body.holdings) ? body.holdings.slice(0, 200) : [];
-  const holdings = holdingsIn.map((h) => ({
-    symbol: String(h.symbol || "").slice(0, 16),
-    qty: Number(h.qty) || 0,
-    value: Number(h.value) || 0,
-    dayChange: Number(h.dayChange) || 0,
-  })).filter((h) => h.symbol);
+  const holdings = holdingsIn.map(normalizeRhHolding).filter((h) => h.symbol);
   let asOf = body.asOf ? new Date(body.asOf) : new Date();
   if (Number.isNaN(asOf.getTime())) asOf = new Date();
   const snap = { total, buyingPower, holdings, asOf: asOf.toISOString() };

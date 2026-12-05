@@ -3,8 +3,8 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=25";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=25";
+import { watchUser, signOutUser } from "./auth.js?v=26";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=26";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -46,9 +46,53 @@ $("signout").addEventListener("click", async () => {
 let recsDoc = null;
 let recsState = "loading"; // loading | ok | error
 const openDetail = new Set();
+let lastBuyingPower = null; // from /rh/balance; used for the Trade tab max-buy hint
+const CRYPTO_BUY_BUFFER = 1.01;
 
 /* ------------------------------ helpers ------------------------------ */
 const money = (n) => "$" + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+function floorCents(n) {
+  const x = Number(n);
+  if (!Number.isFinite(x)) return null;
+  return Math.floor((x + 1e-9) * 100) / 100;
+}
+function maxBuyUsd(buyingPower, assetClass) {
+  const bp = Number(buyingPower);
+  if (!Number.isFinite(bp) || bp < 0) return null;
+  if (assetClass === "crypto") return floorCents(bp / CRYPTO_BUY_BUFFER);
+  return floorCents(bp);
+}
+function holdingCostBasis(h) {
+  const cost = Number(h && h.costBasis);
+  if (Number.isFinite(cost)) return cost;
+  const avg = Number(h && h.averageCost);
+  const qty = Number(h && h.qty);
+  if (Number.isFinite(avg) && Number.isFinite(qty)) return avg * qty;
+  return null;
+}
+function holdingGain(h) {
+  const cost = holdingCostBasis(h);
+  if (cost == null) return null;
+  const value = Number(h && h.value);
+  if (!Number.isFinite(value)) return null;
+  return value - cost;
+}
+function qtyLabel(n) {
+  const x = Number(n);
+  if (!Number.isFinite(x)) return String(n ?? "");
+  return x.toLocaleString("en-US", { maximumFractionDigits: 8 });
+}
+function updateMaxHint() {
+  const el = $("t-max");
+  if (!el) return;
+  const dollars = $("t-amount-type") && $("t-amount-type").value === "dollars";
+  const max = maxBuyUsd(lastBuyingPower, ticket && ticket.asset);
+  const show = ticket && ticket.side === "buy" && dollars && max != null;
+  if (!show) { el.hidden = true; el.textContent = ""; return; }
+  el.hidden = false;
+  el.textContent = "Max you can buy: " + money(max);
+}
 
 function toast(msg) {
   const t = $("toast");
@@ -579,6 +623,8 @@ function formatEt(iso) {
 }
 
 function showNotSynced(msg) {
+  lastBuyingPower = null;
+  updateMaxHint();
   $("balance").textContent = "—";
   $("available").textContent = "—";
   $("balance-status").textContent = msg || "Not synced yet";
@@ -605,11 +651,14 @@ async function loadBalance() {
     if (r.status === 404 || r.status === 401 || r.status === 403) return showNotSynced("Not synced yet");
     if (!r.ok) return showNotSynced("Couldn't load your Robinhood balance.");
     const data = await r.json();
+    const bp = Number(data.buyingPower);
+    lastBuyingPower = Number.isFinite(bp) ? bp : null;
     $("balance").textContent = money(Number(data.total) || 0);
-    $("available").textContent = money(Number(data.buyingPower) || 0);
+    $("available").textContent = money(lastBuyingPower || 0);
     $("balance-status").textContent = "Robinhood MCP account";
     $("balance-status").classList.remove("err");
     $("balance-updated").textContent = data.asOf ? formatEt(data.asOf) : "";
+    updateMaxHint();
     const list = $("holdings");
     list.replaceChildren();
     const holdings = Array.isArray(data.holdings) ? data.holdings : [];
@@ -625,14 +674,16 @@ async function loadBalance() {
       sym.textContent = String(h.symbol || "");
       const qty = document.createElement("span");
       qty.className = "qty";
-      qty.textContent = ` ${h.qty} sh`;
+      const crypto = String(h.assetClass || "").toLowerCase() === "crypto";
+      qty.textContent = crypto ? ` ${qtyLabel(h.qty)} coins` : ` ${qtyLabel(h.qty)} sh`;
       left.append(sym, qty);
       const right = document.createElement("span");
       const val = document.createElement("span");
       val.textContent = money(Number(h.value) || 0);
       right.append(val);
-      const chg = Number(h.dayChange) || 0;
-      if (chg !== 0) {
+      // Unrealized P/L vs cost basis (average cost × qty). Do not use dayChange — that is the daily move vs prior close.
+      const chg = holdingGain(h);
+      if (chg != null && Math.abs(chg) >= 0.005) {
         const c2 = document.createElement("small");
         c2.className = chg >= 0 ? "up" : "down";
         c2.textContent = ` ${chg >= 0 ? "+" : "−"}${money(Math.abs(chg))}`;
@@ -916,6 +967,10 @@ const ERR_TEXT = {
   rate_limited: "Too many orders this hour. Try again later.",
   mfa_required: "Two-factor check needed. Sign out and sign back in.",
 };
+function exceedsBuyText(max, asset) {
+  if (asset === "crypto") return "That's more than you can buy right now (max " + money(max) + "). Robinhood can hold about 1% extra on a crypto market buy.";
+  return "That's more than your buying power (max " + money(max) + ").";
+}
 
 function decs(s) { const i = String(s).indexOf("."); return i < 0 ? 0 : String(s).length - i - 1; }
 
@@ -938,6 +993,10 @@ function readTicket() {
     if (decs(amountRaw) > 2) return { error: ERR_TEXT.invalid_amount };
     if (amount < 1) return { error: ERR_TEXT.amount_too_small };
     if (amount > 10000) return { error: ERR_TEXT.amount_too_large };
+    if (ticket.side === "buy") {
+      const max = maxBuyUsd(lastBuyingPower, asset);
+      if (max != null && amount > max) return { error: exceedsBuyText(max, asset) };
+    }
     if (asset === "stock" && orderType === "limit") return { error: ERR_TEXT.stock_dollar_orders_market_only };
   } else {
     if (decs(amountRaw) > (asset === "crypto" ? 8 : 6)) return { error: ERR_TEXT.too_many_decimals };
@@ -972,6 +1031,7 @@ function syncTicketUi() {
   else if (crypto) hint = "Crypto trades 24/7. Minimum size depends on the coin.";
   $("t-hint").textContent = hint;
   $("t-review-btn").textContent = ticket.side === "buy" ? "Review buy" : "Review sell";
+  updateMaxHint();
 }
 
 function showTicketError(msg) { const e = $("t-error"); e.textContent = msg || ""; e.hidden = !msg; }
@@ -1024,6 +1084,10 @@ async function submitTicket() {
     const d = await r.json().catch(() => ({}));
     if (!r.ok) {
       resetReview();
+      if (d.error === "exceeds_buying_power") {
+        const max = Number(d.max);
+        return showTicketError(Number.isFinite(max) ? exceedsBuyText(max, ticket.pending && ticket.pending.assetClass) : "That's more than you can buy with your current buying power.");
+      }
       return showTicketError(ERR_TEXT[d.error] || "Couldn't send the order (" + (d.error || r.status) + ").");
     }
     toast("Order sent. Approve it in the Grok Bot chat.");

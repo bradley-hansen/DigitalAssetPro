@@ -362,6 +362,7 @@ button{font:inherit;cursor:pointer}
 .tf input:focus,.tf select:focus{border-color:var(--cyan)}
 .tf-row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .small{font-size:.76rem}
+.t-max{margin:-2px 0 10px}
 .t-error{color:var(--red);font-size:.82rem;margin:6px 0}
 .t-review{background:var(--panel2);border:1px solid rgba(56,189,248,.4);border-radius:10px;padding:12px;font-size:.86rem;line-height:1.5;margin:8px 0}
 .t-review b{color:var(--text)}

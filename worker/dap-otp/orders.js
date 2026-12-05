@@ -17,6 +17,34 @@ const LIST_KEY = "orders:list";
 const MAX_KEEP = 200;
 const MAX_DOLLARS = 10000;
 const MAX_QTY = 1000000;
+// Robinhood crypto market buys can hold ~1% extra (not a fee). Used for dashboard max-buy checks only.
+export const CRYPTO_BUY_BUFFER = 1.01;
+const RH_SNAP_KEY = "rh:snapshot";
+
+export function floorCents(n) {
+  const x = Number(n);
+  if (!Number.isFinite(x)) return null;
+  return Math.floor((x + 1e-9) * 100) / 100;
+}
+
+/** Max dollar buy that should clear with current buying power. Stocks: BP; crypto: floor(BP / 1.01) to the cent. */
+export function maxBuyUsd(buyingPower, assetClass) {
+  const bp = Number(buyingPower);
+  if (!Number.isFinite(bp) || bp < 0) return null;
+  if (String(assetClass).toLowerCase() === "crypto") return floorCents(bp / CRYPTO_BUY_BUFFER);
+  return floorCents(bp);
+}
+
+async function buyingPowerFromSnap(env) {
+  try {
+    const snap = JSON.parse((await env.OTP_KV.get(RH_SNAP_KEY)) || "null");
+    if (!snap || !Number.isFinite(Number(snap.buyingPower))) return null;
+    return Number(snap.buyingPower);
+  } catch {
+    return null;
+  }
+}
+
 const BOT_STATUSES = ["approved", "awaiting_robinhood_app", "placed", "filled", "partially_filled", "rejected", "declined", "failed", "canceled"];
 export const FINAL_STATUSES = ["filled", "rejected", "declined", "failed", "canceled", "canceled_by_user"];
 
@@ -130,6 +158,17 @@ export function createOrders(deps) {
   async function enqueue(env, body, source, ctx, extra) {
     const v = validateOrder(body);
     if (v.error) return { error: v.error, status: 400, ...(v.max ? { max: v.max } : {}), ...(v.min ? { min: v.min } : {}) };
+    // Manual dashboard buys only: reject amounts that will not clear, including the ~1% crypto market-buy hold.
+    // Gemini limits (maxOrderUsd, maxDailyUsd, cashReserveUsd, ...) stay in ai.js; dashboard orders are not held to the cash reserve.
+    if (source === "dashboard" && v.order.side === "buy" && v.order.amountType === "dollars") {
+      const bp = await buyingPowerFromSnap(env);
+      if (bp != null) {
+        const max = maxBuyUsd(bp, v.order.assetClass);
+        if (max != null && v.order.amount > max) {
+          return { error: "exceeds_buying_power", status: 400, max, buyingPower: bp };
+        }
+      }
+    }
     const now = new Date().toISOString();
     const order = { id: newId(), createdAt: now, updatedAt: now, source, ...v.order, status: "awaiting_approval",
       ...(extra && extra.runId ? { runId: String(extra.runId).slice(0, 64) } : {}),
