@@ -3,8 +3,8 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=22";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=22";
+import { watchUser, signOutUser } from "./auth.js?v=23";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=23";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -77,7 +77,7 @@ function sparkSvg(pts, up) {
   return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true"><path d="${d}" fill="none" stroke="${c}" stroke-width="1.6" vector-effect="non-scaling-stroke"/></svg>`;
 }
 
-const recFor = (sym) => (recsDoc && Array.isArray(recsDoc.recs) ? recsDoc.recs.find((r) => r.symbol === sym) : null);
+const recFor = (sym, asset) => (recsDoc && Array.isArray(recsDoc.recs) ? recsDoc.recs.find((r) => r.symbol === sym && (!asset || r.assetClass === asset)) : null);
 const stockRecs = () => (recsDoc && Array.isArray(recsDoc.recs) ? recsDoc.recs.filter((r) => r.assetClass === "stock") : []);
 const pctTxt = (x, d = 0) => (x == null || !Number.isFinite(x) ? "—" : (x * 100).toFixed(d) + "%");
 
@@ -104,7 +104,10 @@ function verdictClass(v) {
 
 function badgeText(rec) {
   if (!rec) return "Recommendations unavailable";
-  if (rec.assetClass === "crypto") return rec.verdict === "Insufficient data" ? "Speculative: Insufficient data" : `Speculative: ${rec.verdict}`;
+  if (rec.assetClass === "crypto") {
+    const base = rec.verdict === "Insufficient data" ? "Speculative: Insufficient data" : `Speculative: ${rec.verdict}`;
+    return rec.tag === "Near bullish" ? base + " · Near bullish" : base;
+  }
   return `AI recommendation: ${rec.verdict}` + (rec.tag === "Near buy" ? " · Near buy" : "");
 }
 
@@ -179,7 +182,8 @@ function renderRows(filter = "") {
   if (recsState === "error" || !all.length) return unavailableBox(box, "Recommendations unavailable. The value engine hasn't published a run yet or it couldn't be loaded.");
   const list = all.filter((r) => !q || r.symbol.toLowerCase().includes(q) || String(r.name || "").toLowerCase().includes(q));
   if (!list.length) return unavailableBox(box, "No stocks match your search.");
-  const heads = { watchlist: "Your watchlist", "scan BUY": "Found by the scan: BUY", "scan near buy": "Found by the scan: near buy (HOLD, close to a BUY)" };
+  const heads = { watchlist: "Your watchlist", "scan BUY": "Found by the scan: BUY", "scan near buy": "Found by the scan: near buy (HOLD, close to a BUY)",
+    "scan bullish": "Found by the scan: Bullish", "scan near bullish": "Found by the scan: near bullish" };
   const sectioned = !q && list.some((r) => r.listReason && r.listReason !== "watchlist");
   let lastReason = null;
   list.forEach((r) => {
@@ -252,9 +256,18 @@ function renderPmSummary() {
   }
   if (sells.length) addMsg("SELL calls (price over 10% above value, or fundamentals slipping): " + sells.map((r) => r.symbol).join(", ") + ". Tap a badge in the watchlist for the reasoning.", "ai", meta);
   const crypto = (recsDoc.recs || []).filter((r) => r.assetClass === "crypto");
+  const cx = recsDoc.scan && recsDoc.scan.crypto;
+  if (cx && Number.isFinite(cx.universe)) {
+    addMsg(`Crypto scan (speculative, momentum only) of ${num(cx.universe)} coins Robinhood US lists as tradable` +
+      (cx.sourceName ? ` (${cx.sourceName})` : "") +
+      `: ${num(cx.priced)} priced on Coinbase, ${num(cx.skipped)} skipped (stablecoins or wrapped duplicates), ${num(cx.unpriced)} with no usable Coinbase USD history. ` +
+      `${num(cx.bullish)} bullish setups` +
+      (cx.nearBullishTotal != null ? `; ${num(cx.nearBullishTotal)} more are one point shy of bullish (the closest ${num(cx.nearBullishShown)} are in the watchlist as near bullish).` : "."), "ai", meta);
+  }
   if (crypto.length) {
-    const c = (v) => crypto.filter((r) => r.verdict === v).length;
-    addMsg(`Crypto (speculative, momentum only): ${c("Bullish setup")} bullish, ${c("Neutral")} neutral, ${c("Bearish setup")} bearish setups.`, "ai", meta);
+    const wl = crypto.filter((r) => !r.listReason || r.listReason === "watchlist");
+    const c = (arr, v) => arr.filter((r) => r.verdict === v).length;
+    addMsg(`Your ${wl.length} watchlist coins (speculative): ${c(wl, "Bullish setup")} bullish, ${c(wl, "Neutral")} neutral, ${c(wl, "Bearish setup")} bearish, ${c(wl, "Insufficient data")} insufficient data.`, "ai", meta);
   }
   chat.scrollTop = 0;
 }
@@ -984,13 +997,34 @@ async function getJson(url) {
   return r.json();
 }
 
+function listedCoins() {
+  const recs = cryptoRecs();
+  if (recs.length) return recs.map((r) => ({ sym: r.symbol, name: r.name, product: r.coinbaseProduct || r.symbol, gecko: (COINS.find((c) => c.sym === r.symbol) || {}).gecko }));
+  return COINS.map((c) => ({ sym: c.sym, name: c.name, product: c.sym, gecko: c.gecko }));
+}
+
+async function mapPool(items, n, fn) {
+  const ret = [];
+  let i = 0;
+  async function worker() {
+    while (i < items.length) {
+      const k = i++;
+      ret[k] = await fn(items[k]);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker));
+  return ret;
+}
+
 async function loadCryptoQuotes() {
   if (cryptoInflight) return cryptoInflight;
   const run = (async () => {
+    const coins = listedCoins();
     const next = {};
-    await Promise.all(COINS.map(async (c) => {
+    await mapPool(coins, 6, async (c) => {
       try {
-        const stats = await getJson(`${CB_API}/products/${encodeURIComponent(c.sym)}-USD/stats`);
+        const prod = c.product || c.sym;
+        const stats = await getJson(`${CB_API}/products/${encodeURIComponent(prod)}-USD/stats`);
         const last = Number(stats && stats.last);
         const open = Number(stats && stats.open);
         if (!Number.isFinite(last) || last <= 0) throw new Error("bad stats");
@@ -999,20 +1033,21 @@ async function loadCryptoQuotes() {
       } catch {
         next[c.sym] = { error: true };
       }
-    }));
+    });
     const end = Math.floor(Date.now() / 1000);
     const start = end - 24 * 3600;
-    await Promise.all(COINS.map(async (c) => {
-      if (next[c.sym].error) return;
+    await mapPool(coins, 6, async (c) => {
+      if (!next[c.sym] || next[c.sym].error) return;
       try {
-        const candles = await getJson(`${CB_API}/products/${encodeURIComponent(c.sym)}-USD/candles?granularity=3600&start=${start}&end=${end}`);
+        const prod = c.product || c.sym;
+        const candles = await getJson(`${CB_API}/products/${encodeURIComponent(prod)}-USD/candles?granularity=3600&start=${start}&end=${end}`);
         if (Array.isArray(candles) && candles.length >= 2) {
           const pts = candles.slice().sort((a, b) => a[0] - b[0]).map((x) => Number(x[4])).filter(Number.isFinite);
           if (pts.length >= 2) next[c.sym].spark = pts;
         }
       } catch { /* price still stands without a spark */ }
-    }));
-    const missing = COINS.filter((c) => next[c.sym] && next[c.sym].error);
+    });
+    const missing = coins.filter((c) => next[c.sym] && next[c.sym].error && c.gecko);
     if (missing.length) {
       try {
         const ids = missing.map((c) => c.gecko).join(",");
@@ -1034,82 +1069,56 @@ async function loadCryptoQuotes() {
   return cryptoInflight;
 }
 
+const cryptoRecs = () => (recsDoc && Array.isArray(recsDoc.recs) ? recsDoc.recs.filter((r) => r.assetClass === "crypto") : []);
+
 function renderCryptoRows(filter = "") {
   const q = (filter == null ? $("search").value : filter).trim().toLowerCase();
-  const list = COINS.filter((c) => !q || c.sym.toLowerCase().includes(q) || c.name.toLowerCase().includes(q));
   const box = $("rows");
   box.replaceChildren();
-  if (!list.length) {
-    const e = document.createElement("div");
-    e.className = "empty";
-    e.textContent = "No coins match your search.";
-    box.appendChild(e);
-    return;
-  }
-  const loaded = !!cryptoQuotes.at;
-  if (!loaded) {
-    const e = document.createElement("div");
-    e.className = "empty";
-    e.textContent = "Loading live prices…";
-    box.appendChild(e);
-    return;
-  }
-  list.forEach((c) => {
-    const qte = cryptoQuotes[c.sym] || { error: true };
-    const ok = !qte.error && Number.isFinite(qte.price);
-    const up = ok && qte.chg != null ? qte.chg >= 0 : null;
-    const row = document.createElement("div");
-    row.className = "row";
-    const main = document.createElement("div");
-    main.className = "row-main";
-    const sym = document.createElement("div");
-    sym.className = "sym";
-    const ico = document.createElement("span");
-    ico.className = "ico";
-    ico.textContent = c.sym.slice(0, 2);
-    const ident = document.createElement("div");
-    const b = document.createElement("b");
-    b.textContent = c.sym;
-    const sm = document.createElement("small");
-    sm.textContent = c.name;
-    ident.append(b, sm);
-    sym.append(ico, ident);
-    const price = document.createElement("div");
-    price.className = "price";
+  if (recsState === "loading") return unavailableBox(box, "Loading recommendations…");
+  const all = cryptoRecs();
+  if (recsState === "error" || !all.length) return unavailableBox(box, "Recommendations unavailable. The value engine hasn't published a run yet or it couldn't be loaded.");
+  const list = all.filter((r) => !q || r.symbol.toLowerCase().includes(q) || String(r.name || "").toLowerCase().includes(q));
+  if (!list.length) return unavailableBox(box, "No coins match your search.");
+  const heads = { watchlist: "Your watchlist", "scan bullish": "Found by the scan: Bullish", "scan near bullish": "Found by the scan: near bullish" };
+  const sectioned = !q && list.some((r) => r.listReason && r.listReason !== "watchlist");
+  let lastReason = null;
+  list.forEach((r) => {
+    if (sectioned && r.listReason !== lastReason) {
+      lastReason = r.listReason;
+      if (heads[lastReason]) box.appendChild(el("div", "rows-head", heads[lastReason]));
+    }
+    const qte = cryptoQuotes[r.symbol];
+    const live = qte && !qte.error && Number.isFinite(qte.price);
+    const priceN = live ? qte.price : r.price;
+    const chg = live && qte.chg != null && Number.isFinite(qte.chg) ? qte.chg : r.change24h;
+    const ok = Number.isFinite(priceN);
+    const up = ok && chg != null ? chg >= 0 : null;
+    const row = el("div", "row rec-row");
+    row.dataset.detailRow = r.symbol;
+    const main = el("div", "row-main");
+    const sym = el("div", "sym");
+    sym.append(el("span", "ico", r.symbol.slice(0, 2)));
+    const ident = el("div");
+    ident.append(el("b", null, r.symbol), el("small", null, r.name || ""));
+    sym.append(ident);
+    const price = el("div", "price");
     if (ok) {
-      price.append(document.createTextNode(moneyCrypto(qte.price)));
-      if (qte.chg != null && Number.isFinite(qte.chg)) {
-        const ch = document.createElement("small");
-        ch.className = up ? "up" : "down";
-        ch.textContent = `${up ? "▲" : "▼"} ${Math.abs(qte.chg).toFixed(1)}%`;
-        price.append(ch);
-      }
+      price.append(document.createTextNode(moneyCrypto(priceN)));
+      if (chg != null && Number.isFinite(chg)) price.append(el("small", up ? "up" : "down", `${up ? "▲" : "▼"} ${Math.abs(chg).toFixed(1)}%`));
     } else {
-      price.append(document.createTextNode("—"));
-      const ch = document.createElement("small");
-      ch.className = "unavail";
-      ch.textContent = "Price unavailable";
-      price.append(ch);
+      price.append(document.createTextNode("—"), el("small", "unavail", "Price unavailable"));
     }
-    const spark = document.createElement("div");
-    if (ok && qte.spark && qte.spark.length >= 2) {
-      spark.innerHTML = sparkSvg(qte.spark, up !== false);
-    }
+    const spark = el("div");
+    const sparkPts = (live && qte.spark && qte.spark.length >= 2) ? qte.spark : (Array.isArray(r.sparkline) && r.sparkline.length >= 2 ? r.sparkline : null);
+    if (sparkPts) spark.innerHTML = sparkSvg(sparkPts, up !== false);
     main.append(sym, price, spark);
-    const actions = document.createElement("div");
-    actions.className = "row-actions";
-    const buy = document.createElement("button");
-    buy.className = "buy"; buy.type = "button"; buy.dataset.act = "buy"; buy.dataset.sym = c.sym; buy.dataset.asset = "crypto"; buy.textContent = "Buy";
-    const sell = document.createElement("button");
-    sell.className = "sell"; sell.type = "button"; sell.dataset.act = "sell"; sell.dataset.sym = c.sym; sell.dataset.asset = "crypto"; sell.textContent = "Sell";
-    const rec = recFor(c.sym);
-    actions.append(buy, sell, recBadge(rec, c.sym));
+    const actions = el("div", "row-actions");
+    const buy = el("button", "buy", "Buy"); buy.type = "button"; buy.dataset.act = "buy"; buy.dataset.sym = r.symbol; buy.dataset.asset = "crypto";
+    const sell = el("button", "sell", "Sell"); sell.type = "button"; sell.dataset.act = "sell"; sell.dataset.sym = r.symbol; sell.dataset.asset = "crypto";
+    actions.append(buy, sell, recBadge(r, r.symbol));
     row.append(main, actions);
-    if (rec) {
-      row.classList.add("rec-row");
-      row.dataset.detailRow = c.sym;
-      if (openDetail.has(c.sym)) { row.classList.add("open"); row.append(recDetail(rec)); }
-    }
+    if (openDetail.has(r.symbol)) { row.classList.add("open"); row.append(recDetail(r)); }
     box.appendChild(row);
   });
 }
@@ -1138,7 +1147,9 @@ function setWatchTab(tab) {
 function syncWatchNote() {
   const when = recsState === "ok" && recsDoc.generatedAt ? etShort(recsDoc.generatedAt) : "";
   $("watch-note").textContent = watchTab === "crypto"
-    ? "Live indicative USD prices from Coinbase (CoinGecko fallback), not Robinhood's order price. Setups are speculative momentum reads" + (when ? `, engine run ${when}.` : ".")
+    ? "Live indicative USD prices from Coinbase (CoinGecko fallback for a few names), not Robinhood's order price. Setups are speculative momentum reads" +
+      (recsDoc && recsDoc.scan && recsDoc.scan.crypto && Number.isFinite(recsDoc.scan.crypto.universe) ? ` · scanned ${recsDoc.scan.crypto.universe.toLocaleString("en-US")} Robinhood US coins` : "") +
+      (when ? ` · engine run ${when}.` : ".")
     : recsState === "ok"
       ? `Value-engine calls from SEC filings and daily closes · run ${when}` + (recsDoc.scan && Number.isFinite(recsDoc.scan.universe) ? ` · scanned ${recsDoc.scan.universe.toLocaleString("en-US")} stocks` : "") + `. Prices are the last close, not live. Tap a call for the reasoning.`
       : recsState === "loading" ? "Loading value-engine calls…" : "Recommendations unavailable.";
