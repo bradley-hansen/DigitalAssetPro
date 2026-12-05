@@ -19,7 +19,7 @@
       <div id="config-banner" class="alert warn" hidden>Sign-in isn't configured yet. Paste your Firebase web-app config into <code>firebase-config.js</code> (see the README).</div>
       <div id="form-error" class="alert error" role="alert" hidden></div>
       <div id="form-info" class="alert info" role="status" hidden></div>
-      <form id="auth-form" data-mode="signin" method="post" action="#" autocomplete="on" novalidate>
+      <form id="auth-form" data-mode="signin" autocomplete="on" novalidate>
         <div class="field"><label for="email">Email</label><input id="email" name="email" type="email" autocomplete="username" inputmode="email" autocapitalize="none" autocorrect="off" spellcheck="false" required /></div>
         <div class="field"><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" required /></div>
         <button id="submit-btn" class="btn-primary" type="submit">Sign in</button>
@@ -36,6 +36,19 @@
     </section>
     <p class="fine">DigitalAssetPro.io · Sample data only — no live brokerage is connected.</p>
   </main>
-  <script type="module" src="auth-pages.js?v=4"></script>
+  <script>
+  // Safety net (classic script, runs even if the module fails to load):
+  // never submit credentials natively, and always show failures in the message box.
+  (function () {
+    var box = function () { return document.getElementById("form-error"); };
+    var say = function (m) { var b = box(); if (b) { b.textContent = m; b.hidden = false; } };
+    document.getElementById("auth-form").addEventListener("submit", function (e) { e.preventDefault(); });
+    window.addEventListener("error", function (e) { say("Sign-in error: " + (e.message || "script failed to load") + ". Reload the page and try again."); });
+    window.addEventListener("unhandledrejection", function (e) { var r = e.reason || {}; say("Sign-in error: " + (r.code || r.message || "unexpected problem") + ". Reload the page and try again."); });
+    window.__authModuleFailed = function () { say("Couldn't load the sign-in code (network or cache problem). Reload the page; if it persists, clear this site's data."); };
+    window.addEventListener("load", function () { setTimeout(function () { if (!window.__authReady) window.__authModuleFailed(); }, 6000); });
+  })();
+  </script>
+  <script type="module" src="auth-pages.js?v=5" onerror="window.__authModuleFailed()"></script>
 </body>
 </html>

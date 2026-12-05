@@ -91,7 +91,9 @@ $m("mfa-verify").addEventListener("click", async () => {
 
 function handleAuthError(err) {
   if (err && err.code === "auth/multi-factor-auth-required") return startMfa(err);
-  show(errorBox, friendlyError(err));
+  let msg = friendlyError(err);
+  if (msg.startsWith("Something went wrong")) msg += ` (${(err && (err.code || err.message)) || "unknown"})`;
+  show(errorBox, msg);
 }
 
 if (!isConfigured) {
@@ -167,3 +169,6 @@ if (forgot) {
     show(infoBox, "If an account exists for that email, a reset link is on its way.");
   });
 }
+
+// Tell the page the sign-in script loaded and attached its handlers.
+window.__authReady = true;
