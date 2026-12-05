@@ -132,11 +132,19 @@ export function deviceLabel() {
   return "Passkey";
 }
 
+// Only one WebAuthn request may be pending; cancel the background autofill one before a new request.
+let pendingConditional = null;
+export function abortPendingPasskey() {
+  if (pendingConditional) { try { pendingConditional.abort(); } catch (_) {} pendingConditional = null; }
+}
+const settle = () => new Promise((r) => setTimeout(r, 50));
+
 // Add a passkey to the signed-in account. Resolves the /verify response data.
 export async function addPasskey(user, label) {
   const o = await mfaApi(user, "/mfa/passkey/register/options");
   if (!o.ok) throw Object.assign(new Error(o.data.error), { code: o.data.error });
   const opt = o.data;
+  abortPendingPasskey(); await settle();
   const cred = await navigator.credentials.create({
     publicKey: {
       challenge: b64uToBuf(opt.challenge), rp: opt.rp,
@@ -155,6 +163,7 @@ export async function addPasskey(user, label) {
 export async function passkeySecondFactor(user) {
   const o = await mfaApi(user, "/mfa/passkey/auth/options");
   if (!o.ok) throw Object.assign(new Error(o.data.error), { code: o.data.error });
+  abortPendingPasskey(); await settle();
   const cred = await navigator.credentials.get({ publicKey: getOptions(o.data) });
   const v = await mfaApi(user, "/mfa/passkey/auth/verify", { credential: credToJSON(cred) });
   if (!v.ok) throw Object.assign(new Error(v.data.error), { code: v.data.error });
@@ -169,7 +178,12 @@ export async function passkeyLogin({ conditional = false, signal } = {}) {
   } catch (_) { throw Object.assign(new Error("network"), { code: "network" }); }
   const opt = await r.json().catch(() => ({}));
   if (!r.ok) throw Object.assign(new Error(opt.error), { code: opt.error });
-  const req = { publicKey: getOptions(opt), signal };
+  if (conditional) {
+    abortPendingPasskey();
+    pendingConditional = new AbortController();
+    if (signal) signal.addEventListener("abort", () => abortPendingPasskey());
+  } else { abortPendingPasskey(); await settle(); }
+  const req = { publicKey: getOptions(opt), signal: conditional ? pendingConditional.signal : signal };
   if (conditional) req.mediation = "conditional";
   const cred = await navigator.credentials.get(req);
   let v;
