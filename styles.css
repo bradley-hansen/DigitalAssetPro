@@ -531,3 +531,26 @@ body.cm-lock{overflow:hidden}
   .cm-chart{height:210px}
   .cm-price b{font-size:1.65rem}
 }
+
+/* Wallet (hot wallet) account toggle + detail sheet */
+.acct-seg{margin:10px 0 2px;max-width:280px}
+.acct-seg button{padding:6px 0;font-size:.8rem}
+.wd-chips{margin:0 0 6px;display:inline-flex}
+.wd-chips button[disabled]{opacity:.5}
+.wd-nets{margin-top:6px}
+.wd-nets li{align-items:center}
+.wd-nets li.on{background:rgba(56,189,248,.06)}
+.wd-nets .net{font-weight:600}
+.wd-nets .na{color:var(--muted);font-weight:400;font-size:.78rem}
+.wd-nets .r{text-align:right;display:flex;flex-direction:column;align-items:flex-end}
+.wd-nets .r small{color:var(--muted)}
+.wd-contracts{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+.wd-contracts li{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:.8rem;flex-wrap:wrap}
+.wd-contracts .k{color:var(--muted);min-width:64px}
+.wd-contracts code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--text);font-size:.8rem}
+.wd-contracts .acts{display:flex;gap:6px;align-items:center;margin-left:auto}
+.wd-contracts button,.wd-contracts a{border:1px solid var(--line);background:var(--bg2);color:var(--cyan);border-radius:7px;padding:4px 8px;font-size:.74rem;font-weight:600;text-decoration:none;line-height:1.2}
+.wd-amt{display:block;color:var(--muted);font-size:.75rem;margin:2px 0 4px}
+#wd-amount{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg2);color:var(--text);font-size:1rem}
+.wd-msg{margin:10px 0 0;color:var(--green)}
+.wd-msg.err{color:var(--red)}

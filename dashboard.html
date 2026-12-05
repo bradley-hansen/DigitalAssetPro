@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=32" />
+  <link rel="stylesheet" href="styles.css?v=33" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -51,9 +51,13 @@
                 </svg>
               </button>
             </div>
+            <div class="seg acct-seg" id="acct-tabs" role="group" aria-label="Account">
+              <button type="button" data-acct="rh" class="on" aria-pressed="true">Robinhood MCP</button>
+              <button type="button" data-acct="wallet" aria-pressed="false">Wallet</button>
+            </div>
             <div class="amount" id="balance">—</div>
             <div id="balance-status" class="muted">Loading…</div>
-            <div class="avail">Buying power<div id="available">—</div></div>
+            <div class="avail"><span id="avail-label">Buying power</span><div id="available">—</div></div>
             <ul id="holdings" class="holdings" hidden></ul>
             <div class="bal-updated-row">
               <div id="balance-updated" class="muted"></div>
@@ -228,7 +232,38 @@
     </div>
   </div>
 
+  <div class="cm-backdrop" id="wd" hidden>
+    <div class="cm-dialog" role="dialog" aria-modal="true" aria-labelledby="wd-title">
+      <div class="cm-head">
+        <div class="sym"><span class="ico" id="wd-ico"></span><div><b id="wd-title">Wallet</b><small id="wd-sub"></small></div></div>
+        <button type="button" id="wd-close" class="trade-close" aria-label="Close wallet detail">×</button>
+      </div>
+      <div class="cm-price"><b id="wd-total">—</b><span id="wd-gain"></span></div>
+      <div class="chart-ranges wd-chips" id="wd-chips" role="group" aria-label="Networks"></div>
+      <ul class="holdings wd-nets" id="wd-nets"></ul>
+      <div class="cm-pos">
+        <h4>Contract address</h4>
+        <ul class="wd-contracts" id="wd-contracts"></ul>
+      </div>
+      <div class="cm-pos" id="wd-trade" hidden>
+        <h4 id="wd-trade-title">Trade</h4>
+        <label class="wd-amt" for="wd-amount">Amount (USD)</label>
+        <input id="wd-amount" type="number" inputmode="decimal" min="1" step="0.01" placeholder="10.00" />
+        <p class="muted small" id="wd-caps"></p>
+        <div class="cm-actions">
+          <button type="button" class="buy" id="wd-buy">Buy</button>
+          <button type="button" class="sell" id="wd-sell">Sell</button>
+        </div>
+        <p class="small wd-msg" id="wd-msg" role="status" hidden></p>
+      </div>
+      <div class="cm-pos" id="wd-orders-box" hidden>
+        <h4>Wallet orders</h4>
+        <ul class="orders" id="wd-orders"></ul>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast" role="status" hidden></div>
-  <script type="module" src="dashboard.js?v=32"></script>
+  <script type="module" src="dashboard.js?v=33"></script>
 </body>
 </html>

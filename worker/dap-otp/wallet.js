@@ -1,0 +1,717 @@
+// Hot wallet (separate from Robinhood) for DigitalAssetPro: BNB<->BABYDOGE on BSC (PancakeSwap V2) and
+// ETH<->SHIB / ETH<->PEPE on Ethereum (Uniswap V2). One EVM address/key covers both chains.
+//
+// The private key is the Worker secret HOT_WALLET_PK, added by Bradley in the Cloudflare dashboard.
+// Nothing here ever returns, logs, or stores the key. The public 0x address is a non-secret KV config value
+// set by the bot (POST /bot/wallet/config). Every swap waits for Bradley's yes in the Grok Bot chat; only the
+// bot route POST /bot/wallet/execute signs and broadcasts, and only to allowlisted contracts:
+//   router.swapExactETHForTokensSupportingFeeOnTransferTokens / swapExactTokensForETHSupportingFeeOnTransferTokens
+//   (path [wrapped native, token] or [token, wrapped native], recipient = the wallet itself)
+//   token.approve(router, amount)
+// No transfers to any other address are ever built.
+//
+// Owner (Firebase + 2FA, same gate as /orders):
+//   GET  /wallet                    setup state, balances per network, USD prices, caps
+//   GET  /wallet/orders             recent wallet orders
+//   POST /wallet/orders             {symbol: BABYDOGE|SHIB|PEPE, side: buy|sell, amountType: dollars|coins, amount}
+//   POST /wallet/orders/:id/cancel  only while awaiting_approval
+// Bot (Bearer DAP_SYNC_TOKEN):
+//   GET  /bot/wallet                same as GET /wallet
+//   POST /bot/wallet/config         {address?, maxTradeUsd?, maxDailyUsd?, slippagePct?, gasReserveBnb?, gasReserveEth?, costBasisUsd?}
+//   GET  /bot/wallet/orders?status=
+//   POST /bot/wallet/orders         same body as the dashboard (source "bot", no webhook)
+//   GET  /bot/wallet/precheck?orderId=   fresh quote + cap/balance/gas checks, sends nothing
+//   POST /bot/wallet/execute        {orderId, confirm:"approved_in_chat"}  idempotent; continues a pending approve
+//   POST /bot/wallet/orders/:id/status  {status: declined|canceled, message?}
+//   POST /bot/wallet/orders/:id/check   re-reads receipts for submitted txs
+import { Transaction, Interface, getAddress, computeAddress, SigningKey, secp256k1 } from "./ethers-lite.js";
+import { postSignedWebhook } from "./orders.js";
+
+// Small precompute window: keeps the first signature in a fresh isolate to a few ms of CPU.
+try { secp256k1.ProjectivePoint.BASE._setWindowSize(2); } catch { /* keep default */ }
+
+export const CHAINS = {
+  bsc: { id: 56, label: "BSC", native: "BNB", rpcs: ["https://bsc-dataseed.bnbchain.org", "https://bsc-rpc.publicnode.com", "https://bsc-dataseed1.defibit.io"],
+    // PancakeSwap V2 Router (https://developer.pancakeswap.finance/contracts/v2/addresses); WETH() = WBNB
+    router: "0x10ED43C718714eb63d5aA57B78B54704E256024E", wrapped: "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c",
+    txType: 0, explorer: "https://bscscan.com/tx/", gasUnits: { buy: 220000, approve: 60000, sell: 230000 } },
+  eth: { id: 1, label: "ETH", native: "ETH", rpcs: ["https://ethereum-rpc.publicnode.com", "https://eth.llamarpc.com", "https://cloudflare-eth.com"],
+    // Uniswap V2 Router02 (https://docs.uniswap.org/contracts/v2/reference/smart-contracts/v2-deployments); WETH() = WETH9
+    router: "0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D", wrapped: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+    txType: 2, explorer: "https://etherscan.io/tx/", gasUnits: { buy: 170000, approve: 55000, sell: 190000 } },
+  base: { id: 8453, label: "BASE", native: "ETH", rpcs: ["https://mainnet.base.org", "https://base-rpc.publicnode.com"], readOnly: true },
+};
+
+// Contract addresses: official BabyDoge directory (babydoge.com/transparency) and CoinGecko detail_platforms.
+export const TOKENS = {
+  BABYDOGE: { name: "Baby Doge", title: "Baby Doge Wallet", decimals: 9, trade: "bsc", gecko: "baby-doge-coin",
+    addrs: { bsc: "0xc748673057861a797275CD8A068AbB95A902e8de", eth: "0xAC57De9C1A09FeC648E93EB98875B212DB0d460B", base: "0x58ecEF26335Af7b04A998105a6603B0Dc475aF33" },
+    solana: "7dUKUopcNWW6CcU4eRxCHh1uiMh32zDrmGf6ufqhxann",
+    networks: [["bsc", "BSC (BEP-20)"], ["eth", "ETH (ERC-20)"], ["base", "BASE"], ["solana", "SOLANA (SPL)"]] },
+  SHIB: { name: "Shiba Inu", title: "Shiba Inu Wallet", decimals: 18, trade: "eth", gecko: "shiba-inu",
+    addrs: { eth: "0x95aD61b0a150d79219dCF64E1E6Cc01f0B64C4cE" }, networks: [["eth", "ETH (ERC-20)"]] },
+  PEPE: { name: "Pepe", title: "Pepe Wallet", decimals: 18, trade: "eth", gecko: "pepe",
+    addrs: { eth: "0x6982508145454Ce325dDbE47a25d4ec3d2311933" }, networks: [["eth", "ETH (ERC-20)"]] },
+};
+const NATIVE_GECKO = { BNB: "binancecoin", ETH: "ethereum" };
+export const TOKEN_EXPLORERS = { bsc: ["BscScan", "https://bscscan.com/token/"], eth: ["Etherscan", "https://etherscan.io/token/"], base: ["BaseScan", "https://basescan.org/token/"], solana: ["Solscan", "https://solscan.io/token/"] };
+
+export const DEFAULT_CONFIG = { address: null, maxTradeUsd: 25, maxDailyUsd: 50, slippagePct: 3, gasReserveBnb: 0.002, gasReserveEth: 0.002, costBasisUsd: {} };
+const HARD = { maxTradeUsd: 100, maxDailyUsd: 250, slippagePct: 15 };   // config ceilings
+const CFG_KEY = "wallet:config", LIST_KEY = "wallet:orders", POS_KEY = "wallet:positions";
+const ACTIVE = ["executing", "approving", "submitted"];
+const SPENT = ["executing", "approving", "submitted", "confirmed"];
+
+export const routerIface = new Interface([
+  "function swapExactETHForTokensSupportingFeeOnTransferTokens(uint256 amountOutMin, address[] path, address to, uint256 deadline) payable",
+  "function swapExactTokensForETHSupportingFeeOnTransferTokens(uint256 amountIn, uint256 amountOutMin, address[] path, address to, uint256 deadline)",
+  "function getAmountsOut(uint256 amountIn, address[] path) view returns (uint256[] amounts)",
+]);
+export const erc20Iface = new Interface([
+  "function balanceOf(address) view returns (uint256)",
+  "function allowance(address owner, address spender) view returns (uint256)",
+  "function approve(address spender, uint256 amount) returns (bool)",
+  "event Transfer(address indexed from, address indexed to, uint256 value)",
+]);
+const wethIface = new Interface(["event Withdrawal(address indexed src, uint256 wad)"]);
+const TRANSFER_TOPIC = erc20Iface.getEvent("Transfer").topicHash;
+const WITHDRAWAL_TOPIC = wethIface.getEvent("Withdrawal").topicHash;
+
+const lc = (a) => String(a || "").toLowerCase();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const toUnits = (big, dec) => Number(big) / 10 ** dec;          // display only
+function fromAmount(x, dec) {                                       // number -> bigint base units (floor)
+  const s = Number(x).toFixed(Math.min(dec, 18));
+  const [i, f = ""] = s.split(".");
+  return BigInt(i) * 10n ** BigInt(dec) + BigInt((f + "0".repeat(dec)).slice(0, dec) || "0");
+}
+function etDate(d = new Date()) {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" }).format(d);
+}
+function newId() {
+  const a = new Uint8Array(6); crypto.getRandomValues(a);
+  return "wo_" + Date.now().toString(36) + [...a].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+const round = (n, dp) => { const f = 10 ** dp; return Math.round(n * f) / f; };
+
+/* ------------------------------ key handling ------------------------------ */
+// Returns the signer address for env.HOT_WALLET_PK, or null. Never exposes the key.
+export function keyAddress(env) {
+  const raw = String(env.HOT_WALLET_PK || "").trim();
+  if (!raw) return null;
+  const hex = raw.startsWith("0x") ? raw : "0x" + raw;
+  if (!/^0x[0-9a-fA-F]{64}$/.test(hex)) return "invalid";
+  try { return computeAddress(new SigningKey(hex).publicKey); } catch { return "invalid"; }
+}
+function signingKey(env) {
+  const raw = String(env.HOT_WALLET_PK || "").trim();
+  return new SigningKey(raw.startsWith("0x") ? raw : "0x" + raw);
+}
+
+/* ------------------------------ JSON-RPC ------------------------------ */
+let rpcSeq = 1;
+export async function rpc(chainKey, method, params) {
+  const ch = CHAINS[chainKey];
+  let lastErr;
+  for (const url of ch.rpcs) {
+    try {
+      const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: rpcSeq++, method, params }) });
+      if (!r.ok) { lastErr = new Error("rpc_http_" + r.status); continue; }
+      const d = await r.json();
+      if (d.error) {
+        const e = new Error("rpc_error: " + String(d.error.message || "").slice(0, 160)); e.rpc = true;
+        // Node-level errors (reverts, nonce, insufficient funds) are the same on every RPC: do not retry those.
+        if (method === "eth_sendRawTransaction" || method === "eth_estimateGas" || method === "eth_call") throw e;
+        lastErr = e; continue;
+      }
+      return d.result;
+    } catch (e) { if (e.rpc) throw e; lastErr = e; }
+  }
+  throw lastErr || new Error("rpc_failed");
+}
+const call = (chainKey, to, data) => rpc(chainKey, "eth_call", [{ to, data }, "latest"]);
+async function erc20Balance(chainKey, token, owner) {
+  const out = await call(chainKey, token, erc20Iface.encodeFunctionData("balanceOf", [owner]));
+  return BigInt(out && out !== "0x" ? out : 0);
+}
+async function nativeBalance(chainKey, owner) { return BigInt(await rpc(chainKey, "eth_getBalance", [owner, "latest"])); }
+async function amountsOut(chainKey, amountIn, path) {
+  const out = await call(chainKey, CHAINS[chainKey].router, routerIface.encodeFunctionData("getAmountsOut", [amountIn, path]));
+  const [amounts] = routerIface.decodeFunctionResult("getAmountsOut", out);
+  return BigInt(amounts[amounts.length - 1]);
+}
+async function gasPriceWei(chainKey) { return BigInt(await rpc(chainKey, "eth_gasPrice", [])); }
+
+/* ------------------------------ prices ------------------------------ */
+const memo = new Map();
+async function memoize(key, ttlMs, fn) {
+  const hit = memo.get(key);
+  if (hit && Date.now() - hit.at < ttlMs) return hit.v;
+  const v = await fn();
+  memo.set(key, { at: Date.now(), v });
+  return v;
+}
+async function nativeUsd(sym) {
+  return memoize("px:" + sym, 30000, async () => {
+    try {
+      const r = await fetch(`https://api.exchange.coinbase.com/products/${sym}-USD/ticker`, { headers: { Accept: "application/json", "User-Agent": "dap-otp-wallet/1.0" } });
+      if (r.ok) { const p = Number((await r.json()).price); if (p > 0) return p; }
+    } catch { /* fallback */ }
+    const id = NATIVE_GECKO[sym];
+    const r = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${id}&vs_currencies=usd`, { headers: { Accept: "application/json" } });
+    const p = r.ok ? Number(((await r.json())[id] || {}).usd) : NaN;
+    if (!(p > 0)) throw new Error("price_unavailable");
+    return p;
+  });
+}
+// Token USD price from the router itself (1,000,000 tokens -> wrapped native) times the native USD price.
+async function tokenUsd(sym) {
+  const t = TOKENS[sym], ch = CHAINS[t.trade];
+  return memoize("px:" + sym, 30000, async () => {
+    const n = await nativeUsd(ch.native);
+    try {
+      const unit = 10n ** BigInt(t.decimals) * 1000000n;
+      const out = await amountsOut(t.trade, unit, [t.addrs[t.trade], ch.wrapped]);
+      const p = toUnits(out, 18) / 1e6 * n;
+      if (p > 0) return p;
+    } catch { /* fallback */ }
+    const r = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${t.gecko}&vs_currencies=usd`, { headers: { Accept: "application/json" } });
+    const p = r.ok ? Number(((await r.json())[t.gecko] || {}).usd) : NaN;
+    if (!(p > 0)) throw new Error("price_unavailable");
+    return p;
+  });
+}
+
+/* ------------------------------ config / storage ------------------------------ */
+export async function loadConfig(env) {
+  let c = {};
+  try { c = JSON.parse((await env.OTP_KV.get(CFG_KEY)) || "{}") || {}; } catch { c = {}; }
+  return { ...DEFAULT_CONFIG, ...c, costBasisUsd: { ...(c.costBasisUsd || {}) } };
+}
+async function loadList(env) {
+  try { const l = JSON.parse((await env.OTP_KV.get(LIST_KEY)) || "[]"); return Array.isArray(l) ? l : []; } catch { return []; }
+}
+async function saveList(env, list) {
+  list.sort((a, b) => (b.createdAt < a.createdAt ? -1 : b.createdAt > a.createdAt ? 1 : 0));
+  await env.OTP_KV.put(LIST_KEY, JSON.stringify(list.slice(0, 200)));
+}
+async function saveOrder(env, order) {
+  const l = await loadList(env);
+  const i = l.findIndex((x) => x.id === order.id);
+  if (i >= 0) l[i] = order; else l.unshift(order);
+  await saveList(env, l);
+}
+async function loadPositions(env) {
+  try { return JSON.parse((await env.OTP_KV.get(POS_KEY)) || "{}") || {}; } catch { return {}; }
+}
+function spentToday(list) {
+  const today = etDate();
+  return round(list.filter((o) => SPENT.includes(o.status) && o.executedAt && etDate(new Date(o.executedAt)) === today)
+    .reduce((s, o) => s + (Number(o.usdEstimate) || 0), 0), 2);
+}
+function setStatus(o, status, message) {
+  const now = new Date().toISOString();
+  o.status = status; o.updatedAt = now;
+  if (message != null) o.message = String(message).replace(/[\u0000-\u001f]/g, " ").slice(0, 300);
+  o.history = [...(o.history || []), { status, at: now, ...(message ? { message: o.message } : {}) }].slice(-20);
+}
+function setupState(env, cfg) {
+  const k = keyAddress(env);
+  const st = { address: !!cfg.address, key: !!k && k !== "invalid", keyValid: k !== "invalid", match: null };
+  if (cfg.address && st.key) st.match = lc(k) === lc(cfg.address);
+  st.ready = st.address && st.key && st.match === true;
+  if (!st.address && !st.key) st.message = "Wallet not set up yet: add HOT_WALLET_PK in Cloudflare and send Grok Bot the wallet's 0x address.";
+  else if (!st.key) st.message = st.keyValid ? "Wallet not set up yet: the HOT_WALLET_PK secret is missing in Cloudflare." : "Wallet not set up: HOT_WALLET_PK is not a valid private key.";
+  else if (!st.address) st.message = "Wallet not set up yet: send Grok Bot the wallet's 0x address.";
+  else if (!st.match) st.message = "Wallet not set up: the saved address does not match the HOT_WALLET_PK key.";
+  return st;
+}
+
+/* ------------------------------ balances ------------------------------ */
+export async function walletView(env) {
+  const cfg = await loadConfig(env);
+  const setup = setupState(env, cfg);
+  const list = await loadList(env);
+  const spent = spentToday(list);
+  const caps = { maxTradeUsd: cfg.maxTradeUsd, maxDailyUsd: cfg.maxDailyUsd, spentTodayUsd: spent, remainingTodayUsd: round(Math.max(0, cfg.maxDailyUsd - spent), 2),
+    slippagePct: cfg.slippagePct, gasReserve: { BNB: cfg.gasReserveBnb, ETH: cfg.gasReserveEth } };
+  const base = { setup, caps, routers: { bsc: CHAINS.bsc.router, eth: CHAINS.eth.router } };
+  if (!cfg.address) return { ...base, address: null, totalUsd: null, natives: [], tokens: [] };
+  const addr = cfg.address;
+  return memoize("view:" + lc(addr) + ":" + spent, 15000, async () => {
+    const errors = [];
+    const safe = async (label, fn) => { try { return await fn(); } catch (e) { errors.push(label); return null; } };
+    const [bnbW, ethW, bnbPx, ethPx, ...rest] = await Promise.all([
+      safe("bsc", () => nativeBalance("bsc", addr)), safe("eth", () => nativeBalance("eth", addr)),
+      safe("price:BNB", () => nativeUsd("BNB")), safe("price:ETH", () => nativeUsd("ETH")),
+      ...Object.keys(TOKENS).map((s) => safe("price:" + s, () => tokenUsd(s))),
+    ]);
+    const tokPx = Object.fromEntries(Object.keys(TOKENS).map((s, i) => [s, rest[i]]));
+    const positions = await loadPositions(env);
+    const natives = [
+      { symbol: "BNB", name: "BNB", chain: "bsc", network: "BSC", contract: null, note: "Native coin, no contract", qty: bnbW == null ? null : toUnits(bnbW, 18), priceUsd: bnbPx },
+      { symbol: "ETH", name: "Ether", chain: "eth", network: "ETH", contract: null, note: "Native coin, no contract", qty: ethW == null ? null : toUnits(ethW, 18), priceUsd: ethPx },
+    ].map((n) => ({ ...n, value: n.qty != null && n.priceUsd ? round(n.qty * n.priceUsd, 2) : null }));
+    const tokens = [];
+    for (const [sym, t] of Object.entries(TOKENS)) {
+      const nets = await Promise.all(t.networks.map(async ([chain, label]) => {
+        if (chain === "solana") return { chain, label, address: t.solana, explorerName: TOKEN_EXPLORERS.solana[0], explorerUrl: TOKEN_EXPLORERS.solana[1] + t.solana, qty: 0, value: 0, supported: false, tradable: false, note: "Solana isn't supported by this EVM wallet" };
+        const w = await safe(chain + ":" + sym, () => erc20Balance(chain, t.addrs[chain], addr));
+        const qty = w == null ? null : toUnits(w, t.decimals);
+        return { chain, label, address: t.addrs[chain], explorerName: TOKEN_EXPLORERS[chain][0], explorerUrl: TOKEN_EXPLORERS[chain][1] + t.addrs[chain], qty, value: qty != null && tokPx[sym] ? round(qty * tokPx[sym], 2) : null, supported: true, tradable: chain === t.trade };
+      }));
+      const qty = nets.reduce((s, n) => s + (Number(n.qty) || 0), 0);
+      const value = tokPx[sym] ? round(qty * tokPx[sym], 2) : null;
+      // Cost basis: a bot override, else what this wallet's confirmed swaps paid, if the on-chain amount still matches.
+      let costBasis = null;
+      const override = cfg.costBasisUsd && Number(cfg.costBasisUsd[sym]);
+      const pos = positions[sym];
+      const tradeQty = Number((nets.find((n) => n.chain === t.trade) || {}).qty) || 0;
+      if (Number.isFinite(override) && override > 0) costBasis = override;
+      else if (pos && pos.coins > 0 && pos.costUsd > 0 && tradeQty > 0 && tradeQty <= pos.coins * 1.02 && tradeQty >= pos.coins * 0.98) costBasis = round(pos.costUsd * tradeQty / pos.coins, 2);
+      tokens.push({ symbol: sym, name: t.name, title: t.title, decimals: t.decimals, tradeChain: t.trade, priceUsd: tokPx[sym], qty, value, costBasis, assetClass: "crypto", networks: nets });
+    }
+    const parts = [...natives.map((n) => n.value), ...tokens.map((t) => t.value)];
+    const totalUsd = parts.every((v) => v == null) ? null : round(parts.reduce((s, v) => s + (Number(v) || 0), 0), 2);
+    return { address: getAddress(addr), asOf: new Date().toISOString(), totalUsd, natives, tokens, errors };
+  }).then((data) => ({ ...base, ...data }));
+}
+
+/* ------------------------------ quotes and checks ------------------------------ */
+export function validateWalletOrder(b, cfg) {
+  if (!b || typeof b !== "object") return { error: "bad_body" };
+  const symbol = String(b.symbol || "").trim().toUpperCase();
+  if (!TOKENS[symbol]) return { error: "invalid_symbol", allowed: Object.keys(TOKENS) };
+  const side = String(b.side || "").toLowerCase();
+  if (side !== "buy" && side !== "sell") return { error: "invalid_side" };
+  let amountType = String(b.amountType || "dollars").toLowerCase();
+  if (amountType === "shares") amountType = "coins";
+  if (amountType !== "dollars" && amountType !== "coins") return { error: "invalid_amount_type" };
+  const amount = Number(b.amount);
+  if (!Number.isFinite(amount) || amount <= 0) return { error: "invalid_amount" };
+  if (amountType === "dollars") {
+    if (amount < 1) return { error: "amount_too_small", min: 1 };
+    if (amount > cfg.maxTradeUsd) return { error: "exceeds_trade_cap", max: cfg.maxTradeUsd };
+    if (!/^\d+(\.\d{1,2})?$/.test(String(b.amount))) return { error: "invalid_amount" };
+  } else if (amount > 1e16) return { error: "amount_too_large" };
+  const note = b.note ? String(b.note).replace(/[\u0000-\u001f]/g, " ").slice(0, 280) : "";
+  return { order: { symbol, side, amountType, amount, chain: TOKENS[symbol].trade, note } };
+}
+
+// Fresh quote plus every money check. Never sends anything. Returns {ok, plan, checks, problems:[...]}.
+export async function planTrade(env, cfg, o, list, opts = {}) {
+  const t = TOKENS[o.symbol], ch = CHAINS[t.trade], addr = cfg.address;
+  const token = t.addrs[t.trade];
+  const [nPx, tPx, nBal, tBal, gp] = await Promise.all([nativeUsd(ch.native), tokenUsd(o.symbol), nativeBalance(t.trade, addr), erc20Balance(t.trade, token, addr), gasPriceWei(t.trade)]);
+  const problems = [];
+  let amountIn, usd, expectedOut, path, fn;
+  if (o.side === "buy") {
+    usd = o.amountType === "dollars" ? o.amount : o.amount * tPx;
+    amountIn = fromAmount(usd / nPx, 18);                      // native wei
+    path = [ch.wrapped, token];
+    fn = "swapExactETHForTokensSupportingFeeOnTransferTokens";
+  } else {
+    const coins = o.amountType === "coins" ? o.amount : o.amount / tPx;
+    amountIn = fromAmount(coins, t.decimals);
+    if (o.amountType === "dollars" && amountIn > tBal && amountIn - tBal <= amountIn / 100n) amountIn = tBal;   // "sell $X" rounding
+    usd = toUnits(amountIn, t.decimals) * tPx;
+    path = [token, ch.wrapped];
+    fn = "swapExactTokensForETHSupportingFeeOnTransferTokens";
+  }
+  usd = round(usd, 2);
+  if (amountIn <= 0n) problems.push({ error: "amount_too_small" });
+  if (usd > cfg.maxTradeUsd + 0.005) problems.push({ error: "exceeds_trade_cap", max: cfg.maxTradeUsd, usd });
+  const spent = spentToday(list.filter((x) => x.id !== o.id));
+  if (spent + usd > cfg.maxDailyUsd + 0.005) problems.push({ error: "exceeds_daily_cap", maxDailyUsd: cfg.maxDailyUsd, spentTodayUsd: spent, remainingTodayUsd: round(Math.max(0, cfg.maxDailyUsd - spent), 2) });
+  try { expectedOut = amountIn > 0n ? await amountsOut(t.trade, amountIn, path) : 0n; } catch { problems.push({ error: "no_liquidity_quote" }); expectedOut = 0n; }
+  const slip = BigInt(Math.round(Math.min(HARD.slippagePct, Math.max(0.1, cfg.slippagePct)) * 100));
+  const minOut = expectedOut * (10000n - slip) / 10000n;
+  // Gas estimate shown on the approval request (actual limits come from eth_estimateGas at execution).
+  let needApprove = false;
+  if (o.side === "sell") {
+    try { needApprove = BigInt(await call(t.trade, token, erc20Iface.encodeFunctionData("allowance", [addr, ch.router]))) < amountIn; } catch { needApprove = true; }
+  }
+  const units = o.side === "buy" ? ch.gasUnits.buy : ch.gasUnits.sell + (needApprove ? ch.gasUnits.approve : 0);
+  const priceWei = gp * 12n / 10n;
+  const gasWei = BigInt(units) * priceWei;
+  const reserve = fromAmount(t.trade === "bsc" ? cfg.gasReserveBnb : cfg.gasReserveEth, 18);
+  if (o.side === "buy") {
+    if (nBal < amountIn + gasWei + reserve) problems.push({ error: "insufficient_native", need: toUnits(amountIn + gasWei + reserve, 18), have: toUnits(nBal, 18), symbol: ch.native, note: "amount + gas + gas reserve" });
+  } else {
+    if (tBal < amountIn) problems.push({ error: "insufficient_token", need: toUnits(amountIn, t.decimals), have: toUnits(tBal, t.decimals), symbol: o.symbol });
+    if (nBal < gasWei) problems.push({ error: "insufficient_gas", need: toUnits(gasWei, 18), have: toUnits(nBal, 18), symbol: ch.native });
+  }
+  const outDec = o.side === "buy" ? t.decimals : 18;
+  const plan = {
+    chain: t.trade, router: ch.router, fn, path, amountIn: amountIn.toString(), expectedOut: expectedOut.toString(), minOut: minOut.toString(), needApprove,
+    usdEstimate: usd,
+    quote: { priceUsd: tPx, nativeUsd: nPx, nativeSymbol: ch.native, amountIn: toUnits(amountIn, o.side === "buy" ? 18 : t.decimals), amountInSymbol: o.side === "buy" ? ch.native : o.symbol,
+      expectedOut: toUnits(expectedOut, outDec), minOut: toUnits(minOut, outDec), outSymbol: o.side === "buy" ? o.symbol : ch.native, slippagePct: Number(slip) / 100, at: new Date().toISOString() },
+    gasEstimate: { units, gasPriceGwei: round(Number(priceWei) / 1e9, 4), native: toUnits(gasWei, 18), usd: round(toUnits(gasWei, 18) * nPx, 2), symbol: ch.native, includesApprove: needApprove },
+    balances: { native: toUnits(nBal, 18), token: toUnits(tBal, t.decimals) },
+  };
+  return { ok: problems.length === 0, plan, problems };
+}
+
+/* ------------------------------ allowlist + signing ------------------------------ */
+// Throws unless the tx is one of the three allowlisted shapes for this wallet. Called on every tx before signing.
+export function assertAllowed(chainKey, tx, wallet) {
+  const ch = CHAINS[chainKey];
+  if (!ch || ch.readOnly) throw new Error("chain_not_tradable");
+  if (Number(tx.chainId) !== ch.id) throw new Error("wrong_chain");
+  const to = lc(getAddress(tx.to));
+  const tradables = Object.entries(TOKENS).filter(([, t]) => t.trade === chainKey).map(([, t]) => lc(t.addrs[chainKey]));
+  const value = BigInt(tx.value || 0);
+  if (to === lc(ch.router)) {
+    const p = routerIface.parseTransaction({ data: tx.data, value });
+    if (!p) throw new Error("not_allowlisted");
+    const path = p.args.path.map(lc);
+    if (lc(p.args.to) !== lc(wallet)) throw new Error("recipient_not_wallet");
+    if (path.length !== 2) throw new Error("bad_path");
+    if (p.name === "swapExactETHForTokensSupportingFeeOnTransferTokens") {
+      if (path[0] !== lc(ch.wrapped) || !tradables.includes(path[1])) throw new Error("bad_path");
+      if (value <= 0n) throw new Error("bad_value");
+      return "buy";
+    }
+    if (p.name === "swapExactTokensForETHSupportingFeeOnTransferTokens") {
+      if (!tradables.includes(path[0]) || path[1] !== lc(ch.wrapped)) throw new Error("bad_path");
+      if (value !== 0n) throw new Error("bad_value");
+      return "sell";
+    }
+    throw new Error("not_allowlisted");
+  }
+  if (tradables.includes(to)) {
+    const p = erc20Iface.parseTransaction({ data: tx.data, value });
+    if (!p || p.name !== "approve") throw new Error("not_allowlisted");
+    if (lc(p.args.spender) !== lc(ch.router)) throw new Error("spender_not_router");
+    if (value !== 0n) throw new Error("bad_value");
+    return "approve";
+  }
+  throw new Error("not_allowlisted");
+}
+
+async function feeFields(chainKey) {
+  const ch = CHAINS[chainKey];
+  if (ch.txType === 0) {
+    let gp = await gasPriceWei(chainKey);
+    const floor = 50000000n;                      // 0.05 gwei
+    if (gp < floor) gp = floor;
+    return { type: 0, gasPrice: gp * 11n / 10n };
+  }
+  const blk = await rpc(chainKey, "eth_getBlockByNumber", ["latest", false]);
+  const baseFee = BigInt(blk.baseFeePerGas || 0);
+  let prio = 100000000n;                           // 0.1 gwei
+  try { prio = BigInt(await rpc(chainKey, "eth_maxPriorityFeePerGas", [])); } catch { /* default */ }
+  if (prio < 50000000n) prio = 50000000n;
+  return { type: 2, maxPriorityFeePerGas: prio, maxFeePerGas: baseFee * 2n + prio };
+}
+
+// Builds, allowlist-checks, signs, records, and broadcasts one tx. Returns the tx record.
+async function sendTx(env, chainKey, wallet, req, kind, order) {
+  const ch = CHAINS[chainKey];
+  const fees = await feeFields(chainKey);
+  const nonce = BigInt(await rpc(chainKey, "eth_getTransactionCount", [wallet, "pending"]));
+  let gas;
+  try {
+    gas = BigInt(await rpc(chainKey, "eth_estimateGas", [{ from: wallet, to: req.to, data: req.data, value: "0x" + BigInt(req.value || 0).toString(16) }]));
+  } catch (e) { const err = new Error("simulation_failed: " + String(e.message || e).slice(0, 140)); err.stage = kind; throw err; }
+  gas = gas * 13n / 10n;
+  if (gas > 600000n) throw new Error("gas_too_high");
+  const txReq = { ...fees, chainId: ch.id, nonce: Number(nonce), gasLimit: gas, to: req.to, data: req.data, value: BigInt(req.value || 0) };
+  const shape = assertAllowed(chainKey, txReq, wallet);
+  if ((kind === "approve") !== (shape === "approve")) throw new Error("not_allowlisted");
+  const tx = Transaction.from(txReq);
+  const key = signingKey(env);
+  tx.signature = key.sign(tx.unsignedHash);
+  if (lc(tx.from) !== lc(wallet)) throw new Error("key_address_mismatch");
+  const rec = { kind, chain: chainKey, hash: tx.hash, nonce: Number(nonce), gasLimit: gas.toString(), sentAt: new Date().toISOString(), status: "sent", explorer: ch.explorer + tx.hash };
+  // Record the hash before broadcasting, so a retry checks this tx instead of signing a second one.
+  order.txs = [...(order.txs || []), rec];
+  await saveOrder(env, order);
+  try { await rpc(chainKey, "eth_sendRawTransaction", [tx.serialized]); }
+  catch (e) {
+    const m = String(e.message || e);
+    if (!/already known|known transaction|nonce too low/i.test(m)) { rec.status = "rejected"; rec.error = m.slice(0, 200); await saveOrder(env, order); throw new Error("broadcast_failed: " + m.slice(0, 140)); }
+  }
+  return rec;
+}
+
+async function waitReceipt(env, chainKey, hash, maxMs) {
+  const step = Math.max(50, Number(env.WALLET_POLL_MS) || 2000);
+  const until = Date.now() + maxMs;
+  for (;;) {
+    const r = await rpc(chainKey, "eth_getTransactionReceipt", [hash]).catch(() => null);
+    if (r) return r;
+    if (Date.now() + step > until) return null;
+    await sleep(step);
+  }
+}
+
+function applyReceipt(o, rec, receipt, wallet) {
+  rec.status = BigInt(receipt.status) === 1n ? "confirmed" : "reverted";
+  rec.blockNumber = Number(BigInt(receipt.blockNumber));
+  rec.gasUsed = BigInt(receipt.gasUsed).toString();
+  if (rec.kind !== "swap" || rec.status !== "confirmed") return;
+  const t = TOKENS[o.symbol], ch = CHAINS[o.chain];
+  const logs = receipt.logs || [];
+  const pad = (a) => "0x" + lc(a).replace(/^0x/, "").padStart(64, "0");
+  if (o.side === "buy") {
+    const got = logs.filter((l) => lc(l.address) === lc(t.addrs[o.chain]) && l.topics && l.topics[0] === TRANSFER_TOPIC && lc(l.topics[2]) === pad(wallet))
+      .reduce((s, l) => s + BigInt(l.data), 0n);
+    o.filledQty = toUnits(got, t.decimals);
+  } else {
+    const got = logs.filter((l) => lc(l.address) === lc(ch.wrapped) && l.topics && l.topics[0] === WITHDRAWAL_TOPIC && lc(l.topics[1]) === pad(ch.router))
+      .reduce((s, l) => s + BigInt(l.data), 0n);
+    o.filledNative = toUnits(got, 18);
+  }
+}
+
+async function updatePosition(env, o) {
+  const pos = await loadPositions(env);
+  const p = pos[o.symbol] || { coins: 0, costUsd: 0 };
+  if (o.side === "buy" && o.filledQty > 0) { p.coins += o.filledQty; p.costUsd = round(p.costUsd + (Number(o.usdEstimate) || 0), 6); }
+  if (o.side === "sell" && p.coins > 0) {
+    const sold = Number(o.plan && o.plan.quote && o.plan.quote.amountIn) || 0;
+    const frac = Math.min(1, sold / p.coins);
+    p.costUsd = round(p.costUsd * (1 - frac), 6); p.coins = Math.max(0, p.coins - sold);
+  }
+  p.updatedAt = new Date().toISOString();
+  pos[o.symbol] = p;
+  await env.OTP_KV.put(POS_KEY, JSON.stringify(pos));
+}
+
+// Moves an order forward: send approve if needed, then the swap, then wait for receipts. Safe to call again.
+async function advance(env, cfg, o) {
+  const wallet = getAddress(cfg.address), chainKey = o.chain, ch = CHAINS[chainKey];
+  const plan = o.plan, t = TOKENS[o.symbol];
+  const approveWait = Number(env.WALLET_APPROVE_WAIT_MS) || 30000, swapWait = Number(env.WALLET_SWAP_WAIT_MS) || 20000;
+  let approve = (o.txs || []).find((x) => x.kind === "approve");
+  let swap = (o.txs || []).find((x) => x.kind === "swap");
+  if (o.side === "sell" && plan.needApprove && !swap) {
+    if (!approve) {
+      setStatus(o, "approving", "Approving the router to spend " + o.symbol);
+      await saveOrder(env, o);
+      approve = await sendTx(env, chainKey, wallet, { to: t.addrs[chainKey], data: erc20Iface.encodeFunctionData("approve", [ch.router, BigInt(plan.amountIn)]), value: 0n }, "approve", o);
+    }
+    if (approve.status === "sent") {
+      const r = await waitReceipt(env, chainKey, approve.hash, approveWait);
+      if (!r) { await saveOrder(env, o); return o; }       // still pending: call execute/check again
+      applyReceipt(o, approve, r, wallet);
+      if (approve.status !== "confirmed") { setStatus(o, "failed", "Approve transaction reverted"); await saveOrder(env, o); return o; }
+    }
+  }
+  if (!swap) {
+    const deadline = BigInt(Math.floor(Date.now() / 1000) + 600);
+    const data = o.side === "buy"
+      ? routerIface.encodeFunctionData(plan.fn, [BigInt(plan.minOut), plan.path, wallet, deadline])
+      : routerIface.encodeFunctionData(plan.fn, [BigInt(plan.amountIn), BigInt(plan.minOut), plan.path, wallet, deadline]);
+    swap = await sendTx(env, chainKey, wallet, { to: ch.router, data, value: o.side === "buy" ? BigInt(plan.amountIn) : 0n }, "swap", o);
+    setStatus(o, "submitted", "Swap sent: " + swap.hash);
+    await saveOrder(env, o);
+  }
+  if (swap.status === "sent") {
+    const r = await waitReceipt(env, chainKey, swap.hash, swapWait);
+    if (!r) { await saveOrder(env, o); return o; }
+    applyReceipt(o, swap, r, wallet);
+    if (swap.status === "confirmed") { setStatus(o, "confirmed", o.side === "buy" ? `Received ${o.filledQty} ${o.symbol}` : `Received ${o.filledNative} ${ch.native}`); await updatePosition(env, o); }
+    else setStatus(o, "failed", "Swap transaction reverted (price moved past slippage?)");
+    await saveOrder(env, o);
+  }
+  return o;
+}
+
+/* ------------------------------ routes ------------------------------ */
+export function createWallet({ json, rateLimit }) {
+  async function create(env, body, source, ctx, cors) {
+    const cfg = await loadConfig(env);
+    const setup = setupState(env, cfg);
+    if (!setup.ready) return json({ error: "wallet_not_set_up", setup }, 409, cors);
+    const v = validateWalletOrder(body, cfg);
+    if (v.error) return json(v, 400, cors);
+    const list = await loadList(env);
+    if (list.filter((o) => o.status === "awaiting_approval").length >= 10) return json({ error: "too_many_pending" }, 429, cors);
+    const now = new Date().toISOString();
+    const o = { id: newId(), venue: "hot_wallet", source, createdAt: now, updatedAt: now, assetClass: "crypto", orderType: "market", ...v.order, status: "awaiting_approval", history: [{ status: "awaiting_approval", at: now }], txs: [] };
+    let pr;
+    try { pr = await planTrade(env, cfg, o, list); } catch (e) { return json({ error: "quote_unavailable" }, 502, cors); }
+    if (!pr.ok) return json({ error: pr.problems[0].error, problems: pr.problems, quote: pr.plan.quote, gasEstimate: pr.plan.gasEstimate }, 400, cors);
+    o.usdEstimate = pr.plan.usdEstimate; o.quote = pr.plan.quote; o.gasEstimate = pr.plan.gasEstimate;
+    list.unshift(o);
+    await saveList(env, list);
+    if (source === "dashboard" && env.DAP_ORDER_WEBHOOK_URL) {
+      // Same signed order webhook and shape as Robinhood orders, plus venue/chain/gas fields.
+      const p = postSignedWebhook(env, {
+        event: "order.created", orderId: o.id, source, venue: "hot_wallet", chain: o.chain, assetClass: "crypto",
+        side: o.side, symbol: o.symbol, amount: o.amount, amountType: o.amountType,
+        amountUsd: o.usdEstimate, quantity: o.amountType === "coins" ? o.amount : null,
+        orderType: "market", limitPrice: null, rationale: o.note || "", runId: null, model: null, timeInForce: null,
+        quote: o.quote, gasEstimate: o.gasEstimate, status: o.status, createdAt: o.createdAt,
+      }).then(async (st) => { const l = await loadList(env); const x = l.find((y) => y.id === o.id); if (x) { x.webhook = { at: new Date().toISOString(), status: st }; await saveList(env, l); } return st; }).catch(() => 0);
+      if (ctx && ctx.waitUntil) ctx.waitUntil(p); else await p;
+    }
+    return json({ ok: true, order: o }, 201, cors);
+  }
+
+  async function listRoute(env, status, cors) {
+    let l = await loadList(env);
+    if (status) { const want = String(status).split(","); l = l.filter((o) => want.includes(o.status)); }
+    return json({ orders: l.slice(0, 50) }, 200, cors);
+  }
+
+  async function precheck(env, id, cors) {
+    const cfg = await loadConfig(env);
+    const setup = setupState(env, cfg);
+    if (!setup.ready) return json({ error: "wallet_not_set_up", setup }, 409, cors);
+    const list = await loadList(env);
+    const o = list.find((x) => x.id === id);
+    if (!o) return json({ error: "not_found" }, 404, cors);
+    const pr = await planTrade(env, cfg, o, list);
+    return json({ ok: pr.ok, order: o, problems: pr.problems, quote: pr.plan.quote, gasEstimate: pr.plan.gasEstimate, usdEstimate: pr.plan.usdEstimate, balances: pr.plan.balances, caps: { maxTradeUsd: cfg.maxTradeUsd, maxDailyUsd: cfg.maxDailyUsd, spentTodayUsd: spentToday(list) } }, 200, cors);
+  }
+
+  async function execute(env, body, cors) {
+    const id = String((body && body.orderId) || "");
+    if (!id) return json({ error: "missing_order_id" }, 400, cors);
+    if (body.confirm !== "approved_in_chat") return json({ error: "confirm_required", hint: "send confirm:\"approved_in_chat\" only after Bradley said yes" }, 400, cors);
+    const cfg = await loadConfig(env);
+    const setup = setupState(env, cfg);
+    if (!setup.ready) return json({ error: "wallet_not_set_up", setup }, 409, cors);
+    const list = await loadList(env);
+    const o = list.find((x) => x.id === id);
+    if (!o) return json({ error: "not_found" }, 404, cors);
+    if (o.status === "confirmed" || o.status === "failed") return json({ ok: o.status === "confirmed", idempotent: true, order: o }, 200, cors);
+    const lockKey = "wallet:exec:" + id;
+    if (ACTIVE.includes(o.status)) {
+      // Already executed once: never re-plan or re-sign a sent tx; just move it forward.
+      if (await env.OTP_KV.get(lockKey)) return json({ error: "in_progress", order: o }, 409, cors);
+      await env.OTP_KV.put(lockKey, "1", { expirationTtl: 90 });
+      try { const r = await advance(env, cfg, o); return json({ ok: true, idempotent: true, order: r }, 200, cors); }
+      catch (e) { setStatus(o, o.status, String(e.message || e).slice(0, 200)); await saveOrder(env, o); return json({ error: "execute_failed", message: o.message, order: o }, 502, cors); }
+      finally { await env.OTP_KV.delete(lockKey); }
+    }
+    if (o.status !== "awaiting_approval" && o.status !== "approved") return json({ error: "not_executable", status: o.status }, 409, cors);
+    if (await env.OTP_KV.get(lockKey)) return json({ error: "in_progress" }, 409, cors);
+    await env.OTP_KV.put(lockKey, "1", { expirationTtl: 90 });
+    try {
+      const pr = await planTrade(env, cfg, o, list);
+      if (!pr.ok) {
+        setStatus(o, "rejected", "Pre-check failed: " + pr.problems.map((p) => p.error).join(", "));
+        await saveOrder(env, o);
+        return json({ error: "precheck_failed", problems: pr.problems, order: o }, 400, cors);
+      }
+      o.plan = pr.plan; o.usdEstimate = pr.plan.usdEstimate; o.quote = pr.plan.quote; o.gasEstimate = pr.plan.gasEstimate;
+      o.executedAt = new Date().toISOString();
+      setStatus(o, "executing", "Approved in chat");
+      await saveOrder(env, o);
+      const r = await advance(env, cfg, o);
+      return json({ ok: true, order: r }, 200, cors);
+    } catch (e) {
+      const msg = String(e.message || e).slice(0, 200);
+      // Nothing broadcast yet -> failed. A sent tx stays active so /check can still settle it.
+      const sent = (o.txs || []).some((x) => x.status === "sent" || x.status === "confirmed");
+      if (!sent) setStatus(o, "failed", msg); else o.message = msg;
+      await saveOrder(env, o);
+      return json({ error: "execute_failed", message: msg, order: o }, 502, cors);
+    } finally { await env.OTP_KV.delete(lockKey); }
+  }
+
+  async function check(env, id, cors) {
+    const cfg = await loadConfig(env);
+    const list = await loadList(env);
+    const o = list.find((x) => x.id === id);
+    if (!o) return json({ error: "not_found" }, 404, cors);
+    if (!ACTIVE.includes(o.status) || !cfg.address) return json({ ok: true, order: o }, 200, cors);
+    const wallet = getAddress(cfg.address);
+    for (const rec of o.txs || []) {
+      if (rec.status !== "sent") continue;
+      const r = await rpc(rec.chain, "eth_getTransactionReceipt", [rec.hash]).catch(() => null);
+      if (r) applyReceipt(o, rec, r, wallet);
+    }
+    const swap = (o.txs || []).find((x) => x.kind === "swap");
+    if (swap && swap.status === "confirmed" && o.status !== "confirmed") { setStatus(o, "confirmed", o.side === "buy" ? `Received ${o.filledQty} ${o.symbol}` : `Received ${o.filledNative} ${CHAINS[o.chain].native}`); await updatePosition(env, o); }
+    else if (swap && swap.status === "reverted") setStatus(o, "failed", "Swap transaction reverted");
+    else if ((o.txs || []).some((x) => x.kind === "approve" && x.status === "reverted")) setStatus(o, "failed", "Approve transaction reverted");
+    await saveOrder(env, o);
+    return json({ ok: true, order: o, next: o.status === "approving" ? "approve confirmed: call execute again to send the swap" : null }, 200, cors);
+  }
+
+  async function setOrderStatus(env, id, body, cors, allowed) {
+    const status = String((body && body.status) || "").toLowerCase();
+    if (!allowed.includes(status)) return json({ error: "invalid_status", allowed }, 400, cors);
+    const list = await loadList(env);
+    const o = list.find((x) => x.id === id);
+    if (!o) return json({ error: "not_found" }, 404, cors);
+    if (o.status !== "awaiting_approval" && o.status !== "approved") return json({ error: "not_changeable", status: o.status }, 409, cors);
+    setStatus(o, status, body && body.message);
+    await saveList(env, list);
+    return json({ ok: true, order: o }, 200, cors);
+  }
+
+  async function setConfig(env, body, cors) {
+    const cfg = await loadConfig(env);
+    const b = body || {};
+    if (b.address !== undefined) {
+      if (b.address === null || b.address === "") cfg.address = null;
+      else {
+        let a;
+        try { a = getAddress(String(b.address).trim()); } catch { return json({ error: "invalid_address" }, 400, cors); }
+        if (/^0x0{40}$/i.test(a)) return json({ error: "invalid_address" }, 400, cors);
+        cfg.address = a;
+      }
+    }
+    const num = (k, lo, hi) => {
+      if (b[k] === undefined) return null;
+      const n = Number(b[k]);
+      if (!Number.isFinite(n) || n < lo || n > hi) return { error: "invalid_" + k, min: lo, max: hi };
+      cfg[k] = n; return null;
+    };
+    for (const [k, lo, hi] of [["maxTradeUsd", 1, HARD.maxTradeUsd], ["maxDailyUsd", 1, HARD.maxDailyUsd], ["slippagePct", 0.1, HARD.slippagePct], ["gasReserveBnb", 0, 1], ["gasReserveEth", 0, 1]]) {
+      const e = num(k, lo, hi); if (e) return json(e, 400, cors);
+    }
+    if (cfg.maxTradeUsd > cfg.maxDailyUsd) return json({ error: "trade_cap_above_daily_cap" }, 400, cors);
+    if (b.costBasisUsd && typeof b.costBasisUsd === "object") {
+      for (const [s, v] of Object.entries(b.costBasisUsd)) {
+        if (!TOKENS[s]) return json({ error: "invalid_symbol", symbol: s }, 400, cors);
+        if (v === null) delete cfg.costBasisUsd[s];
+        else if (Number.isFinite(Number(v)) && Number(v) >= 0) cfg.costBasisUsd[s] = Number(v);
+        else return json({ error: "invalid_cost_basis", symbol: s }, 400, cors);
+      }
+    }
+    cfg.updatedAt = new Date().toISOString();
+    await env.OTP_KV.put(CFG_KEY, JSON.stringify(cfg));
+    memo.clear();
+    return json({ ok: true, config: cfg, setup: setupState(env, cfg) }, 200, cors);
+  }
+
+  async function handle(request, url, env, ctx, cors, auth) {
+    const path = url.pathname;
+    const m = /^\/(bot\/)?wallet(?:\/(orders|config|precheck|execute)(?:\/([A-Za-z0-9_]{4,64})\/(cancel|status|check))?)?\/?$/.exec(path);
+    if (!m) return json({ error: "not_found" }, 404, cors);
+    const isBot = !!m[1], sub = m[2] || "", id = m[3], action = m[4];
+    const read = async () => { try { return await request.json(); } catch { return {}; } };
+    if (isBot) {
+      if (!(await auth.bot(request))) return json({ error: "unauthorized" }, 401, cors);
+      if (!sub && request.method === "GET") return json(await walletView(env), 200, cors);
+      if (sub === "config" && request.method === "POST") return setConfig(env, await read(), cors);
+      if (sub === "orders" && !id && request.method === "GET") return listRoute(env, url.searchParams.get("status"), cors);
+      if (sub === "orders" && !id && request.method === "POST") return create(env, await read(), "bot", ctx, cors);
+      if (sub === "orders" && id && action === "status" && request.method === "POST") return setOrderStatus(env, id, await read(), cors, ["declined", "canceled", "approved"]);
+      if (sub === "orders" && id && action === "check" && request.method === "POST") return check(env, id, cors);
+      if (sub === "precheck" && request.method === "GET") return precheck(env, String(url.searchParams.get("orderId") || ""), cors);
+      if (sub === "execute" && request.method === "POST") return execute(env, await read(), cors);
+      return json({ error: "not_found" }, 404, cors);
+    }
+    const a = await auth.user(request);
+    if (a.response) return a.response;
+    if (!sub && request.method === "GET") return json(await walletView(env), 200, cors);
+    if (sub === "orders" && !id && request.method === "GET") return listRoute(env, url.searchParams.get("status"), cors);
+    if (sub === "orders" && !id && request.method === "POST") {
+      if (!(await rateLimit(env, "wallet-orders:" + a.payload.sub, 20, 3600))) return json({ error: "rate_limited" }, 429, cors);
+      return create(env, await read(), "dashboard", ctx, cors);
+    }
+    if (sub === "orders" && id && action === "cancel" && request.method === "POST") return setOrderStatus(env, id, { status: "canceled_by_user" }, cors, ["canceled_by_user"]);
+    return json({ error: "not_found" }, 404, cors);
+  }
+
+  return { handle };
+}
