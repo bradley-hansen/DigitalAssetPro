@@ -2,7 +2,7 @@
 
 Static site hosted on GitHub Pages at **https://digitalassetpro.io**.
 
-> **Personal use only.** This is a private project for Bradley Hansen. The AI Invest dashboard is not a public service, is not offered to others, is not financial advice, and is not a brokerage. Accounts are not open to the public.
+> **Personal use only, for now.** This is currently a private project for Bradley Hansen. The AI Invest dashboard is not a public service, is not offered to others, is not financial advice, and is not a brokerage. Accounts are not open to the public.
 
 The company landing page (`index.html`) is public. Sign-in, sign-up, Security, and the dashboard are for Bradley’s own use.
 
