@@ -102,7 +102,7 @@ export class GeminiGuard {
         return { ok: true, tracked: true, state: e.state };
       }
       case "summary": {
-        return { ok: true, spentToday: this.spent(s, b.day), pendingBuys: this.pendingBuys(s), locked: !!s.lock, lockRunId: s.lock ? s.lock.runId : null, entriesToday: s.ledger.filter((e) => e.day === b.day).length };
+        return { ok: true, spentToday: this.spent(s, b.day), pendingBuys: this.pendingBuys(s), locked: !!s.lock, lockRunId: s.lock ? s.lock.runId : null, entriesToday: s.ledger.filter((e) => e.day === b.day).length, autoRunId: (s.auto && s.auto[b.day]) || null };
       }
       default: return { ok: false, error: "bad_op" };
     }

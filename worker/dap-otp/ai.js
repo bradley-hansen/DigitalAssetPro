@@ -9,7 +9,9 @@
 //   POST /ai/chat            owner   {message, history?}   Ask-AI box
 //   POST /ai/run             owner   {idempotencyKey}      "Run now" (60s cooldown + lock)
 //   POST /ai/config          owner   {enabled}             the AI Auto-Trader switch
-//   POST /bot/ai/run         Bearer DAP_SYNC_TOKEN  {trigger:"daily"|"test", instruction?}   run.sh after the recs push
+//   POST /bot/ai/run         Bearer DAP_SYNC_TOKEN  {trigger:"daily"|"weekend"|"test"|"test_weekend", instruction?}
+//                           weekend = Sat/Sun crypto-only, counts as that ET day's automatic run
+//                           test_weekend = same crypto-only rules, does not consume the automatic slot
 //   POST /bot/ai/chat        Bearer DAP_SYNC_TOKEN  {message}   (testing / bot use)
 //   GET  /bot/ai/status, POST /bot/ai/config {limits...}       Bearer DAP_SYNC_TOKEN
 // The key is the Worker secret GEMINI_API_KEY: only ever sent to Google in the x-goog-api-key header,
@@ -134,13 +136,18 @@ export function createAi(deps) {
     o.reasons = (r.reasons || []).slice(0, keep).map((x) => clean(x, 190));
     return o;
   }
-  function dataJson(c, cfg, used) {
+  function dataJson(c, cfg, used, run) {
     const snap = c.snap || {};
     const recs = (c.recs && c.recs.recs) || [];
+    const scan = (c.recs && c.recs.scan) || {};
+    const cryptoOnly = !!(run && run.cryptoOnly);
     const data = {
       nowEt: new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", dateStyle: "medium", timeStyle: "short" }).format(new Date()),
       stockMarketOpenNow: marketOpen(),
-      engine: c.recs ? { generatedAt: c.recs.generatedAt, universe: c.recs.scan && c.recs.scan.universe, valued: c.recs.scan && c.recs.scan.valued, buys: c.recs.scan && c.recs.scan.buys } : null,
+      weekendCryptoOnly: cryptoOnly,
+      allowedAssetClasses: cryptoOnly ? ["crypto"] : ["stock", "crypto"],
+      note: cryptoOnly ? "Weekend crypto-only run: stock scores in DATA are from the last weekday scan and must not be traded. You may only propose crypto orders. The server rejects any stock proposal with reason weekend_crypto_only." : undefined,
+      engine: c.recs ? { generatedAt: c.recs.generatedAt, mode: scan.mode || null, universe: scan.universe, valued: scan.valued, buys: scan.buys, stocksAsOf: scan.stocksAsOf || null, stocksUnchanged: !!scan.stocksUnchanged } : null,
       account: c.snap ? { total: snap.total, buyingPower: snap.buyingPower, asOf: snap.asOf } : null,
       holdings: ((snap.holdings) || []).map((h) => ({ symbol: h.symbol, qty: h.qty, value: h.value })),
       pendingOrders: c.orders.filter(isPending).map((o) => ({ symbol: o.symbol, side: o.side, assetClass: o.assetClass, notionalUsd: r2(notionalOf(o)), source: o.source })),
@@ -179,6 +186,7 @@ export function createAi(deps) {
     const out = { symbol: sym0, side: String((args && args.side) || "").toLowerCase(), assetClass: String((args && args.assetClass) || "").toLowerCase(), amountUsd: Number(args && args.amountUsd), reason: clean(args && args.reason, 220) };
     const rej = (code, detail) => ({ ...out, ok: false, rejected: code, ...(detail ? { detail } : {}) });
     if (!["stock", "crypto"].includes(out.assetClass)) return rej("invalid_asset_class");
+    if (run.cryptoOnly && out.assetClass === "stock") return rej("weekend_crypto_only", "this run only allows crypto proposals");
     if (!["buy", "sell"].includes(out.side)) return rej("invalid_side");
     const sym = out.assetClass === "crypto" ? sym0.replace(/-USD$/, "") : sym0;
     out.symbol = sym;
@@ -265,7 +273,7 @@ export function createAi(deps) {
   async function converse(env, cfg, c, run, contents, maxTokens) {
     const used = (await guard(env, { op: "summary", day: etDay() })).spentToday || 0;
     const system = { parts: [{ text: SYSTEM_PROMPT }] };
-    const first = { role: "user", parts: [{ text: "DATA (JSON, the only facts you may use):\n" + dataJson(c, cfg, used) }] };
+    const first = { role: "user", parts: [{ text: "DATA (JSON, the only facts you may use):\n" + dataJson(c, cfg, used, run) }] };
     const msgs = [first, ...contents];
     const proposals = []; let text = "", model = null, tokens = 0;
     for (let round = 0; round < 3; round++) {
@@ -331,20 +339,24 @@ export function createAi(deps) {
     return { r, rec };
   }
 
-  async function doRun(env, cfg, { kind, trigger, idemKey, instruction }) {
+  async function doRun(env, cfg, { kind, trigger, idemKey, instruction, cryptoOnly, autoOnce }) {
     const id = rid("run"), day = etDay();
-    const l = await guard(env, { op: "lock", runId: id, kind, day, ttlMs: 180000, idemKey, cooldownMs: kind === "daily" ? 0 : cfg.runCooldownSec * 1000, autoOnce: kind === "daily" });
+    const isAuto = !!autoOnce;
+    const l = await guard(env, { op: "lock", runId: id, kind, day, ttlMs: 180000, idemKey, cooldownMs: isAuto ? 0 : cfg.runCooldownSec * 1000, autoOnce: isAuto });
     if (!l.ok) return { status: l.error === "guard_unavailable" ? 503 : l.error === "too_soon" ? 429 : 409, body: { error: l.error, ...(l.runId ? { runId: l.runId } : {}), ...(l.retryAfterSec ? { retryAfterSec: l.retryAfterSec } : {}) } };
-    const run = { id, explicit: false, model: cfg.model };
+    const run = { id, explicit: false, model: cfg.model, cryptoOnly: !!cryptoOnly };
     let result;
     try {
       const c = await loadCtx(env);
       const used = (await guard(env, { op: "summary", day })).spentToday || 0;
-      const ask = "Make today's plan from DATA. Propose orders (propose_order) only where the engine data clearly supports a trade within the limits; otherwise HOLD. Then give the plan in the format described." + (instruction ? "\nOPERATOR INSTRUCTION (testing; still bound by every server limit): " + clean(instruction, 500) : "");
+      const ask = (cryptoOnly
+        ? "This is a weekend crypto-only run. Stock scores in DATA are from the last weekday scan and must not be traded. Propose crypto orders (propose_order) only where the engine data clearly supports a trade within the limits (Bullish setup); otherwise HOLD. The server will reject any stock proposal with reason weekend_crypto_only. Then give the plan in the format described."
+        : "Make today's plan from DATA. Propose orders (propose_order) only where the engine data clearly supports a trade within the limits; otherwise HOLD. Then give the plan in the format described.")
+        + (instruction ? "\nOPERATOR INSTRUCTION (testing; still bound by every server limit): " + clean(instruction, 500) : "");
       const r = await converse(env, cfg, c, run, [{ role: "user", parts: [{ text: ask }] }], cfg.maxOutputTokens);
-      const rec = { id, at: new Date().toISOString(), trigger, model: r.model || run.model, ok: !r.error, error: r.error || null, recsGeneratedAt: c.recs && c.recs.generatedAt, spentBeforeUsd: used, summary: r.text || "", proposals: (r.proposals || []).map(slim), tokens: r.tokens || 0 };
+      const rec = { id, at: new Date().toISOString(), trigger, model: r.model || run.model, ok: !r.error, error: r.error || null, recsGeneratedAt: c.recs && c.recs.generatedAt, spentBeforeUsd: used, cryptoOnly: !!cryptoOnly, summary: r.text || "", proposals: (r.proposals || []).map(slim), tokens: r.tokens || 0 };
       await logRun(env, { ...rec, proposals: r.proposals || [] }, true);
-      result = r.error ? { status: 502, body: { error: r.error, runId: id } } : { status: 200, body: { ok: true, runId: id, model: rec.model, summary: rec.summary, proposals: rec.proposals, queued: rec.proposals.filter((p) => p.result === "queued").length } };
+      result = r.error ? { status: 502, body: { error: r.error, runId: id } } : { status: 200, body: { ok: true, runId: id, model: rec.model, cryptoOnly: !!cryptoOnly, summary: rec.summary, proposals: rec.proposals, queued: rec.proposals.filter((p) => p.result === "queued").length } };
       await guard(env, { op: "unlock", runId: id, failed: !!r.error, day });
     } catch (e) {
       await guard(env, { op: "unlock", runId: id, failed: true, day });
@@ -360,7 +372,7 @@ export function createAi(deps) {
     try { last = JSON.parse((await env.OTP_KV.get(LAST_KEY)) || "null"); } catch { /* none */ }
     try { runs = JSON.parse((await env.OTP_KV.get(RUNS_KEY)) || "[]"); } catch { /* none */ }
     const spent = g.ok ? g.spentToday : null;
-    return json({ configured: !!env.GEMINI_API_KEY, guard: !!g.ok, config: { enabled: cfg.enabled, maxOrderUsd: cfg.maxOrderUsd, maxDailyUsd: cfg.maxDailyUsd, cashReserveUsd: cfg.cashReserveUsd, model: cfg.model, runCooldownSec: cfg.runCooldownSec }, spentTodayUsd: spent, remainingTodayUsd: spent == null ? null : Math.max(0, r2(cfg.maxDailyUsd - spent)), running: !!(g.ok && g.locked), last, runs: runs.slice(0, 10), marketOpen: marketOpen() }, 200, cors);
+    return json({ configured: !!env.GEMINI_API_KEY, guard: !!g.ok, config: { enabled: cfg.enabled, maxOrderUsd: cfg.maxOrderUsd, maxDailyUsd: cfg.maxDailyUsd, cashReserveUsd: cfg.cashReserveUsd, model: cfg.model, runCooldownSec: cfg.runCooldownSec }, spentTodayUsd: spent, remainingTodayUsd: spent == null ? null : Math.max(0, r2(cfg.maxDailyUsd - spent)), running: !!(g.ok && g.locked), autoRanToday: !!(g.ok && g.autoRunId), autoRunId: (g.ok && g.autoRunId) || null, last, runs: runs.slice(0, 10), marketOpen: marketOpen() }, 200, cors);
   }
 
   async function readBody(request) { try { const b = await request.json(); return b && typeof b === "object" ? b : {}; } catch { return {}; } }
@@ -422,13 +434,17 @@ export function createAi(deps) {
     // run
     let kind = "run_now", trigger = "run_now", instruction = "";
     if (isBot) {
-      kind = b.trigger === "test" ? "test" : "daily"; trigger = kind === "daily" ? "daily" : "test";
-      instruction = kind === "test" ? clean(b.instruction, 500) : "";
-      if (kind === "daily" && !cfg.enabled && !b.force) return json({ ok: true, skipped: "auto_trader_off" }, 200, cors);
+      const t = String(b.trigger || "daily");
+      if (t === "test" || t === "test_weekend") { kind = t; trigger = t; instruction = clean(b.instruction, 500); }
+      else if (t === "weekend") { kind = "weekend"; trigger = "weekend"; }
+      else { kind = "daily"; trigger = "daily"; }
+      if ((kind === "daily" || kind === "weekend") && !cfg.enabled && !b.force) return json({ ok: true, skipped: "auto_trader_off" }, 200, cors);
     }
     const idemKey = !isBot && typeof b.idempotencyKey === "string" && /^[A-Za-z0-9_-]{8,64}$/.test(b.idempotencyKey) ? `${sub}:${b.idempotencyKey}` : undefined;
     if (!isBot && !idemKey) return json({ error: "idempotency_key_required" }, 400, cors);
-    const res = await doRun(env, cfg, { kind, trigger, idemKey, instruction });
+    const cryptoOnly = kind === "weekend" || kind === "test_weekend";
+    const autoOnce = kind === "daily" || kind === "weekend";
+    const res = await doRun(env, cfg, { kind, trigger, idemKey, instruction, cryptoOnly, autoOnce });
     return json(res.body, res.status, cors);
   }
 
