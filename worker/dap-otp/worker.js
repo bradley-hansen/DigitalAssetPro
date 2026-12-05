@@ -21,10 +21,10 @@
 //                       plus X-DAP-MFA: <2FA session token> when the user has 2FA on
 //
 // Custom 2FA (SMS via Twilio Verify + TOTP): see mfa.js for the /mfa/* endpoints.
-// Order queue (approval-based, KV only): see orders.js for /orders and /bot/orders.
+// Order queue (approval-based, KV only): see orders.js for /orders, /bot/orders, and GET /bot/webhook-secret.
 
 import { createMfa } from "./mfa.js";
-import { createOrders } from "./orders.js";
+import { createOrders, pickupWebhookSecret } from "./orders.js";
 
 const ALLOWED_ORIGINS = ["https://digitalassetpro.io", "https://www.digitalassetpro.io"];
 const OTP_TTL = 600;          // 10 minutes
@@ -59,6 +59,15 @@ export default {
       if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
       try { return await rhBalance(request, env, cors); }
       catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
+    }
+
+    if (url.pathname === "/bot/webhook-secret") {
+      if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
+      if (request.method !== "GET") return json({ error: "not_found" }, 404, cors);
+      try {
+        if (!(await syncAuth(request, env))) return json({ error: "unauthorized" }, 401, cors);
+        return await pickupWebhookSecret(env, cors);
+      } catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
     }
 
     if (url.pathname === "/orders" || url.pathname.startsWith("/orders/") || url.pathname === "/bot/orders" || url.pathname.startsWith("/bot/orders/")) {

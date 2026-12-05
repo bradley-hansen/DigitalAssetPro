@@ -11,6 +11,7 @@
 //   GET  /bot/orders?status=...      filter by status (default: all recent)
 //   POST /bot/orders/:id/status      {status, robinhoodOrderId?, filledQty?, avgPrice?, message?}
 // Optional secrets: DAP_ORDER_WEBHOOK_URL, DAP_ORDER_WEBHOOK_SECRET (best-effort POST on dashboard orders).
+//   GET  /bot/webhook-secret        one-time plaintext pickup of DAP_ORDER_WEBHOOK_SECRET (then 410)
 
 const LIST_KEY = "orders:list";
 const MAX_KEEP = 200;
@@ -92,13 +93,24 @@ export async function notifyWebhook(env, order) {
   });
   const headers = { "Content-Type": "application/json", "User-Agent": "dap-otp-orders" };
   if (env.DAP_ORDER_WEBHOOK_SECRET) {
-    headers["Authorization"] = "Bearer " + env.DAP_ORDER_WEBHOOK_SECRET;
-    headers["X-DAP-Signature"] = "sha256=" + (await hmacHex(env.DAP_ORDER_WEBHOOK_SECRET, payload));
+    const t = Math.floor(Date.now() / 1000);
+    const v1 = await hmacHex(env.DAP_ORDER_WEBHOOK_SECRET, `${t}.${payload}`);
+    headers["X-DAP-Webhook-Signature"] = `t=${t},v1=${v1}`;
   }
   try {
     const r = await fetch(env.DAP_ORDER_WEBHOOK_URL, { method: "POST", headers, body: payload });
     if (!r.ok) console.error("order webhook", r.status);
   } catch (e) { console.error("order webhook failed", String(e && e.message || e)); }
+}
+
+export const WEBHOOK_SECRET_KV = "cfg:order-webhook-secret-once";
+
+// One-time plaintext pickup for the box. Returns the KV copy, then deletes it.
+export async function pickupWebhookSecret(env, cors) {
+  const raw = await env.OTP_KV.get(WEBHOOK_SECRET_KV);
+  if (!raw) return new Response("gone", { status: 410, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", ...cors } });
+  await env.OTP_KV.delete(WEBHOOK_SECRET_KV);
+  return new Response(raw, { status: 200, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", ...cors } });
 }
 
 function publicOrder(o) { return o; }
