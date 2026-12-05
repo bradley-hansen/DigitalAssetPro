@@ -1,7 +1,7 @@
 // AI Invest dashboard. Protected: signed-out visitors are sent to signin.html.
 // ALL market data below is clearly-labeled SAMPLE data. No brokerage is connected.
-import { watchUser, signOutUser } from "./auth.js?v=11";
-import { requireSecondFactor, getMfaToken, bounceAllowed } from "./twofa.js?v=11";
+import { watchUser, signOutUser } from "./auth.js?v=12";
+import { requireSecondFactor, getMfaToken, bounceAllowed } from "./twofa.js?v=12";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;

@@ -15,7 +15,7 @@ import {
   signInWithRedirect,
   getRedirectResult,
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
-import { firebaseConfig, isConfigured } from "./firebase-config.js?v=11";
+import { firebaseConfig, isConfigured } from "./firebase-config.js?v=12";
 
 export { isConfigured };
 
@@ -101,7 +101,7 @@ export function resetPassword(email) {
 
 // Turn Firebase error codes into friendly messages.
 export function friendlyError(err) {
-  const code = (err && err.code) || "";
+  const code = String((err && err.code) || "");
   switch (code) {
     case "auth/admin-restricted-operation":
       return "This Google account isn't linked to a DigitalAssetPro account yet. Sign in with your email and password, then open Security and tap \"Link Google account\".";

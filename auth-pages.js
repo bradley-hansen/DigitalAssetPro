@@ -1,6 +1,6 @@
 // Logic for signin.html and signup.html
-import { isConfigured, watchUser, signIn, signInWithCustom, signOutUser, resetPassword, friendlyError, signInWithGoogle, finishRedirectSignIn } from "./auth.js?v=11";
-import { mfaApi, getStatus, mfaMessage, passkeySupported, passkeySecondFactor, passkeyLogin, passkeyError } from "./twofa.js?v=11";
+import { isConfigured, watchUser, signIn, signInWithCustom, signOutUser, resetPassword, friendlyError, signInWithGoogle, finishRedirectSignIn } from "./auth.js?v=12";
+import { mfaApi, getStatus, mfaMessage, passkeySupported, passkeySecondFactor, passkeyLogin, passkeyError } from "./twofa.js?v=12";
 
 const form = document.getElementById("auth-form");
 const mode = form.dataset.mode; // "signin" | "signup"
@@ -195,7 +195,8 @@ if (passkeyBtn && mode === "signin" && isConfigured && passkeySupported()) {
       await completePasskeyLogin(data);
     } catch (err) {
       // Background request: only speak up if a passkey was actually used and failed.
-      const c = (err && err.code) || "";
+      if (err && err.name === "AbortError") return;
+      const c = String((err && err.code) || "");
       if (["passkey_invalid", "custom_token_failed", "passkey_login_setup"].includes(c) || c.startsWith("auth/")) show(errorBox, passkeyError(err));
     }
   })();

@@ -10,7 +10,7 @@ import {
   reauthenticateWithCredential,
   reauthenticateWithPopup,
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
-import { getAuthInstance, friendlyError } from "./auth.js?v=11";
+import { getAuthInstance, friendlyError } from "./auth.js?v=12";
 
 /* ------------------------------ providers ------------------------------ */
 export function googleInfo(user) {
@@ -59,7 +59,7 @@ export async function unlinkGoogle(user) {
 
 /* ------------------------------ errors ------------------------------ */
 export function linkError(err) {
-  const code = (err && err.code) || "";
+  const code = String((err && err.code) || "");
   switch (code) {
     case "auth/credential-already-in-use":
       return "That Google account is already linked to a different DigitalAssetPro account. Choose another Google account, or sign in to the other account and remove it there first.";

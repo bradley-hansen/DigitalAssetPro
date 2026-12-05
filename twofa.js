@@ -119,7 +119,7 @@ export function passkeyError(err) {
   if (n === "InvalidStateError") return "This device already has a passkey for your account.";
   if (n === "SecurityError") return "Passkeys only work on https://digitalassetpro.io.";
   if (n === "NotSupportedError") return "This browser or device doesn't support passkeys.";
-  return mfaMessage(err && (err.code || err.message));
+  return mfaMessage(String((err && (typeof err.code === "string" ? err.code : (err.name || err.message))) || ""));
 }
 export function deviceLabel() {
   const ua = navigator.userAgent || "";
