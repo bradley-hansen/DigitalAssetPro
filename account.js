@@ -10,7 +10,7 @@ import {
   reauthenticateWithCredential,
   reauthenticateWithPopup,
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
-import { getAuthInstance, friendlyError } from "./auth.js?v=26";
+import { getAuthInstance, friendlyError } from "./auth.js?v=27";
 
 /* ------------------------------ providers ------------------------------ */
 export function googleInfo(user) {

@@ -18,6 +18,8 @@
 // Robinhood snapshot (MCP account only):
 //   POST /rh/snapshot   Authorization: Bearer DAP_SYNC_TOKEN
 //                       {total, buyingPower, holdings:[{symbol, qty, value, assetClass?, averageCost?, costBasis?, dayChange?}], asOf}
+//   GET  /rh/snapshot , GET /bot/rh/snapshot
+//                       Authorization: Bearer DAP_SYNC_TOKEN  (read back the stored snapshot)
 //                       Holdings P/L on the dashboard is value - costBasis (costBasis = averageCost * qty when only average cost is sent).
 //                       dayChange is stored but is not used as total gain. assetClass "crypto" labels quantity as coins, not shares.
 //   GET  /rh/balance    Authorization: Bearer <Firebase ID token>; allowlisted owners only;
@@ -110,6 +112,16 @@ export default {
         if (a.response) return a.response;
         const raw = await env.OTP_KV.get(RECS_KV_KEY);
         if (!raw) return json({ error: "no_recs" }, 404, cors);
+        return new Response(raw, { status: 200, headers: { ...cors, "Content-Type": "application/json", "Cache-Control": "no-store" } });
+      } catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
+    }
+
+    if ((url.pathname === "/rh/snapshot" || url.pathname === "/bot/rh/snapshot") && request.method === "GET") {
+      if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
+      try {
+        if (!(await syncAuth(request, env))) return json({ error: "unauthorized" }, 401, cors);
+        const raw = await env.OTP_KV.get(RH_KV_KEY);
+        if (!raw) return json({ error: "no_snapshot" }, 404, cors);
         return new Response(raw, { status: 200, headers: { ...cors, "Content-Type": "application/json", "Cache-Control": "no-store" } });
       } catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
     }

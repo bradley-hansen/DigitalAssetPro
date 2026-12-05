@@ -3,8 +3,8 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=26";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=26";
+import { watchUser, signOutUser } from "./auth.js?v=27";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=27";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -77,6 +77,23 @@ function holdingGain(h) {
   const value = Number(h && h.value);
   if (!Number.isFinite(value)) return null;
   return value - cost;
+}
+function formatPct(p) {
+  const abs = Math.abs(p);
+  const d = abs !== 0 && abs < 1 ? 2 : 1;
+  return abs.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+}
+/** Unrealized P/L vs cost basis, e.g. "−$0.58 (−1.2%)". Missing basis -> muted em dash. */
+function formatHoldingGain(h) {
+  const cost = holdingCostBasis(h);
+  const value = Number(h && h.value);
+  if (cost == null || !Number.isFinite(cost) || cost <= 0 || !Number.isFinite(value)) {
+    return { text: " —", cls: "na" };
+  }
+  const chg = value - cost;
+  const pct = (chg / cost) * 100;
+  const sign = chg >= 0 ? "+" : "−";
+  return { text: ` ${sign}${money(Math.abs(chg))} (${sign}${formatPct(pct)}%)`, cls: chg >= 0 ? "up" : "down" };
 }
 function qtyLabel(n) {
   const x = Number(n);
@@ -681,14 +698,12 @@ async function loadBalance() {
       const val = document.createElement("span");
       val.textContent = money(Number(h.value) || 0);
       right.append(val);
-      // Unrealized P/L vs cost basis (average cost × qty). Do not use dayChange — that is the daily move vs prior close.
-      const chg = holdingGain(h);
-      if (chg != null && Math.abs(chg) >= 0.005) {
-        const c2 = document.createElement("small");
-        c2.className = chg >= 0 ? "up" : "down";
-        c2.textContent = ` ${chg >= 0 ? "+" : "−"}${money(Math.abs(chg))}`;
-        right.append(c2);
-      }
+      // Unrealized P/L vs cost basis (average cost × qty), with percent. Do not use dayChange.
+      const g = formatHoldingGain(h);
+      const c2 = document.createElement("small");
+      c2.className = g.cls;
+      c2.textContent = g.text;
+      right.append(c2);
       li.append(left, right);
       list.appendChild(li);
     });
