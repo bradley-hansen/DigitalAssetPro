@@ -1,10 +1,10 @@
 // AI Invest dashboard. Protected: signed-out visitors are sent to signin.html.
 // Watchlist calls come from the value engine (GET /recs): SEC EDGAR fundamentals + daily prices, run on the box.
-// The Balance Growth chart is still clearly-labeled SAMPLE data. Crypto watchlist prices are live
+// The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=20";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=20";
+import { watchUser, signOutUser } from "./auth.js?v=21";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=21";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -46,13 +46,6 @@ $("signout").addEventListener("click", async () => {
 let recsDoc = null;
 let recsState = "loading"; // loading | ok | error
 const openDetail = new Set();
-
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug"];
-// Sample balance history (Jan..Jun) and AI predicted growth (Jun..Aug).
-const HIST_X = [0, 0.6, 1.2, 2.2, 3.4, 4.5, 4.8, 5];            // month positions (0 = Jan)
-const HIST_V = [4000, 33000, 38000, 62000, 88000, 108000, 128000, 142508.32];
-const PRED_HI = [[5, 142508.32], [6, 168000], [7, 192000]];
-const PRED_LO = [[5, 142508.32], [6, 151000], [7, 161000]];
 
 /* ------------------------------ helpers ------------------------------ */
 const money = (n) => "$" + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -280,61 +273,218 @@ async function loadRecs() {
   syncWatchNote();
 }
 
-/* ------------------------------ growth chart ------------------------------ */
+/* ------------------------------ growth chart (real synced history) ------------------------------ */
+const CHART_RANGES = ["1w", "1m", "3m", "6m", "1y", "all"];
+let histRange = "all";
+let histPoints = [];
+let histFirstAt = null;
+let histState = "loading"; // loading | ok | empty | error
+
+function formatEtDate(iso) {
+  try {
+    return new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", year: "numeric" }).format(new Date(iso));
+  } catch { return ""; }
+}
+function formatEtDateTime(iso) {
+  try {
+    return new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/New_York", month: "short", day: "numeric", year: "numeric",
+      hour: "numeric", minute: "2-digit",
+    }).format(new Date(iso)) + " ET";
+  } catch { return ""; }
+}
+function axisMoney(n) {
+  const abs = Math.abs(n);
+  if (abs >= 1000) return "$" + n.toLocaleString("en-US", { maximumFractionDigits: 0 });
+  return "$" + n.toLocaleString("en-US", { minimumFractionDigits: n % 1 ? 2 : 0, maximumFractionDigits: 2 });
+}
+function niceNum(span, count) {
+  const raw = span / Math.max(count, 1);
+  const exp = Math.floor(Math.log10(Math.max(raw, 1e-9)));
+  const f = raw / Math.pow(10, exp);
+  const nf = f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10;
+  return nf * Math.pow(10, exp);
+}
+function yScale(vals) {
+  const min = Math.min(...vals), max = Math.max(...vals);
+  let lo, hi;
+  if (min === max) {
+    if (min >= 0 && min <= 200) { lo = 0; hi = Math.max(min * 2, 10); }
+    else {
+      const pad = Math.max(Math.abs(min) * 0.12, 1);
+      lo = min - pad; hi = max + pad;
+    }
+  } else {
+    const pad = (max - min) * 0.1;
+    lo = min - pad; hi = max + pad;
+    if (min >= 0 && lo < 0) lo = 0;
+  }
+  const step = niceNum(hi - lo, 4);
+  lo = Math.floor(lo / step) * step;
+  hi = Math.ceil(hi / step) * step;
+  if (hi === lo) hi = lo + step;
+  const ticks = [];
+  for (let v = lo; v <= hi + step / 2; v += step) ticks.push(Math.round(v * 1e6) / 1e6);
+  return { lo, hi, ticks };
+}
+
+function setChartNote(text) {
+  const n = $("chart-note");
+  if (!text) { n.hidden = true; n.textContent = ""; return; }
+  n.hidden = false;
+  n.textContent = text;
+}
+
 function drawChart() {
   const svg = $("growth-chart");
-  const W = 640, H = 300, L = 56, R = 14, T = 12, B = 28;
-  const xMax = 7, yMax = 200000;
-  const X = (m) => L + (m / xMax) * (W - L - R);
-  const Y = (v) => T + (1 - v / yMax) * (H - T - B);
-  const line = (pts) => pts.map((p, i) => `${i ? "L" : "M"}${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`).join(" ");
-  const hist = HIST_X.map((x, i) => [x, HIST_V[i]]);
-  const areaPath = line(hist) + ` L${X(5)},${Y(0)} L${X(0)},${Y(0)} Z`;
+  const tip = $("tip");
+  tip.hidden = true;
+  tip.replaceChildren();
+  const W = 640, H = 300, R = 14, T = 12, B = 28;
+  const pts = histPoints.filter((p) => Number.isFinite(p.total) && !Number.isNaN(new Date(p.t).getTime()));
+  if (histState === "loading") {
+    svg.innerHTML = "";
+    svg.setAttribute("aria-label", "Loading balance history");
+    setChartNote("Loading balance history…");
+    return;
+  }
+  if (histState === "error") {
+    svg.innerHTML = "";
+    svg.setAttribute("aria-label", "Balance history unavailable");
+    setChartNote("Balance history unavailable.");
+    return;
+  }
+  if (!pts.length) {
+    svg.innerHTML = "";
+    svg.setAttribute("aria-label", "No balance history in this range");
+    setChartNote(histFirstAt
+      ? `No points in this range. History starts ${formatEtDate(histFirstAt)}. The chart fills in as your balance syncs.`
+      : "No balance history yet. The chart fills in as your balance syncs.");
+    return;
+  }
+
+  const times = pts.map((p) => new Date(p.t).getTime());
+  let t0 = times[0], t1 = times[times.length - 1];
+  if (t1 === t0) t1 = t0 + 1;
+  const ys = yScale(pts.map((p) => p.total));
+  const yLabel = axisMoney(ys.hi);
+  const L = Math.max(56, 12 + yLabel.length * 7);
+  const X = (t) => L + ((t - t0) / (t1 - t0)) * (W - L - R);
+  const Y = (v) => T + (1 - (v - ys.lo) / (ys.hi - ys.lo)) * (H - T - B);
+  const xy = pts.map((p) => [X(new Date(p.t).getTime()), Y(p.total)]);
+  const line = xy.map((p, i) => `${i ? "L" : "M"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+  const lastX = xy[xy.length - 1][0], firstX = xy[0][0];
+  const area = pts.length === 1
+    ? ""
+    : `${line} L${lastX.toFixed(1)},${Y(ys.lo).toFixed(1)} L${firstX.toFixed(1)},${Y(ys.lo).toFixed(1)} Z`;
 
   let g = "";
-  for (let v = 0; v <= yMax; v += 50000) {
+  ys.ticks.forEach((v) => {
     g += `<line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" stroke="#223756" stroke-dasharray="4 4"/>` +
-         `<text x="${L - 8}" y="${Y(v) + 4}" fill="#8a9bb5" font-size="11" text-anchor="end">$${v.toLocaleString("en-US")}</text>`;
-  }
-  MONTHS.forEach((m, i) => {
-    g += `<text x="${X(i)}" y="${H - 8}" fill="#8a9bb5" font-size="11" text-anchor="middle">${m}</text>`;
+         `<text x="${L - 8}" y="${Y(v) + 4}" fill="#8a9bb5" font-size="11" text-anchor="end">${axisMoney(v)}</text>`;
   });
+  const labelIdx = pts.length === 1 ? [0]
+    : pts.length === 2 ? [0, pts.length - 1]
+    : [0, Math.floor((pts.length - 1) / 2), pts.length - 1];
+  const seenX = [];
+  labelIdx.forEach((i) => {
+    const x = xy[i][0];
+    if (seenX.some((sx) => Math.abs(sx - x) < 50)) return;
+    seenX.push(x);
+    g += `<text x="${x.toFixed(1)}" y="${H - 8}" fill="#8a9bb5" font-size="11" text-anchor="middle">${formatEtDate(pts[i].t)}</text>`;
+  });
+  const dots = xy.map((p) => `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="${pts.length <= 2 ? 5 : 3}" fill="#22e3a0" stroke="#0e1a2f" stroke-width="2"/>`).join("");
+  svg.setAttribute("aria-label", "Balance growth over time");
   svg.innerHTML = `
     <defs><linearGradient id="ag" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#22e3a0" stop-opacity=".55"/><stop offset="1" stop-color="#22e3a0" stop-opacity="0"/></linearGradient></defs>
     ${g}
-    <path d="${areaPath}" fill="url(#ag)"/>
-    <path d="${line(hist)}" fill="none" stroke="#22e3a0" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
-    <path d="${line(PRED_HI)}" fill="none" stroke="#38bdf8" stroke-width="2" stroke-dasharray="3 4"/>
-    <path d="${line(PRED_LO)}" fill="none" stroke="#22e3a0" stroke-width="2" stroke-dasharray="3 4"/>
-    <circle id="hover-dot" r="6" fill="#0e1a2f" stroke="#fff" stroke-width="2" cx="${X(5)}" cy="${Y(142508.32)}" visibility="hidden"/>`;
+    ${area ? `<path d="${area}" fill="url(#ag)"/>` : ""}
+    ${pts.length > 1 ? `<path d="${line}" fill="none" stroke="#22e3a0" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>` : ""}
+    ${dots}
+    <circle id="hover-dot" r="6" fill="#0e1a2f" stroke="#fff" stroke-width="2" visibility="hidden"/>`;
 
-  const tip = $("tip"), dot = svg.querySelector("#hover-dot"), box = $("chart-box");
-  function valueAt(m) {
-    for (let i = 1; i < HIST_X.length; i++) {
-      if (m <= HIST_X[i]) {
-        const f = (m - HIST_X[i - 1]) / (HIST_X[i] - HIST_X[i - 1] || 1);
-        return HIST_V[i - 1] + f * (HIST_V[i] - HIST_V[i - 1]);
-      }
-    }
-    return HIST_V[HIST_V.length - 1];
+  if (pts.length <= 2 && histFirstAt) {
+    setChartNote(`History starts ${formatEtDate(histFirstAt)}. The chart fills in as your balance syncs.`);
+  } else {
+    setChartNote("");
+  }
+
+  const dot = svg.querySelector("#hover-dot");
+  function nearest(px) {
+    let best = 0, bd = Infinity;
+    xy.forEach((p, i) => { const d = Math.abs(p[0] - px); if (d < bd) { bd = d; best = i; } });
+    return best;
+  }
+  function showTip(i) {
+    const p = pts[i], [cx, cy] = xy[i];
+    dot.setAttribute("cx", cx); dot.setAttribute("cy", cy); dot.setAttribute("visibility", "visible");
+    tip.hidden = false;
+    tip.replaceChildren();
+    tip.append(document.createTextNode(formatEtDateTime(p.t)));
+    tip.append(document.createElement("br"));
+    const b = document.createElement("b");
+    b.textContent = money(p.total);
+    tip.append(b);
+    const rect = svg.getBoundingClientRect();
+    tip.style.left = (cx / W) * rect.width + "px";
+    tip.style.top = (cy / H) * rect.height + "px";
   }
   function move(ev) {
     const rect = svg.getBoundingClientRect();
     const px = ((ev.clientX - rect.left) / rect.width) * W;
-    const m = Math.max(0, Math.min(5, ((px - L) / (W - L - R)) * xMax));
-    const v = valueAt(m);
-    dot.setAttribute("cx", X(m)); dot.setAttribute("cy", Y(v)); dot.setAttribute("visibility", "visible");
-    tip.hidden = false;
-    tip.innerHTML = `Balance (sample)<br><b>${money(v)}</b>`;
-    tip.style.left = (X(m) / W) * rect.width + "px";
-    tip.style.top = (Y(v) / H) * rect.height + "px";
+    showTip(nearest(px));
   }
-  function leave() { tip.hidden = true; dot.setAttribute("visibility", "hidden"); }
-  svg.addEventListener("pointermove", move);
-  svg.addEventListener("pointerdown", move);
-  svg.addEventListener("pointerleave", leave);
-  box.addEventListener("pointercancel", leave);
+  function leave() { tip.hidden = true; tip.replaceChildren(); dot.setAttribute("visibility", "hidden"); }
+  svg.onpointermove = move;
+  svg.onpointerdown = move;
+  svg.onpointerleave = leave;
+  $("chart-box").onpointercancel = leave;
 }
+
+async function loadHistory() {
+  histState = "loading";
+  drawChart();
+  if (!currentUser || !currentUser.getIdToken) {
+    histState = "error"; histPoints = []; histFirstAt = null; drawChart(); return;
+  }
+  try {
+    const r = await fetch(`${API}/rh/history?range=${encodeURIComponent(histRange)}`, { headers: await authHeaders() });
+    if (r.status === 401) {
+      const e = await r.json().catch(() => ({}));
+      if (e.error === "mfa_required" && bounceAllowed()) {
+        window.location.replace("signin.html?mfa=1&next=dashboard.html");
+        return;
+      }
+    }
+    if (!r.ok) throw new Error("http " + r.status);
+    const d = await r.json();
+    const pts = Array.isArray(d.points) ? d.points.filter((p) => p && Number.isFinite(Number(p.total)) && p.t) : [];
+    histPoints = pts.map((p) => ({ t: p.t, total: Number(p.total), buyingPower: Number(p.buyingPower) }));
+    histFirstAt = d.firstAt || (pts[0] && pts[0].t) || null;
+    histState = histPoints.length ? "ok" : "empty";
+  } catch {
+    histState = "error";
+    histPoints = [];
+    histFirstAt = null;
+  }
+  drawChart();
+}
+
+function initChart() {
+  $("chart-ranges").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-range]");
+    if (!b || !CHART_RANGES.includes(b.dataset.range)) return;
+    histRange = b.dataset.range;
+    $("chart-ranges").querySelectorAll("[data-range]").forEach((x) => {
+      const on = x.dataset.range === histRange;
+      x.classList.toggle("on", on);
+      x.setAttribute("aria-pressed", String(on));
+    });
+    loadHistory();
+  });
+  loadHistory();
+}
+
 
 
 /* ------------------------------ live Robinhood balance ------------------------------ */
@@ -429,7 +579,7 @@ function init() {
   renderPmSummary();
   renderWatch();
   loadRecs();
-  drawChart();
+  initChart();
 
   $("search").addEventListener("input", (e) => renderWatch(e.target.value));
   $("rows").addEventListener("click", (e) => {
@@ -457,14 +607,14 @@ function init() {
     toggle.setAttribute("aria-checked", String(on));
     $("status-text").textContent = on ? "ACTIVE" : "PAUSED";
     $("status-pill").classList.toggle("off", !on);
-    $("auto-note").textContent = on ? "Simulated — no real orders are sent" : "Paused — AI will not simulate trades";
+    $("auto-note").textContent = on ? "A saved preference — it does not place orders" : "Paused — it does not place orders";
   };
   apply(saved === null ? true : saved === "1");
   toggle.addEventListener("click", () => {
     const on = toggle.getAttribute("aria-checked") !== "true";
     localStorage.setItem("aiinvest.autotrader", on ? "1" : "0");
     apply(on);
-    toast(on ? "AI Auto-Trader ON (simulated)" : "AI Auto-Trader OFF");
+    toast(on ? "AI Auto-Trader ON (does not place orders)" : "AI Auto-Trader OFF");
   });
 }
 

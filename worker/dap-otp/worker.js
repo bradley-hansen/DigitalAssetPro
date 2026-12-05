@@ -19,6 +19,8 @@
 //   POST /rh/snapshot   Authorization: Bearer DAP_SYNC_TOKEN  {total, buyingPower, holdings, asOf}
 //   GET  /rh/balance    Authorization: Bearer <Firebase ID token>; allowlisted owners only;
 //                       plus X-DAP-MFA: <2FA session token> when the user has 2FA on
+//   GET  /rh/history    same gate as /rh/balance; ?range=1w|1m|3m|6m|1y|all
+//                       Each accepted POST /rh/snapshot also appends to KV rh:history.
 //
 // Custom 2FA (SMS via Twilio Verify + TOTP): see mfa.js for the /mfa/* endpoints.
 // Recommendations: POST /bot/recs (Bearer DAP_SYNC_TOKEN) stores the value engine's JSON;
@@ -60,6 +62,12 @@ export default {
     if (request.method === "GET" && url.pathname === "/rh/balance") {
       if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
       try { return await rhBalance(request, env, cors); }
+      catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
+    }
+
+    if (request.method === "GET" && url.pathname === "/rh/history") {
+      if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
+      try { return await rhHistory(request, url, env, cors); }
       catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
     }
 
@@ -395,6 +403,93 @@ async function googleAccessToken(env) {
 
 /* ------------------------------ Robinhood snapshot ------------------------------ */
 const RH_KV_KEY = "rh:snapshot";
+const RH_HIST_KEY = "rh:history";
+const RH_HIST_MAX = 2000;
+const RH_HIST_DEDUPE_MS = 60 * 60 * 1000;
+const RH_HIST_RANGES = { "1w": 7, "1m": 30, "3m": 90, "6m": 180, "1y": 365, all: null };
+
+function dayKeyEt(iso) {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(iso));
+}
+
+function historyPoint(total, buyingPower, t) {
+  const ts = new Date(t);
+  if (!Number.isFinite(total) || !Number.isFinite(buyingPower) || Number.isNaN(ts.getTime())) return null;
+  return { t: ts.toISOString(), total, buyingPower };
+}
+
+function compactHistory(pts) {
+  const out = [];
+  for (const p of pts) {
+    const last = out[out.length - 1];
+    if (last && last.total === p.total && last.buyingPower === p.buyingPower) {
+      const dt = new Date(p.t).getTime() - new Date(last.t).getTime();
+      if (dt >= 0 && dt < RH_HIST_DEDUPE_MS && dayKeyEt(last.t) === dayKeyEt(p.t)) continue;
+    }
+    out.push(p);
+  }
+  return out;
+}
+
+async function readHistory(env) {
+  const raw = await env.OTP_KV.get(RH_HIST_KEY);
+  if (!raw) return { points: [] };
+  try {
+    const h = JSON.parse(raw);
+    return { points: Array.isArray(h && h.points) ? h.points : [] };
+  } catch { return { points: [] }; }
+}
+
+async function writeHistory(env, points) {
+  const compact = compactHistory(points).slice(-RH_HIST_MAX);
+  const hist = { points: compact };
+  await env.OTP_KV.put(RH_HIST_KEY, JSON.stringify(hist));
+  return hist;
+}
+
+// If history is empty, seed from the current snapshot (real stored values only).
+async function seedHistoryIfEmpty(env) {
+  const hist = await readHistory(env);
+  if (hist.points.length) return hist;
+  const raw = await env.OTP_KV.get(RH_KV_KEY);
+  if (!raw) return hist;
+  let snap;
+  try { snap = JSON.parse(raw); } catch { return hist; }
+  const p = historyPoint(Number(snap.total), Number(snap.buyingPower), snap.asOf);
+  if (!p) return hist;
+  return writeHistory(env, [p]);
+}
+
+async function appendHistory(env, point) {
+  const p = historyPoint(point.total, point.buyingPower, point.t);
+  if (!p) return seedHistoryIfEmpty(env);
+  const hist = await seedHistoryIfEmpty(env);
+  const pts = hist.points.slice();
+  pts.push(p);
+  pts.sort((a, b) => new Date(a.t).getTime() - new Date(b.t).getTime());
+  return writeHistory(env, pts);
+}
+
+async function rhHistory(request, url, env, cors) {
+  const a = await ownerAuth(request, env, cors);
+  if (a.response) return a.response;
+  const range = (url.searchParams.get("range") || "all").toLowerCase();
+  if (!Object.prototype.hasOwnProperty.call(RH_HIST_RANGES, range)) return json({ error: "invalid_range" }, 400, cors);
+  const hist = await seedHistoryIfEmpty(env);
+  const days = RH_HIST_RANGES[range];
+  let points = hist.points;
+  if (days != null) {
+    const cutoff = Date.now() - days * 86400000;
+    points = points.filter((p) => new Date(p.t).getTime() >= cutoff);
+  }
+  return json({
+    range,
+    points,
+    firstAt: (hist.points[0] && hist.points[0].t) || null,
+    lastAt: (hist.points[hist.points.length - 1] && hist.points[hist.points.length - 1].t) || null,
+  }, 200, cors);
+}
+
 const RECS_KV_KEY = "recs:latest";
 const RECS_MAX_BYTES = 600000;
 
@@ -461,6 +556,7 @@ async function rhSnapshot(request, body, env, cors) {
   if (Number.isNaN(asOf.getTime())) asOf = new Date();
   const snap = { total, buyingPower, holdings, asOf: asOf.toISOString() };
   await env.OTP_KV.put(RH_KV_KEY, JSON.stringify(snap));
+  await appendHistory(env, { t: snap.asOf, total, buyingPower });
   return json({ ok: true, asOf: snap.asOf }, 200, cors);
 }
 
