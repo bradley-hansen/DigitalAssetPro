@@ -449,6 +449,33 @@ button.badge:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
 .holdings li.has-chart,.sym.has-chart{cursor:pointer}
 .holdings li.has-chart:hover{background:rgba(56,189,248,.05)}
 .holdings li.has-chart:focus-visible,.sym.has-chart:focus-visible{outline:2px solid var(--cyan);outline-offset:2px;border-radius:6px}
+/* Ticker looks like a tappable link (opens the price chart). */
+.holdings .sym .ticker,.sym.has-chart .ticker{
+  display:inline-flex;align-items:center;gap:4px;
+  color:var(--cyan);
+  text-decoration:underline dotted;
+  text-decoration-thickness:1px;
+  text-underline-offset:3px;
+  text-decoration-color:rgba(56,189,248,.7);
+  cursor:pointer;
+}
+.holdings .sym .ticker::after,.sym.has-chart .ticker::after{
+  content:"";display:inline-block;width:11px;height:11px;flex:none;
+  background:currentColor;
+  -webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath fill='none' stroke='%23000' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round' d='M1 8.5 4.2 5.4 6.3 7.2 11 2.5M8.2 2.5H11V5.3'/%3E%3C/svg%3E") no-repeat center / contain;
+  mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath fill='none' stroke='%23000' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round' d='M1 8.5 4.2 5.4 6.3 7.2 11 2.5M8.2 2.5H11V5.3'/%3E%3C/svg%3E") no-repeat center / contain;
+}
+.holdings li.has-chart:hover .ticker,.sym.has-chart:hover .ticker,
+.holdings li.has-chart:focus-visible .ticker,.sym.has-chart:focus-visible .ticker{
+  color:#7dd3fc;
+  text-decoration-style:solid;
+  text-decoration-color:currentColor;
+}
+.holdings li.has-chart:active .ticker,.sym.has-chart:active .ticker{color:#0ea5e9}
+@media (max-width:1023px){
+  .holdings li.has-chart{min-height:44px;align-items:center}
+  .sym.has-chart{min-height:44px}
+}
 body.cm-lock{overflow:hidden}
 .cm-backdrop{position:fixed;inset:0;z-index:60;background:rgba(3,7,16,.72);display:flex;align-items:center;justify-content:center;padding:16px}
 .cm-backdrop[hidden]{display:none}

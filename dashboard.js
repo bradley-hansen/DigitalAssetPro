@@ -3,8 +3,8 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=28";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=28";
+import { watchUser, signOutUser } from "./auth.js?v=29";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=29";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -316,7 +316,7 @@ function renderRows(filter = "") {
     chartLink(sym, r.symbol, "stock");
     sym.append(el("span", "ico", r.symbol.replace(".", "").slice(0, 2)));
     const ident = el("div");
-    ident.append(el("b", null, r.symbol), el("small", null, r.name || ""));
+    ident.append(el("b", "ticker", r.symbol), el("small", null, r.name || ""));
     sym.append(ident);
     const price = el("div", "price");
     if (r.price != null) {
@@ -705,7 +705,10 @@ async function loadBalance() {
       const left = document.createElement("span");
       const sym = document.createElement("span");
       sym.className = "sym";
-      sym.textContent = String(h.symbol || "");
+      const tick = document.createElement("span");
+      tick.className = "ticker";
+      tick.textContent = hsym || String(h.symbol || "");
+      sym.append(tick);
       const qty = document.createElement("span");
       qty.className = "qty";
       const crypto = String(h.assetClass || "").toLowerCase() === "crypto";
@@ -1453,7 +1456,7 @@ function renderCryptoRows(filter = "") {
     chartLink(sym, r.symbol, "crypto");
     sym.append(el("span", "ico", r.symbol.slice(0, 2)));
     const ident = el("div");
-    ident.append(el("b", null, r.symbol), el("small", null, r.name || ""));
+    ident.append(el("b", "ticker", r.symbol), el("small", null, r.name || ""));
     sym.append(ident);
     const price = el("div", "price");
     if (ok) {
