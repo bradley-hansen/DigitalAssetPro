@@ -3,10 +3,10 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=53";
-import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi } from "./twofa.js?v=53";
-import { initCoinbase } from "./coinbase-pay.js?v=53";
-import { loadAvatar } from "./account.js?v=53";
+import { watchUser, signOutUser } from "./auth.js?v=54";
+import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi } from "./twofa.js?v=54";
+import { initCoinbase } from "./coinbase-pay.js?v=54";
+import { loadAvatar } from "./account.js?v=54";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -1711,6 +1711,7 @@ const WALLET_ERR = {
   insufficient_gas: "Not enough gas coin to pay for the swap.", amount_too_small: "Minimum is $1.", invalid_amount: "Enter a dollar amount like 10 or 10.50.",
   too_many_pending: "Too many wallet requests are waiting. Approve or cancel some first.", rate_limited: "Too many requests. Try again later.", quote_unavailable: "Couldn't get a price right now. Try again.",
   no_liquidity_quote: "The DEX didn't return a price. Try again.",
+  robinhood_entry_transfer_only: "That's a Robinhood deposit address. Use the Transfer button to send to it.",
   recipient_not_allowlisted: "That address isn't on your Allow list. Add it in Security → Allow list first.", recipient_pending: "That address is still in its 48-hour hold.",
   wrong_network_address: "That's not an EVM address (for example a Solana address).", bad_checksum: "The address checksum doesn't match.", invalid_address: "That isn't a valid address.",
   recipient_is_wallet: "That's this wallet's own address.", recipient_is_contract: "That's a token or router contract, not a wallet.", gas_estimate_failed: "Couldn't estimate the network fee, so the transfer may fail.",
@@ -2210,7 +2211,7 @@ function snShowStep() { $("sn-form").hidden = sn.step !== "form"; $("sn-confirm"
 function snRenderAllow() {
   const a = snAsset(); const box = $("sn-allow"); if (!box) return;
   box.replaceChildren();
-  const entries = a ? allowEntries(a.chain) : [];
+  const entries = a ? allowEntries(a.chain).filter((e) => !e.instant) : [];   // Robinhood MCP addresses are Transfer-only
   if (!entries.length) {
     const p = el("p", "muted small", `No ${a ? CHAIN_INFO[a.chain].label : ""} addresses on your Allow list yet. `);
     const l = document.createElement("a"); l.href = "security.html#allowlist"; l.textContent = "Add one in Security → Allow list"; p.append(l, document.createTextNode(". New addresses can be used after a 48-hour hold."));
@@ -2240,6 +2241,7 @@ function snCheck() {
       r.to = c.address;
       const ent = allowEntries("solana").find((e) => e.address === c.address);      // base58 is case-sensitive: exact match
       if (!ent) r.addrErr = "not_allowlisted";
+      else if (ent.instant) r.addrErr = "robinhood_only";
       else if (ent.left > 0) { r.addrErr = "pending"; r.left = ent.left; r.entry = ent; }
       else r.entry = ent;
     }
@@ -2294,6 +2296,7 @@ function snRender() {
   let m = c.addrErr || "";
   if (m === "not_allowlisted") m = "That address isn't on your Allow list. Add it in Security → Allow list first (new addresses are usable after 48 hours).";
   if (m === "pending") m = `Pending, usable in ${fmtLeft(c.left)}: ${c.entry.label} was added less than 48 hours ago.`;
+  if (m === "robinhood_only") m = "That's a Robinhood deposit address. Use the Transfer button to send to it.";
   toMsg.textContent = m; toMsg.hidden = !m;
   if (a) {
     const nat = CHAIN_INFO[a.chain].native, reserveN = a.chain === "solana" ? SOL_RESERVE : (Number((caps.gasReserve || {})[nat]) || 0);
@@ -2582,7 +2585,7 @@ function trRender() {
   if (ready) ready.hidden = noDest;
   if (noDest) {
     const msg = $("tr-none-msg");
-    if (msg) msg.textContent = `Add your Robinhood ${a ? a.symbol : "SOL"} deposit address in Security > Allow list.`;
+    if (msg) msg.textContent = `Add your Robinhood ${a ? a.symbol : "SOL"} deposit address in Security > Allow list > Robinhood MCP.`;
   }
   const v = walletView || {}, caps = v.caps || {};
   if (a) {
@@ -2613,7 +2616,7 @@ function trQueueGas(c) {
   const key = trGasKey(c), mine = ++tr.seq;
   tr.timer = setTimeout(async () => {
     try {
-      const r = await fetch(API + "/wallet/sol-quote", { method: "POST", headers: { ...(await authHeaders()), "Content-Type": "application/json" }, body: JSON.stringify({ symbol: c.a.symbol, to: c.to, amount: c.raw }) });
+      const r = await fetch(API + "/wallet/sol-quote", { method: "POST", headers: { ...(await authHeaders()), "Content-Type": "application/json" }, body: JSON.stringify({ symbol: c.a.symbol, to: c.to, amount: c.raw, purpose: "transfer_to_robinhood" }) });
       const d = await r.json().catch(() => ({}));
       if (mine !== tr.seq || !tr.open) return;
       const p = (d.problems && d.problems[0]) || (d.error ? d : null);

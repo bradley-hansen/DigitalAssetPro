@@ -1,12 +1,12 @@
 // Security page: Google account (link / change / remove), account info,
 // and custom two-factor switches (SMS via Twilio + authenticator app) backed by the dap-otp Worker.
-import { watchUser, signOutUser } from "./auth.js?v=53";
+import { watchUser, signOutUser } from "./auth.js?v=54";
 import {
   googleInfo, canRemoveGoogle, methodsLabel, hasPassword, linkGoogle, finishLinkRedirect, unlinkGoogle,
   linkError, reauthWithPassword, reauthWithGoogle, normalizePhone,
   loadAvatar, prepareAvatarFile, putAvatar, deleteAvatar, paintAvatar, writeAvatarCache,
-} from "./account.js?v=53";
-import { mfaApi, requireSecondFactor, getStatus, mfaMessage, passkeySupported, addPasskey, passkeySecondFactor, passkeyError, deviceLabel, clearDeviceToken } from "./twofa.js?v=53";
+} from "./account.js?v=54";
+import { mfaApi, requireSecondFactor, getStatus, mfaMessage, passkeySupported, addPasskey, passkeySecondFactor, passkeyError, deviceLabel, clearDeviceToken } from "./twofa.js?v=54";
 
 const $ = (id) => document.getElementById(id);
 let user = null;
@@ -508,6 +508,12 @@ const WS_ERR = {
   allowlist_full: "The Allow list is full (25 addresses). Remove one first.", invalid_threshold: "Enter a threshold between $1 and $1,000,000.", invalid_delay: "Pick 6, 12, 24, or 48 hours.",
   wrong_network_address_sol: "That's an 0x (EVM) address. Pick BSC, Ethereum, or Base for it, or paste a Solana address.", invalid_sol_address: "That isn't a valid Solana address.",
   recipient_off_curve: "That Solana address is a program account, not a wallet.",
+  robinhood_add_separate: "Robinhood addresses are added in the Robinhood MCP section below.", robinhood_address_locked: "A Robinhood address can't be edited. Remove it and add the new one.",
+  sms_not_configured: "Text-message codes aren't set up on your account yet. Turn on text-message 2FA above first.", totp_not_configured: "Turn on the authenticator app above first. A Robinhood address needs an authenticator code, a text code and an email code.",
+  email_not_configured: "Emailed codes aren't available for your account right now, so Robinhood addresses can't be added yet.", email_send_failed: "Couldn't send the email. Try again in a minute.", too_soon: "Wait a minute before asking for another code.",
+  invalid_email_code: "That email code isn't right.", email_code_expired: "The email code expired or wasn't sent. Ask for a new one.",
+  all_codes_required: "Enter all three codes: authenticator, text message and email.", invalid_totp_code: "That authenticator code isn't right. Wait for the next one and try again.", invalid_sms_code: "That text-message code isn't right. Ask for a new one if it expired.",
+  too_many_attempts: "Too many wrong codes. Try again in a few minutes.",
   mfa_not_enabled: "Turn on two-factor authentication above first. These settings need a 2FA check.", rate_limited: "Too many changes. Try again later.", nothing_to_change: "Nothing to change.",
 };
 const wsMsg = (e) => WS_ERR[e] || mfaMessage(e) || `Something went wrong (${e || "error"}).`;
@@ -515,18 +521,18 @@ const wsMoney = (n) => "$" + Number(n).toLocaleString("en-US", { maximumFraction
 const wsNow = () => Date.now() + wsSkew;
 function wsLeft(ms) { const m = Math.max(0, Math.ceil(ms / 60000)), h = Math.floor(m / 60); return h >= 1 ? `${h}h ${m % 60}m` : `${m % 60}m`; }
 function wsApply(d) {
-  ws = { allowlist: d.allowlist || [], protect: d.protect || {}, allowHoldHours: d.allowHoldHours || 48 };
+  ws = { allowlist: d.allowlist || [], protect: d.protect || {}, allowHoldHours: d.allowHoldHours || 48, robinhood: d.robinhood || { smsReady: false, totpReady: false, emailReady: false, phone: "", email: "" } };
   if (d.now) wsSkew = Date.parse(d.now) - Date.now();
   $("ws-loading").hidden = true;
-  renderAllow(); renderProtect();
+  renderAllow(); renderProtect(); renderRh();
 }
 async function loadWalletSec() {
   const r = await mfaApi(user, "/wallet/security/state", {});
   if (!r.ok) { $("ws-loading").textContent = "Couldn't load wallet security (" + (r.data && r.data.error || r.status) + ")."; return; }
   wsApply(r.data);
-  allowRhVisible();
   setWsTab(location.hash === "#transfer-protection" ? "protect" : "allow");
-  if (location.hash === "#allowlist" || location.hash === "#transfer-protection") $("wallet-sec").scrollIntoView({ block: "start" });
+  if (location.hash === "#robinhood") $("rh-section").scrollIntoView({ block: "start" });
+  else if (location.hash === "#allowlist" || location.hash === "#transfer-protection") $("wallet-sec").scrollIntoView({ block: "start" });
   clearInterval(wsTimer); wsTimer = setInterval(() => { if (ws) { renderAllow(); renderProtect(true); } }, 30000);
 }
 function setWsTab(which) {
@@ -539,63 +545,70 @@ function setWsTab(which) {
 $("tab-allow").addEventListener("click", () => setWsTab("allow"));
 $("tab-protect").addEventListener("click", () => setWsTab("protect"));
 const CHAIN_NAME = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana" };
-$("allow-chain").addEventListener("change", () => { $("allow-addr").placeholder = $("allow-chain").value === "solana" ? "Solana address…" : "0x…"; allowRhVisible(); });
+$("allow-chain").addEventListener("change", () => { $("allow-addr").placeholder = $("allow-chain").value === "solana" ? "Solana address…" : "0x…"; });
 const RH_LABEL = "Robinhood MCP (••6892)";
-let wsEditId = null;
-function allowRhVisible() {
-  const sol = $("allow-chain").value === "solana";
-  $("allow-rh-wrap").hidden = !sol;
-  $("allow-rh-hint").hidden = !sol;
-  if (!sol) $("allow-rh").checked = false;
-}
+let wsEditId = null, rhSent = false, rhEmailSent = false;
 function resetAllowForm() {
   wsEditId = null;
   $("allow-label").value = "";
   $("allow-addr").value = "";
-  $("allow-rh").checked = false;
   $("allow-add").textContent = "Add to Allow list";
   $("allow-cancel").hidden = true;
-  allowRhVisible();
 }
 function startAllowEdit(e) {
   wsEditId = e.id;
   $("allow-label").value = e.label;
   $("allow-chain").value = e.chain;
   $("allow-addr").value = e.address;
-  $("allow-rh").checked = e.destination === "robinhood";
   $("allow-add").textContent = "Save changes";
   $("allow-cancel").hidden = false;
-  allowRhVisible();
   $("allow-form").scrollIntoView({ block: "nearest" });
+}
+function allowRow(e, instant) {
+  const left = Date.parse(e.usableAt) - wsNow();
+  const li = document.createElement("li");
+  const main = document.createElement("div"); main.className = "al-main";
+  const b = document.createElement("b"); b.textContent = e.label;
+  const net = document.createElement("span"); net.className = "al-net"; net.textContent = CHAIN_NAME[e.chain] || e.chain; b.append(net);
+  if (e.destination === "robinhood") { const badge = document.createElement("span"); badge.className = "al-badge"; badge.textContent = "Transfer only"; b.append(badge); }
+  const addr = document.createElement("span"); addr.className = "al-addr"; addr.textContent = e.address;
+  const st = document.createElement("span"); st.className = "al-state" + (left > 0 ? " pend" : "");
+  st.textContent = left > 0 ? `Pending, usable in ${wsLeft(left)}` : (instant ? "Active now · approved with authenticator, text and email codes" : "Active");
+  main.append(b, addr, st);
+  const acts = document.createElement("div"); acts.className = "al-actions";
+  if (!instant) {
+    const ed = document.createElement("button"); ed.type = "button"; ed.className = "btn-ghost"; ed.textContent = "Edit"; ed.dataset.id = e.id; ed.dataset.act = "edit"; acts.append(ed);
+  }
+  const rm = document.createElement("button"); rm.type = "button"; rm.className = "btn-danger"; rm.textContent = "Remove"; rm.dataset.id = e.id; rm.dataset.act = "remove";
+  acts.append(rm);
+  li.append(main, acts);
+  return li;
 }
 function renderAllow() {
   if (!ws) return;
   const ul = $("allow-list"); ul.replaceChildren();
-  if (!ws.allowlist.length) { const li = document.createElement("li"); li.className = "muted"; li.textContent = "No addresses yet. Sends are blocked until you add one."; ul.append(li); return; }
-  for (const e of ws.allowlist) {
-    const left = Date.parse(e.usableAt) - wsNow();
-    const li = document.createElement("li");
-    const main = document.createElement("div"); main.className = "al-main";
-    const b = document.createElement("b"); b.textContent = e.label;
-    const net = document.createElement("span"); net.className = "al-net"; net.textContent = CHAIN_NAME[e.chain] || e.chain; b.append(net);
-    if (e.destination === "robinhood") { const badge = document.createElement("span"); badge.className = "al-badge"; badge.textContent = RH_LABEL; b.append(badge); }
-    const addr = document.createElement("span"); addr.className = "al-addr"; addr.textContent = e.address;
-    const st = document.createElement("span"); st.className = "al-state" + (left > 0 ? " pend" : "");
-    st.textContent = left > 0 ? `Pending, usable in ${wsLeft(left)}` : "Active";
-    main.append(b, addr, st);
-    const acts = document.createElement("div"); acts.className = "al-actions";
-    const ed = document.createElement("button"); ed.type = "button"; ed.className = "btn-ghost"; ed.textContent = "Edit"; ed.dataset.id = e.id; ed.dataset.act = "edit";
-    const rm = document.createElement("button"); rm.type = "button"; rm.className = "btn-danger"; rm.textContent = "Remove"; rm.dataset.id = e.id; rm.dataset.act = "remove";
-    acts.append(ed, rm);
-    li.append(main, acts); ul.append(li);
-  }
+  const std = ws.allowlist.filter((e) => !e.instant);
+  if (!std.length) { const li = document.createElement("li"); li.className = "muted"; li.textContent = "No addresses yet. Sends are blocked until you add one."; ul.append(li); }
+  for (const e of std) ul.append(allowRow(e, false));
+  renderRh();
+}
+function renderRh() {
+  if (!ws) return;
+  const ul = $("rh-list"); ul.replaceChildren();
+  const inst = ws.allowlist.filter((e) => e.instant);
+  if (!inst.length) { const li = document.createElement("li"); li.className = "muted"; li.textContent = "No Robinhood addresses yet. The Transfer button needs one."; ul.append(li); }
+  for (const e of inst) ul.append(allowRow(e, true));
+  const rs = ws.robinhood || {};
+  const ready = rs.smsReady && rs.totpReady && rs.emailReady;
+  const note = $("rh-nosms");
+  note.textContent = !rs.totpReady ? WS_ERR.totp_not_configured : (!rs.smsReady ? WS_ERR.sms_not_configured : (!rs.emailReady ? WS_ERR.email_not_configured : ""));
+  note.hidden = !!ready || !ws;
+  for (const id of ["rh-sms", "rh-email", "rh-add", "rh-totp", "rh-sms-code", "rh-email-code", "rh-addr", "rh-label"]) $(id).disabled = !ready;
+  if (ready) { $("rh-sms").textContent = rhSent ? "Text me a new code" : "Text me a code"; $("rh-email").textContent = rhEmailSent ? "Email me a new code" : "Email me a code"; }
 }
 function wsErr(id, m) { show(id, m); }
-$("allow-rh").addEventListener("change", () => {
-  if ($("allow-rh").checked && !$("allow-label").value.trim()) $("allow-label").value = RH_LABEL;
-});
 $("allow-cancel").addEventListener("click", () => { clear(); resetAllowForm(); });
-$("allow-list").addEventListener("click", async (ev) => {
+async function onAllowClick(ev) {
   const b = ev.target.closest("button[data-id]"); if (!b || busy) return;
   const e = ws.allowlist.find((x) => x.id === b.dataset.id); if (!e) return;
   if (b.dataset.act === "edit") { clear(); startAllowEdit(e); return; }
@@ -608,7 +621,9 @@ $("allow-list").addEventListener("click", async (ev) => {
     if (wsEditId === e.id) resetAllowForm();
     wsApply(r.data); show("sec-info", `${e.label} removed from the Allow list.`);
   } finally { busy = false; }
-});
+}
+$("allow-list").addEventListener("click", onAllowClick);
+$("rh-list").addEventListener("click", onAllowClick);
 $("allow-add").addEventListener("click", async () => {
   if (busy) return;
   clear(); wsErr("allow-error", "");
@@ -621,24 +636,66 @@ $("allow-add").addEventListener("click", async () => {
     if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address) && !/^0x/i.test(address)) return wsErr("allow-error", WS_ERR.wrong_network_address);
     if (!/^0x[0-9a-fA-F]{40}$/.test(address)) return wsErr("allow-error", WS_ERR.invalid_address);
   }
-  const destination = chain === "solana" && $("allow-rh").checked ? "robinhood" : "";
   busy = true;
   try {
     if (wsEditId) {
-      const r = await withFresh("/wallet/security/allow/edit", { id: wsEditId, label, chain, address, destination });
+      const r = await withFresh("/wallet/security/allow/edit", { id: wsEditId, label, chain, address });
       if (!r) return;
       if (!r.ok) { const e = r.data && r.data.error; return wsErr("allow-error", wsMsg(chain === "solana" && e === "invalid_address" ? "invalid_sol_address" : e)); }
       const reset = !!(r.data && r.data.holdReset);
       wsApply(r.data); resetAllowForm();
       show("sec-info", reset ? `${label} updated. Because the address changed, a new 48-hour hold has started.` : `${label} updated. The 48-hour hold is unchanged.`);
     } else {
-      const r = await withFresh("/wallet/security/allow/add", { label, chain, address, destination });
+      const r = await withFresh("/wallet/security/allow/add", { label, chain, address });
       if (!r) return;
       if (!r.ok) { const e = r.data && r.data.error; return wsErr("allow-error", wsMsg(chain === "solana" && e === "invalid_address" ? "invalid_sol_address" : e)); }
       wsApply(r.data);
       resetAllowForm();
       show("sec-info", `${label} added. It can receive sends after the 48-hour hold.`);
     }
+  } finally { busy = false; }
+});
+
+$("rh-label").value = RH_LABEL;
+$("rh-sms").addEventListener("click", async () => {
+  if (busy) return;
+  clear(); show("rh-error", "");
+  busy = true;
+  try {
+    const r = await mfaApi(user, "/wallet/security/robinhood/sms", {});
+    if (!r.ok) return show("rh-error", r.data && r.data.error === "rate_limited" ? "Too many text codes requested. Try again later." : wsMsg(r.data && r.data.error));
+    rhSent = true;
+    const n = $("rh-sms-note"); n.textContent = `Sent to ${r.data.phone || "your phone"}.`; n.hidden = false;
+    renderRh(); $("rh-sms-code").focus();
+  } finally { busy = false; }
+});
+$("rh-email").addEventListener("click", async () => {
+  if (busy) return;
+  clear(); show("rh-error", "");
+  busy = true;
+  try {
+    const r = await mfaApi(user, "/wallet/security/robinhood/email", {});
+    if (!r.ok) return show("rh-error", r.data && r.data.error === "rate_limited" ? "Too many email codes requested. Try again later." : wsMsg(r.data && r.data.error));
+    rhEmailSent = true;
+    const n = $("rh-email-note"); n.textContent = `Sent to ${r.data.email || "your email"}.`; n.hidden = false;
+    renderRh(); $("rh-email-code").focus();
+  } finally { busy = false; }
+});
+$("rh-add").addEventListener("click", async () => {
+  if (busy) return;
+  clear(); show("rh-error", "");
+  const label = $("rh-label").value.trim() || RH_LABEL, address = $("rh-addr").value.trim();
+  const totpCode = $("rh-totp").value.trim(), smsCode = $("rh-sms-code").value.trim(), emailCode = $("rh-email-code").value.trim();
+  if (/^0x/i.test(address)) return show("rh-error", WS_ERR.wrong_network_address_sol);
+  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address)) return show("rh-error", WS_ERR.invalid_sol_address);
+  if (!totpCode || !smsCode || !emailCode) return show("rh-error", WS_ERR.all_codes_required);
+  busy = true;
+  try {
+    const r = await mfaApi(user, "/wallet/security/robinhood/add", { label, address, totpCode, smsCode, emailCode });
+    if (!r.ok) { const e = r.data && r.data.error; return show("rh-error", wsMsg(e === "invalid_address" ? "invalid_sol_address" : e)); }
+    wsApply(r.data);
+    $("rh-addr").value = ""; $("rh-totp").value = ""; $("rh-sms-code").value = ""; $("rh-email-code").value = ""; $("rh-label").value = RH_LABEL; rhSent = false; rhEmailSent = false; $("rh-sms-note").hidden = true; $("rh-email-note").hidden = true; renderRh();
+    show("sec-info", `${label} added. It's active now: use the Transfer button on the dashboard.`);
   } finally { busy = false; }
 });
 let protectDirty = false;

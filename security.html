@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=53" />
+  <link rel="stylesheet" href="styles.css?v=54" />
   <!-- Small QR code library (renders the authenticator-app QR locally, in the browser) -->
   <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
@@ -158,10 +158,26 @@
             <div class="field"><label for="allow-label">Label</label><input id="allow-label" type="text" maxlength="40" placeholder="Ledger, Coinbase, …" autocomplete="off" /></div>
             <div class="field"><label for="allow-chain">Network</label><select id="allow-chain"><option value="bsc">BSC</option><option value="eth">Ethereum</option><option value="base">Base</option><option value="solana">Solana</option></select></div>
             <div class="field"><label for="allow-addr">Full address</label><input id="allow-addr" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="0x…" /></div>
-            <label class="al-check" id="allow-rh-wrap" hidden><input id="allow-rh" type="checkbox" /> This is my Robinhood deposit address</label>
-            <p class="sub" id="allow-rh-hint" hidden>Marks it as a Robinhood MCP (••6892) deposit address for the Transfer button. You can flag more than one. Changing only this flag or the label does not restart the 48-hour hold. Changing the address starts a new hold.</p>
             <div id="allow-error" class="alert error" role="alert" hidden></div>
             <div class="sec-actions"><button id="allow-add" class="btn-primary" type="button">Add to Allow list</button><button id="allow-cancel" class="btn-ghost" type="button" hidden>Cancel edit</button></div>
+          </div>
+        
+          <div class="rh-section" id="rh-section">
+            <h3 class="rh-title">Robinhood MCP</h3>
+            <p class="sub">Your Robinhood MCP (••6892) deposit addresses, for the <b>Transfer</b> button only (Solana, SOL). Adding one needs <b>three codes</b>: your authenticator code, a text-message code, and a code we email you. Once added it works right away, with <b>no 48-hour hold</b>, but it can't be used for normal sends. Every transfer still needs your approval and the $25 and $50 limits. To change an address, remove it and add the new one.</p>
+            <div id="rh-nosms" class="alert info" hidden></div>
+            <ul id="rh-list" class="factor-list allow-list"></ul>
+            <div class="setup" id="rh-form">
+              <div class="field"><label for="rh-label">Label</label><input id="rh-label" type="text" maxlength="40" autocomplete="off" /></div>
+              <div class="field"><label for="rh-addr">Solana deposit address</label><input id="rh-addr" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Solana address…" /></div>
+              <div class="rh-step"><button id="rh-sms" class="btn-ghost" type="button">Text me a code</button><span id="rh-sms-note" class="sub" hidden></span></div>
+              <div class="rh-step"><button id="rh-email" class="btn-ghost" type="button">Email me a code</button><span id="rh-email-note" class="sub" hidden></span></div>
+              <div class="field"><label for="rh-totp">1. Authenticator app code</label><input id="rh-totp" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="6 digits" /></div>
+              <div class="field"><label for="rh-sms-code">2. Text message code</label><input id="rh-sms-code" type="text" inputmode="numeric" autocomplete="off" maxlength="8" placeholder="6 digits" /></div>
+              <div class="field"><label for="rh-email-code">3. Email code</label><input id="rh-email-code" type="text" inputmode="numeric" autocomplete="off" maxlength="8" placeholder="6 digits" /></div>
+              <div id="rh-error" class="alert error" role="alert" hidden></div>
+              <div class="sec-actions"><button id="rh-add" class="btn-primary" type="button">Add Robinhood address</button></div>
+            </div>
           </div>
         </div>
         <div id="panel-protect" role="tabpanel" aria-labelledby="tab-protect" hidden>
@@ -204,6 +220,6 @@
     </main>
   </div>
 
-  <script type="module" src="security.js?v=53"></script>
+  <script type="module" src="security.js?v=54"></script>
 </body>
 </html>

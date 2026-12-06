@@ -179,7 +179,7 @@ export function passkeySatisfies(claims) {
 
 /* ------------------------------ handler ------------------------------ */
 export function createMfa(deps) {
-  const { json, verifyIdToken, rateLimit, sha256, pepper, twilioSend, twilioCheck } = deps;
+  const { json, verifyIdToken, rateLimit, sha256, pepper, twilioSend, twilioCheck, rhEmail } = deps;
 
   const load = async (env, uid) => JSON.parse((await env.OTP_KV.get("mfa:" + uid)) || "null") || {};
   const save = (env, uid, s) => env.OTP_KV.put("mfa:" + uid, JSON.stringify(s));
@@ -609,5 +609,57 @@ export function createMfa(deps) {
     return { ok: true, method, sess: await signSession(env, uid) };
   }
 
-  return { handle, handlePublic, guard, requireFresh, requireCode };
+  // ---- Robinhood MCP deposit addresses: THREE codes, all server-checked: authenticator (TOTP), SMS to the enrolled phone, and an
+  // emailed code to the owner's verified email. Nothing else satisfies it (no session, passkey, trusted device or recovery code).
+  // A factor whose provider/enrollment is missing refuses with <factor>_not_configured and the 48h hold stays the only path.
+  // Never returns the phone or email unmasked.
+  const smsConfigured = (env, s) => !!(env.DAP_TWILIO_ACCOUNT_SID && env.DAP_TWILIO_AUTH_TOKEN && s.sms && s.sms.enabled && /^\+[1-9]\d{7,14}$/.test(String(s.sms.phone || "")));
+  const emailMask = (env, claims) => (rhEmail ? rhEmail.configured(env, claims) : "");
+  async function rhStatus(env, claims) {
+    const s = await load(env, claims.sub);
+    return { smsReady: smsConfigured(env, s), totpReady: !!(s.totp && s.totp.enabled), emailReady: !!emailMask(env, claims), phone: s.sms && s.sms.enabled ? mask(s.sms.phone) : "", email: emailMask(env, claims) };
+  }
+  async function rhFactorsReady(env, claims, cors) {
+    const s = await load(env, claims.sub);
+    if (!(s.totp && s.totp.enabled)) return { response: json({ error: "totp_not_configured" }, 503, cors) };
+    if (!smsConfigured(env, s)) return { response: json({ error: "sms_not_configured" }, 503, cors) };
+    if (!emailMask(env, claims)) return { response: json({ error: "email_not_configured" }, 503, cors) };
+    return { s };
+  }
+  // which = "sms" | "email". Rate limits: 5/hour and 10/day per channel.
+  async function sendRobinhoodCode(env, claims, which, cors) {
+    const uid = claims.sub;
+    const f = await rhFactorsReady(env, claims, cors);
+    if (f.response) return f.response;
+    if (!(await rateLimit(env, `rh-${which}:${uid}`, 5, 3600))) return json({ error: "rate_limited", scope: "hour" }, 429, cors);
+    if (!(await rateLimit(env, `rh-${which}-day:${uid}`, 10, 86400))) return json({ error: "rate_limited", scope: "day" }, 429, cors);
+    if (which === "sms") {
+      const r = await twilioSend(env, f.s.sms.phone);
+      if (!r.ok) return json({ error: r.error }, r.status, cors);
+      return json({ ok: true, phone: mask(f.s.sms.phone) }, 200, cors);
+    }
+    const r = await rhEmail.send(env, claims);
+    if (!r.ok) return json({ error: r.error }, r.status, cors);
+    return json({ ok: true, email: r.email }, 200, cors);
+  }
+  // Needs body.totpCode, body.smsCode and body.emailCode. Order: email (check only), authenticator, SMS, then spend the email code,
+  // so a typo in one code doesn't burn the others.
+  async function requireAllFactors(env, claims, body, cors) {
+    const uid = claims.sub;
+    const f = await rhFactorsReady(env, claims, cors);
+    if (f.response) return { response: f.response };
+    const clean = (v) => String(v || "").replace(/\s/g, "");
+    const totpCode = clean(body && body.totpCode), smsCode = clean(body && body.smsCode), emailCode = clean(body && body.emailCode);
+    if (!totpCode || !smsCode || !emailCode) return { response: json({ error: "all_codes_required" }, 401, cors) };
+    if (!(await rateLimit(env, "rh-try:" + uid, 10, 900))) return { response: json({ error: "too_many_attempts" }, 429, cors) };
+    const em = await rhEmail.check(env, claims, emailCode, false);
+    if (!em.ok) return { response: json({ error: em.error }, em.error === "too_many_attempts" ? 429 : 400, cors) };
+    if (!(await checkCode(env, uid, f.s, "totp", totpCode))) return { response: json({ error: "invalid_totp_code" }, 400, cors) };
+    if (!(await checkCode(env, uid, f.s, "sms", smsCode))) return { response: json({ error: "invalid_sms_code" }, 400, cors) };
+    const spent = await rhEmail.check(env, claims, emailCode, true);
+    if (!spent.ok) return { response: json({ error: spent.error }, 400, cors) };
+    return { ok: true, sess: await signSession(env, uid) };
+  }
+
+  return { handle, handlePublic, guard, requireFresh, requireCode, rhStatus, sendRobinhoodCode, requireAllFactors };
 }

@@ -859,20 +859,17 @@ export const ROBINHOOD_MCP_LABEL = "Robinhood MCP (••6892)";
 // Coins the Transfer-to-Robinhood shortcut may send. Keep data-driven so listed coins can be added later.
 export const ROBINHOOD_TRANSFER_SYMBOLS = ["SOL"];
 const MAX_ALLOW = 25;
-function parseDestination(body) {
-  if (body && body.destination === undefined && body.robinhood === undefined) return undefined;
-  if (body && (body.robinhood === true || body.robinhood === "true")) return ROBINHOOD_DEST;
-  const d = String((body && body.destination) || "").trim().toLowerCase();
-  if (!d) return "";
-  if (d === ROBINHOOD_DEST) return ROBINHOOD_DEST;
-  return { error: "invalid_destination" };
-}
+// A Robinhood MCP deposit address that was ADDED through /wallet/security/robinhood/add (owner TOTP + SMS code + emailed code) is `instant`:
+// no 48h hold, and usable only by purpose "transfer_to_robinhood". Nothing else can set `instant`: not allow/add, not allow/edit.
+export const isInstantEntry = (e) => !!(e && e.instant === true && e.destination === ROBINHOOD_DEST && e.factors && e.factors.totp === true && e.factors.sms === true && e.factors.email === true);
+export const entryHoldMs = (e) => (isInstantEntry(e) ? 0 : ALLOW_HOLD_MS);
+export const entryUsableMs = (e) => Date.parse(e.addedAt) + entryHoldMs(e);
 function destField(e) { return e && e.destination === ROBINHOOD_DEST ? ROBINHOOD_DEST : null; }
 async function loadAllow(env) {
   try { const l = JSON.parse((await env.OTP_KV.get(ALLOW_KEY)) || "[]"); return Array.isArray(l) ? l : []; } catch { return []; }
 }
 const allowPublic = (l, now) => l.map((e) => ({ id: e.id, label: e.label, chain: e.chain, address: e.address, addedAt: e.addedAt,
-  destination: destField(e), usableAt: new Date(Date.parse(e.addedAt) + ALLOW_HOLD_MS).toISOString(), pending: now < Date.parse(e.addedAt) + ALLOW_HOLD_MS }));
+  destination: destField(e), instant: isInstantEntry(e), usableAt: new Date(entryUsableMs(e)).toISOString(), pending: now < entryUsableMs(e) }));
 export function findAllowed(list, chain, address) {
   return list.find((e) => e.chain === chain && lc(e.address) === lc(address)) || null;
 }
@@ -961,7 +958,7 @@ export async function planSend(env, cfg, o, list) {
   const problems = [];
   const allowed = findAllowed(await loadAllow(env), o.chain, o.to);
   if (!allowed) problems.push({ error: "recipient_not_allowlisted", to: o.to, chain: o.chain });
-  else if (Date.now() < Date.parse(allowed.addedAt) + ALLOW_HOLD_MS) problems.push({ error: "recipient_pending", usableAt: new Date(Date.parse(allowed.addedAt) + ALLOW_HOLD_MS).toISOString(), label: allowed.label });
+  else if (Date.now() < entryUsableMs(allowed)) problems.push({ error: "recipient_pending", usableAt: new Date(entryUsableMs(allowed)).toISOString(), label: allowed.label });
   const [nPx, tPx, nBal, tBal, gp] = await Promise.all([
     nativeUsd(ch.native), asset.native ? Promise.resolve(null) : tokenUsd(o.symbol),
     nativeBalance(o.chain, addr), asset.native ? Promise.resolve(0n) : erc20Balance(o.chain, asset.address, addr), gasPriceWei(o.chain),
@@ -1423,20 +1420,46 @@ export function createWallet({ json, rateLimit }) {
       if (!(await auth.bot(request))) return json({ error: "unauthorized" }, 401, cors);
       return json(await securityState(env), 200, cors);
     }
-    const m = /^\/wallet\/security\/(state|allow\/add|allow\/remove|allow\/edit|protect|protect\/cancel)\/?$/.exec(path);
+    const m = /^\/wallet\/security\/(state|allow\/add|allow\/remove|allow\/edit|robinhood\/sms|robinhood\/email|robinhood\/add|protect|protect\/cancel)\/?$/.exec(path);
     if (!m || request.method !== "POST") return json({ error: "not_found" }, 404, cors);
     const a = await auth.user(request);
     if (a.response) return a.response;
     let body = {};
     try { body = await request.json(); } catch { body = {}; }
     const act = m[1];
-    if (act === "state") return json(await securityState(env), 200, cors);
+    const rhInfo = async () => { try { return auth.rhStatus ? await auth.rhStatus(a.payload) : { smsReady: false, totpReady: false, emailReady: false, phone: "", email: "" }; } catch { return { smsReady: false, totpReady: false, emailReady: false, phone: "", email: "" }; } };
+    if (act === "state") return json({ ...(await securityState(env)), robinhood: await rhInfo() }, 200, cors);
     if (!(await rateLimit(env, "wallet-sec:" + a.payload.sub, 30, 3600))) return json({ error: "rate_limited" }, 429, cors);
+    const now = Date.now();
+    // Robinhood MCP deposit addresses: owner authenticator code AND a text-message code. Checked here, on the server.
+    if (act === "robinhood/sms" || act === "robinhood/email") {
+      if (!auth.rhCode) return json({ error: act === "robinhood/sms" ? "sms_not_configured" : "email_not_configured" }, 503, cors);
+      return auth.rhCode(a.payload, act === "robinhood/sms" ? "sms" : "email");
+    }
+    if (act === "robinhood/add") {
+      if (!auth.all) return json({ error: "totp_not_configured" }, 503, cors);
+      const label = String(body.label || ROBINHOOD_MCP_LABEL).replace(/[\u0000-\u001f<>]/g, " ").trim().slice(0, 40) || ROBINHOOD_MCP_LABEL;
+      const cfg = await loadConfig(env);
+      const rcp = parseSolRecipient(body.address, cfg.solAddress);       // validates before any code is spent
+      if (rcp.error) return json({ error: rcp.error === "wrong_network_address" ? "wrong_network_address_sol" : rcp.error }, 400, cors);
+      const pre = await loadAllow(env);
+      if (findSolAllowed(pre, rcp.address)) return json({ error: "already_allowlisted" }, 409, cors);
+      if (pre.length >= MAX_ALLOW) return json({ error: "allowlist_full", max: MAX_ALLOW }, 409, cors);
+      const both = await auth.all(a.payload, body);
+      if (both.response) return both.response;
+      const list = await loadAllow(env);                                  // re-read: the codes took a moment
+      if (findSolAllowed(list, rcp.address)) return json({ error: "already_allowlisted" }, 409, cors);
+      const at = new Date().toISOString();
+      const entry = { id: "al_" + newId().slice(3), label, chain: "solana", address: rcp.address, addedAt: at, destination: ROBINHOOD_DEST, instant: true, factors: { totp: true, sms: true, email: true }, approvedAt: at };
+      list.push(entry);
+      await env.OTP_KV.put(ALLOW_KEY, JSON.stringify(list));
+      return json({ ok: true, added: entry.id, ...(await securityState(env)), robinhood: await rhInfo(), ...(both.sess || {}) }, 200, cors);
+    }
     const f = await auth.fresh(request, a.payload, body);
     if (f.response) return f.response;
     const sess = f.sess || {};
-    const reply = async (extra) => json({ ok: true, ...extra, ...(await securityState(env)), ...sess }, 200, cors);
-    const now = Date.now();
+    const reply = async (extra) => json({ ok: true, ...extra, ...(await securityState(env)), robinhood: await rhInfo(), ...sess }, 200, cors);
+    if ((act === "allow/add" || act === "allow/edit") && body.destination !== undefined && String(body.destination || "").trim() !== "") return json({ error: "robinhood_add_separate" }, 400, cors);
     if (act === "allow/add") {
       const label = String(body.label || "").replace(/[\u0000-\u001f<>]/g, " ").trim().slice(0, 40);
       if (!label) return json({ error: "label_required" }, 400, cors);
@@ -1448,10 +1471,7 @@ export function createWallet({ json, rateLimit }) {
         const list = await loadAllow(env);
         if (findSolAllowed(list, rcp.address)) return json({ error: "already_allowlisted" }, 409, cors);
         if (list.length >= MAX_ALLOW) return json({ error: "allowlist_full", max: MAX_ALLOW }, 409, cors);
-        const dest = parseDestination(body);
-        if (dest && dest.error) return json({ error: dest.error }, 400, cors);
         const entry = { id: "al_" + newId().slice(3), label, chain, address: rcp.address, addedAt: new Date(now).toISOString() };
-        if (dest) entry.destination = dest;
         list.push(entry);
         await env.OTP_KV.put(ALLOW_KEY, JSON.stringify(list));
         return reply({ added: entry.id });
@@ -1466,10 +1486,7 @@ export function createWallet({ json, rateLimit }) {
       const list = await loadAllow(env);
       if (findAllowed(list, chain, rcp.address)) return json({ error: "already_allowlisted" }, 409, cors);
       if (list.length >= MAX_ALLOW) return json({ error: "allowlist_full", max: MAX_ALLOW }, 409, cors);
-      const dest = parseDestination(body);
-      if (dest && dest.error) return json({ error: dest.error }, 400, cors);
       const entry = { id: "al_" + newId().slice(3), label, chain, address: rcp.address, addedAt: new Date(now).toISOString() };
-      if (dest) entry.destination = dest;
       list.push(entry);
       await env.OTP_KV.put(ALLOW_KEY, JSON.stringify(list));
       return reply({ added: entry.id });
@@ -1482,12 +1499,8 @@ export function createWallet({ json, rateLimit }) {
       const cur = list[i];
       const label = body.label !== undefined ? String(body.label || "").replace(/[\u0000-\u001f<>]/g, " ").trim().slice(0, 40) : cur.label;
       if (!label) return json({ error: "label_required" }, 400, cors);
-      const destIn = parseDestination(body);
-      if (destIn && destIn.error) return json({ error: destIn.error }, 400, cors);
-      const dest = destIn === undefined ? (cur.destination || "") : destIn;
-      let chain = body.chain !== undefined ? String(body.chain || "").toLowerCase() : cur.chain;
+      const chain = body.chain !== undefined ? String(body.chain || "").toLowerCase() : cur.chain;
       let address = cur.address;
-      let addressChanged = false;
       if (body.address !== undefined || body.chain !== undefined) {
         if (chain === "solana") {
           const cfg = await loadConfig(env);
@@ -1504,18 +1517,18 @@ export function createWallet({ json, rateLimit }) {
           if (blocked.includes(lc(rcp.address))) return json({ error: "recipient_is_contract" }, 400, cors);
           address = rcp.address;
         }
-        addressChanged = chain !== cur.chain || address !== cur.address;
       }
+      const addressChanged = chain !== cur.chain || address !== cur.address;
+      // A Robinhood (instant) entry's address is locked: a different address is a NEW entry that needs both factors again.
+      if (addressChanged && isInstantEntry(cur)) return json({ error: "robinhood_address_locked" }, 400, cors);
       if (!addressChanged) {
-        cur.label = label;
-        if (dest) cur.destination = dest; else delete cur.destination;
+        cur.label = label;                                                // label only: the entry, its id and its hold are unchanged
         await env.OTP_KV.put(ALLOW_KEY, JSON.stringify(list));
         return reply({ updated: id, holdUnchanged: true });
       }
       const dup = chain === "solana" ? findSolAllowed(list, address) : findAllowed(list, chain, address);
       if (dup && dup.id !== cur.id) return json({ error: "already_allowlisted" }, 409, cors);
-      const entry = { id: "al_" + newId().slice(3), label, chain, address, addedAt: new Date(now).toISOString() };
-      if (dest) entry.destination = dest;
+      const entry = { id: "al_" + newId().slice(3), label, chain, address, addedAt: new Date(now).toISOString() };   // new entry, new 48h hold, never instant
       list.splice(i, 1);
       list.push(entry);
       await env.OTP_KV.put(ALLOW_KEY, JSON.stringify(list));

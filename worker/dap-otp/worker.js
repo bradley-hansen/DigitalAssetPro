@@ -144,7 +144,7 @@ export default {
 
     if (url.pathname === "/wallet" || url.pathname.startsWith("/wallet/") || url.pathname === "/bot/wallet" || url.pathname.startsWith("/bot/wallet/")) {
       if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
-      try { return await wallet.handle(request, url, env, ctx, cors, { user: (r) => ownerAuth(r, env, cors), bot: (r) => syncAuth(r, env), fresh: (r, claims, body) => mfa.requireFresh(r, env, claims, body, cors) }); }
+      try { return await wallet.handle(request, url, env, ctx, cors, { user: (r) => ownerAuth(r, env, cors), bot: (r) => syncAuth(r, env), fresh: (r, claims, body) => mfa.requireFresh(r, env, claims, body, cors), rhStatus: (claims) => mfa.rhStatus(env, claims), rhCode: (claims, which) => mfa.sendRobinhoodCode(env, claims, which, cors), all: (claims, body) => mfa.requireAllFactors(env, claims, body, cors) }); }
       catch (err) { console.error("wallet route error", String(err && err.message || "error").slice(0, 120)); return json({ error: "server_error" }, 500, cors); }
     }
 
@@ -343,6 +343,63 @@ async function otpVerify(body, env, cors) {
   await env.OTP_KV.put("ev:" + email, "1", { expirationTtl: VERIFIED_TTL });
   return json({ ok: true }, 200, cors);
 }
+
+
+/* ------------------------------ Robinhood MCP approval: emailed code (third factor) ------------------------------ */
+// The code goes ONLY to the signed-in owner's verified email (from the Firebase ID token, or the single email in DAP_OWNER_EMAILS
+// when the token carries none). Never a client-supplied address. Stored hashed, single use, 10 min, 5 tries.
+function rhOwnerEmail(env, claims) {
+  const e = normEmail(claims && claims.email);
+  if (validEmail(e) && claims.email_verified !== false) return e;
+  const emails = ownerList(env).filter((x) => x.includes("@")).map(normEmail).filter(validEmail);
+  const uid = String((claims && (claims.sub || claims.user_id)) || "");
+  if (!e && emails.length === 1 && ownerList(env).includes(uid)) return emails[0];
+  return "";
+}
+const maskEmail = (e) => { const [u, d] = String(e || "").split("@"); return u && d ? `${u[0]}•••@${d}` : ""; };
+const rhEmail = {
+  configured: (env, claims) => (env.DAP_RESEND_API_KEY && env.FROM_EMAIL && rhOwnerEmail(env, claims) ? maskEmail(rhOwnerEmail(env, claims)) : ""),
+  async send(env, claims) {
+    const email = rhOwnerEmail(env, claims);
+    if (!env.DAP_RESEND_API_KEY || !env.FROM_EMAIL || !email) return { ok: false, error: "email_not_configured", status: 503 };
+    const uid = claims.sub;
+    if (await env.OTP_KV.get("rhem-cool:" + uid)) return { ok: false, error: "too_soon", status: 429 };
+    const code = sixDigits();
+    const rec = { hash: await sha256(`${await pepper(env)}:rh:${uid}:${email}:${code}`), attempts: 0, exp: Date.now() + OTP_TTL * 1000 };
+    await env.OTP_KV.put("rhem:" + uid, JSON.stringify(rec), { expirationTtl: OTP_TTL });
+    await env.OTP_KV.put("rhem-cool:" + uid, "1", { expirationTtl: 60 });
+    const res = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${env.DAP_RESEND_API_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        from: env.FROM_EMAIL, to: [email],
+        subject: `${code} is your DigitalAssetPro Robinhood address code`,
+        text: `Your DigitalAssetPro code for approving a Robinhood MCP deposit address is ${code}. It expires in 10 minutes.\n\nIf you didn't request this, don't share the code. Someone may be trying to add an address to your wallet's Allow list.`,
+        html: `<div style="font-family:Arial,sans-serif;font-size:15px;color:#111"><p>Your code for approving a Robinhood MCP deposit address is:</p><p style="font-size:28px;font-weight:bold;letter-spacing:6px">${code}</p><p>It expires in 10 minutes. If you didn't request this, don't share it: someone may be trying to add an address to your wallet's Allow list.</p></div>`,
+      }),
+    });
+    if (!res.ok) { console.error("resend rh", res.status); await env.OTP_KV.delete("rhem:" + uid); return { ok: false, error: "email_send_failed", status: 502 }; }
+    return { ok: true, email: maskEmail(email) };
+  },
+  // consume=false only checks (a wrong code still counts as an attempt); consume=true also spends the code.
+  async check(env, claims, code, consume) {
+    const uid = claims.sub, email = rhOwnerEmail(env, claims);
+    code = String(code || "").trim();
+    if (!email || !/^\d{6}$/.test(code)) return { ok: false, error: "invalid_email_code" };
+    const raw = await env.OTP_KV.get("rhem:" + uid);
+    if (!raw) return { ok: false, error: "email_code_expired" };
+    const rec = JSON.parse(raw);
+    if (rec.attempts >= MAX_ATTEMPTS) { await env.OTP_KV.delete("rhem:" + uid); return { ok: false, error: "too_many_attempts" }; }
+    if (!timingSafeEqual(rec.hash, await sha256(`${await pepper(env)}:rh:${uid}:${email}:${code}`))) {
+      rec.attempts += 1;
+      if (rec.attempts >= MAX_ATTEMPTS) await env.OTP_KV.delete("rhem:" + uid);
+      else await env.OTP_KV.put("rhem:" + uid, JSON.stringify(rec), { expirationTtl: Math.max(60, Math.floor((rec.exp - Date.now()) / 1000)) });
+      return { ok: false, error: "invalid_email_code" };
+    }
+    if (consume) await env.OTP_KV.delete("rhem:" + uid);
+    return { ok: true };
+  },
+};
 
 /* ------------------------------ phone (Twilio Verify) ------------------------------ */
 function twilioAuth(env) {
@@ -843,7 +900,8 @@ async function verifyIdTokenFromRequest(request, env) {
   if (!t) throw new Error("unauthorized");
   return verifyFirebaseIdToken(t, env);
 }
-const mfa = createMfa({ json, verifyIdToken: verifyIdTokenFromRequest, rateLimit, sha256, pepper, twilioSend, twilioCheck });
+const mfa = createMfa({ json, verifyIdToken: verifyIdTokenFromRequest, rateLimit, sha256, pepper, twilioSend, twilioCheck, rhEmail });
+export { rhEmail };
 const chart = createChart({ json });
 const activity = createActivity({ json });
 const avatar = createAvatar({ json, rateLimit });

@@ -19,7 +19,7 @@ import {
   TOKENS, SPL_TOKEN, SPL_TOKEN_2022, b58decode, b58encode, associatedTokenAddress, solRpc, normalizeSolAddress,
   solTokenUsd, loadProtect, rollingSendUsd, holdActive, ALLOW_HOLD_MS,
   spentToday, setStatus, saveOrder, loadAllow, fromAmount, nativeUsdPx, etDate,
-  ROBINHOOD_DEST, ROBINHOOD_TRANSFER_SYMBOLS,
+  ROBINHOOD_DEST, ROBINHOOD_TRANSFER_SYMBOLS, isInstantEntry, entryUsableMs,
 } from "./wallet.js";
 import { approvalStatus, markApprovalUsed } from "./approval-core.js";
 
@@ -345,7 +345,12 @@ export async function planSolSend(env, cfg, o, list, opts = {}) {
   if (rcp.error) problems.push({ error: rcp.error, to: o.to });
   const allowed = findSolAllowed(await loadAllow(env), o.to);
   if (!allowed) problems.push({ error: "recipient_not_allowlisted", to: o.to, chain: "solana" });
-  else if (now < Date.parse(allowed.addedAt) + ALLOW_HOLD_MS) problems.push({ error: "recipient_pending", usableAt: new Date(Date.parse(allowed.addedAt) + ALLOW_HOLD_MS).toISOString(), label: allowed.label });
+  else if (now < entryUsableMs(allowed)) problems.push({ error: "recipient_pending", usableAt: new Date(entryUsableMs(allowed)).toISOString(), label: allowed.label });
+  // A Robinhood (instant) address has no hold but is Transfer-only and SOL-only. Re-checked at every plan, including at execution.
+  if (allowed && isInstantEntry(allowed)) {
+    if (o.purpose !== "transfer_to_robinhood") problems.push({ error: "robinhood_entry_transfer_only", to: o.to });
+    else if (!ROBINHOOD_TRANSFER_SYMBOLS.includes(asset.symbol)) problems.push({ error: "robinhood_unsupported_asset", symbol: asset.symbol, allowed: ROBINHOOD_TRANSFER_SYMBOLS.slice() });
+  }
   if (o.purpose === "transfer_to_robinhood") {
     if (!ROBINHOOD_TRANSFER_SYMBOLS.includes(asset.symbol)) problems.push({ error: "robinhood_unsupported_asset", symbol: asset.symbol, allowed: ROBINHOOD_TRANSFER_SYMBOLS.slice() });
     if (!allowed || allowed.destination !== ROBINHOOD_DEST) problems.push({ error: "not_robinhood_destination", to: o.to });
