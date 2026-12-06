@@ -13,10 +13,13 @@
 //   GET  /bot/approvals                          approved, unexpired, unexecuted requests (+ hash) and, separately, ones that are approved but blocked
 //   GET  /bot/approvals/:venue/:id               re-verify one request right before executing it (hash, expiry, used, limits). Sends nothing.
 //   POST /bot/approvals/:venue/:id/executed      {result?, robinhoodOrderId?, message?} marks the approval used (single use). Idempotent.
+// On a successful website approval the Worker also signs and POSTs {type:"order_approved", venue, id, approvedAt, expiresAt}
+// to DAP_ORDER_WEBHOOK_URL (same HMAC / X-DAP-Webhook-Signature as order.created and balance_refresh). No code or secret is included.
+// A failed webhook does not fail the approval (best effort, waitUntil).
 // Execution re-checks everything server-side: wallet execute (confirm:"approved_on_website") re-plans with $25/trade, $50/day, gas reserve,
 // allowlist + 48h hold and the transfer-protection hold; verify for Robinhood orders re-checks buying power.
 import { approvalStatus, orderHash, markApprovalUsed, APPROVAL_TTL_MS } from "./approval-core.js";
-import { loadList as loadRh, saveList as saveRh, buyingPowerFromSnap, maxBuyUsd } from "./orders.js";
+import { loadList as loadRh, saveList as saveRh, buyingPowerFromSnap, maxBuyUsd, postSignedWebhook } from "./orders.js";
 import { loadList as loadWal, saveList as saveWal, planTrade, planSend, loadConfig, holdActive } from "./wallet.js";
 
 const VENUES = ["robinhood", "wallet"];
@@ -59,7 +62,7 @@ export function createApprovals({ json, rateLimit }) {
     return {};
   }
 
-  async function approve(request, env, cors, auth) {
+  async function approve(request, env, cors, auth, ctx) {
     const a = await auth.user(request);
     if (a.response) return a.response;
     if (!(await rateLimit(env, "approvals:" + a.payload.sub, 30, 3600))) return json({ error: "rate_limited" }, 429, cors);
@@ -94,6 +97,12 @@ export function createApprovals({ json, rateLimit }) {
         approved.push({ venue, id: o.id, hash: o.approval.hash, approvedAt: o.approval.approvedAt, expiresAt: o.approval.expiresAt });
       }
       await lists[venue].save(env, l);
+    }
+    // Wake the order-requests routine inside the 15-minute window. Best effort: a failed POST never fails the approval.
+    if (approved.length && env.DAP_ORDER_WEBHOOK_URL) {
+      const jobs = approved.map((a) => postSignedWebhook(env, { type: "order_approved", venue: a.venue, id: a.id, approvedAt: a.approvedAt, expiresAt: a.expiresAt }).catch(() => 0));
+      const p = Promise.all(jobs);
+      if (ctx && ctx.waitUntil) ctx.waitUntil(p); else await p;
     }
     return json({ ok: true, approved, failed, ...(c.sess || {}) }, 200, cors);
   }
@@ -156,7 +165,7 @@ export function createApprovals({ json, rateLimit }) {
   async function handle(request, url, env, ctx, cors, auth) {
     const path = url.pathname;
     let m = /^\/approvals\/(approve|revoke)\/?$/.exec(path);
-    if (m && request.method === "POST") return m[1] === "approve" ? approve(request, env, cors, auth) : revoke(request, env, cors, auth);
+    if (m && request.method === "POST") return m[1] === "approve" ? approve(request, env, cors, auth, ctx) : revoke(request, env, cors, auth);
     m = /^\/bot\/approvals(?:\/(robinhood|wallet)\/([A-Za-z0-9_]{4,64})(?:\/(executed))?)?\/?$/.exec(path);
     if (m) {
       if (!(await auth.bot(request))) return json({ error: "unauthorized" }, 401, cors);
