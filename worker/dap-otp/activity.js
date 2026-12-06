@@ -389,16 +389,43 @@ async function loadChainActivity(env, chain, address, prices) {
   }
 }
 
-const SOL_CACHE_KEY = (addr) => "activity:chain:solana:v4:" + String(addr || "");
+const SOL_CACHE_KEY = (addr) => "activity:chain:solana:v5:" + String(addr || "");
 const SOL_SIG_LIMIT = 12;
+const SOL_CACHE_TTL_MS = 60 * 1000;
 const pubkey = (k) => typeof k === "string" ? k : (k && (k.pubkey || k.toString())) || "";
+
+// preBalances/postBalances follow static keys, then loaded writable, then loaded readonly.
+// jsonParsed accountKeys often already include lookup-table accounts; only append leftovers.
+export function solAccountKeys(tx) {
+  const msg = (tx && tx.transaction && tx.transaction.message) || {};
+  const staticKeys = (msg.accountKeys && msg.accountKeys.length ? msg.accountKeys : (msg.staticAccountKeys || [])).map(pubkey).filter(Boolean);
+  const loaded = (tx && tx.meta && tx.meta.loadedAddresses) || {};
+  const extra = [...(loaded.writable || []), ...(loaded.readonly || [])].map(pubkey).filter(Boolean);
+  const keys = staticKeys.slice();
+  const preLen = ((tx && tx.meta && tx.meta.preBalances) || []).length;
+  if (extra.length && keys.length < preLen) {
+    const have = new Set(keys);
+    for (const k of extra) if (!have.has(k)) { have.add(k); keys.push(k); }
+  }
+  return keys;
+}
+
+async function solOwnerTip(owner) {
+  try {
+    const r = await solRpc("getSignaturesForAddress", [owner, { limit: 1 }]);
+    const s = Array.isArray(r) && r[0];
+    return s && s.signature ? s.signature : "";
+  } catch {
+    return null;
+  }
+}
 
 export function rowsFromSolTx(tx, owner, prices = {}) {
   if (!tx || !tx.meta || tx.meta.err) return [];
   const sig = (tx.transaction && (tx.transaction.signatures || [])[0]) || null;
   if (!sig) return [];
   const at = tx.blockTime ? new Date(tx.blockTime * 1000).toISOString() : new Date().toISOString();
-  const keys = ((tx.transaction.message || {}).accountKeys || []).map(pubkey);
+  const keys = solAccountKeys(tx);
   const out = [];
   const usdVal = (qty, px) => { const v = qty * px; if (!Number.isFinite(v)) return null; return Math.abs(v) < 0.01 ? round(v, 6) : round(v, 2); };
   const row = (type, symbol, qty) => {
@@ -459,8 +486,14 @@ async function solActivityAddresses(owner) {
 async function loadSolActivity(env, solAddr, prices) {
   const key = SOL_CACHE_KEY(solAddr);
   const cached = await (async () => { try { return JSON.parse((await env.OTP_KV.get(key)) || "null"); } catch { return null; } })();
-  const fresh = cached && cached.at && (Date.now() - Date.parse(cached.at) < CACHE_TTL_MS) && Array.isArray(cached.rows);
-  if (fresh) return { rows: cached.rows, stale: false, error: null };
+  const ageMs = cached && cached.at ? Date.now() - Date.parse(cached.at) : Infinity;
+  const usable = cached && Array.isArray(cached.rows) && Number.isFinite(ageMs);
+  if (usable && ageMs < SOL_CACHE_TTL_MS) {
+    const tip = await solOwnerTip(solAddr);
+    // Same owner tip (or the tip check failed): reuse the short cache. A new native SOL
+    // deposit always changes the owner's newest signature, so it is not served stale.
+    if (tip == null || tip === (cached.tip || "")) return { rows: cached.rows, stale: false, error: null };
+  }
   try {
     const addrs = await solActivityAddresses(solAddr);
     let sigOk = 0, sigErr = 0;
@@ -479,7 +512,7 @@ async function loadSolActivity(env, solAddr, prices) {
     const list = [...bySig.values()].sort((a, b) => (b.blockTime || 0) - (a.blockTime || 0)).slice(0, SOL_SIG_LIMIT);
     // Finalized transactions never change: keep each slimmed tx in KV by signature, so a later flaky RPC read
     // can't drop it, and fetch only the ones we don't have yet (retrying each).
-    const slim = (tx) => ({ blockTime: tx.blockTime, meta: { err: tx.meta.err, fee: tx.meta.fee, preBalances: tx.meta.preBalances, postBalances: tx.meta.postBalances, preTokenBalances: tx.meta.preTokenBalances || [], postTokenBalances: tx.meta.postTokenBalances || [] }, transaction: { signatures: tx.transaction.signatures, message: { accountKeys: ((tx.transaction.message || {}).accountKeys || []).map(pubkey) } } });
+    const slim = (tx) => ({ blockTime: tx.blockTime, meta: { err: tx.meta.err, fee: tx.meta.fee, preBalances: tx.meta.preBalances, postBalances: tx.meta.postBalances, preTokenBalances: tx.meta.preTokenBalances || [], postTokenBalances: tx.meta.postTokenBalances || [], loadedAddresses: tx.meta.loadedAddresses || { writable: [], readonly: [] } }, transaction: { signatures: tx.transaction.signatures, message: { accountKeys: solAccountKeys(tx) } } });
     const getTx = async (sig) => {
       const k = "activity:soltx:" + sig;
       try { const c = JSON.parse((await env.OTP_KV.get(k)) || "null"); if (c && c.meta) return c; } catch { /* refetch */ }
@@ -504,7 +537,9 @@ async function loadSolActivity(env, solAddr, prices) {
       const have = new Set(rows.map((r) => r.id));
       return { rows: [...rows, ...prev.filter((r) => !have.has(r.id)).map((r) => ({ ...r, stale: true }))], stale: true, error: "sol_partial" };
     }
-    try { await env.OTP_KV.put(key, JSON.stringify({ at: new Date().toISOString(), rows }), { expirationTtl: 7 * 86400 }); } catch { /* best effort */ }
+    const ownerPack = packs[0];
+    const ownerTip = (Array.isArray(ownerPack) && ownerPack[0] && ownerPack[0].signature) || "";
+    try { await env.OTP_KV.put(key, JSON.stringify({ at: new Date().toISOString(), rows, tip: ownerTip }), { expirationTtl: 7 * 86400 }); } catch { /* best effort */ }
     return { rows, stale: false, error: null };
   } catch (e) {
     if (cached && Array.isArray(cached.rows) && cached.rows.length) {

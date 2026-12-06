@@ -3,10 +3,10 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=50";
-import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi } from "./twofa.js?v=50";
-import { initCoinbase } from "./coinbase-pay.js?v=50";
-import { loadAvatar } from "./account.js?v=50";
+import { watchUser, signOutUser } from "./auth.js?v=51";
+import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi } from "./twofa.js?v=51";
+import { initCoinbase } from "./coinbase-pay.js?v=51";
+import { loadAvatar } from "./account.js?v=51";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -1265,12 +1265,23 @@ async function loadWallet() {
     const d = await r.json().catch(() => ({}));
     if (seq !== walletSeq) return;
     if (!r.ok) throw new Error(d.error || String(r.status));
+    const prevQty = {};
+    if (walletView) for (const a of walletAssets(walletView)) prevQty[a.symbol] = a.qty;
     walletView = mergeWalletView(walletView, d);
     if (d.serverNow) serverSkewMs = Date.parse(d.serverNow) - Date.now();
     if (sw.open) swRender();
     if (sn.open) snRender();
     if (acctMode === "wallet") renderWalletBalance(walletView);
     if (wd.open) renderWalletDetail();
+    // A new deposit shows up in the balance first; refetch history for any coin whose qty changed.
+    if (walletView) {
+      for (const a of walletAssets(walletView)) {
+        if (prevQty[a.symbol] === a.qty) continue;
+        txCache.delete(a.symbol);
+        if (wd.open && wd.sym === a.symbol) loadTxHistory("wd", a.symbol);
+        if (cm.open && cm.wallet && cm.sym === a.symbol) loadTxHistory("cm", a.symbol);
+      }
+    }
   } catch {
     if (seq !== walletSeq || acctMode !== "wallet") return;
     if (walletView && walletView.address) {
