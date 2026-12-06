@@ -219,7 +219,7 @@ export function normalizeSolAddress(s) {
   return a;
 }
 
-async function solRpc(method, params) {
+export async function solRpc(method, params) {
   const i = rpcRotate.solana = ((rpcRotate.solana || 0) + 1) % SOL_RPCS.length;
   const urls = SOL_RPCS.slice(i).concat(SOL_RPCS.slice(0, i));
   const batch = Math.min(3, urls.length);
@@ -257,6 +257,13 @@ async function solTokenUsd(sym) {
   const mint = t && t.solana;
   if (!mint) throw new Error("price_unavailable");
   return memoize("px:" + sym, 30000, async () => {
+    if (t.gtPool) {
+      try {
+        const r = await fetch("https://api.geckoterminal.com/api/v2/networks/solana/pools/" + t.gtPool, { headers: { Accept: "application/json" } });
+        const d = r.ok ? Number((((await r.json()).data || {}).attributes || {}).base_token_price_usd) : NaN;
+        if (d > 0) return d;
+      } catch { /* next */ }
+    }
     try {
       const r = await fetch("https://api.dexscreener.com/latest/dex/tokens/" + mint, { headers: { Accept: "application/json", "User-Agent": "dap-otp-wallet/1.0" } });
       if (r.ok) {
@@ -271,13 +278,6 @@ async function solTokenUsd(sym) {
       const d = r.ok ? Number((((await r.json()).data || {}).attributes || {}).price_usd) : NaN;
       if (d > 0) return d;
     } catch { /* next */ }
-    if (t.gtPool) {
-      try {
-        const r = await fetch("https://api.geckoterminal.com/api/v2/networks/solana/pools/" + t.gtPool, { headers: { Accept: "application/json" } });
-        const d = r.ok ? Number((((await r.json()).data || {}).attributes || {}).base_token_price_usd) : NaN;
-        if (d > 0) return d;
-      } catch { /* next */ }
-    }
     try {
       const r = await fetch("https://lite-api.jup.ag/price/v2?ids=" + encodeURIComponent(mint), { headers: { Accept: "application/json" } });
       const d = r.ok ? await r.json() : null;

@@ -7,9 +7,10 @@
 //      Also the DAP /orders queue for that symbol (dashboard / Gemini / bot). Never talks to Robinhood itself.
 //   2. Hot-wallet /wallet/orders and on-chain history for the configured 0x address
 //      (native transfers in/out, ERC-20 transfers, via a free explorer API; last-good in KV if the explorer flakes).
+//      Solana: getSignaturesForAddress + getParsedTransaction on public RPCs when solAddress is set (SOL and USDAILY); last-good in KV.
 // Nothing here places, previews, or cancels an order, and nothing calls get_accounts.
 
-import { TOKENS, CHAINS, loadConfig, keyAddress } from "./wallet.js";
+import { TOKENS, CHAINS, loadConfig, keyAddress, solRpc, normalizeSolAddress } from "./wallet.js";
 
 const RH_TX_KEY = "rh:transactions";
 const RH_TX_MAX = 500;
@@ -20,7 +21,7 @@ const LAST_KEY = (symbol) => "activity:lastgood:" + String(symbol || "").toUpper
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const UA = "dap-otp-activity/1.0 (+https://digitalassetpro.io)";
 
-export const EXPLORER_TX = { eth: "https://etherscan.io/tx/", bsc: "https://bscscan.com/tx/", base: "https://basescan.org/tx/" };
+export const EXPLORER_TX = { eth: "https://etherscan.io/tx/", bsc: "https://bscscan.com/tx/", base: "https://basescan.org/tx/", solana: "https://solscan.io/tx/" };
 // Free etherscan-compatible explorers. Prefer Blockscout for ETH (Routescan 429s from Workers).
 const EXPLORERS = {
   eth: [
@@ -388,6 +389,77 @@ async function loadChainActivity(env, chain, address, prices) {
   }
 }
 
+const SOL_CACHE_KEY = (addr) => "activity:chain:solana:" + String(addr || "");
+const SOL_SIG_LIMIT = 12;
+const pubkey = (k) => typeof k === "string" ? k : (k && (k.pubkey || k.toString())) || "";
+
+export function rowsFromSolTx(tx, owner, prices = {}) {
+  if (!tx || !tx.meta || tx.meta.err) return [];
+  const sig = (tx.transaction && (tx.transaction.signatures || [])[0]) || null;
+  if (!sig) return [];
+  const at = tx.blockTime ? new Date(tx.blockTime * 1000).toISOString() : new Date().toISOString();
+  const keys = ((tx.transaction.message || {}).accountKeys || []).map(pubkey);
+  const out = [];
+  const usdVal = (qty, px) => { const v = qty * px; if (!Number.isFinite(v)) return null; return Math.abs(v) < 0.01 ? round(v, 6) : round(v, 2); };
+  const row = (type, symbol, qty) => {
+    const px = FINITE(prices[symbol]);
+    return {
+      id: "onchain:solana:" + sig + ":" + type + ":" + symbol, at, type, symbol, qty,
+      price: px, value: px != null ? usdVal(qty, px) : null,
+      status: "confirmed", venue: "hot_wallet", source: "onchain", chain: "solana",
+      txHash: sig, explorerUrl: EXPLORER_TX.solana + sig,
+    };
+  };
+  const i = keys.findIndex((k) => k === owner);
+  if (i >= 0) {
+    const pre = Number((tx.meta.preBalances || [])[i] || 0), post = Number((tx.meta.postBalances || [])[i] || 0);
+    const fee = keys[0] === owner ? Number(tx.meta.fee || 0) : 0;
+    const moved = post - pre + fee;
+    if (moved !== 0) out.push(row(moved > 0 ? "deposit" : "withdraw", "SOL", Math.abs(moved) / 1e9));
+  }
+  const byIdx = {};
+  for (const b of tx.meta.preTokenBalances || []) if (b && b.owner === owner) byIdx[b.accountIndex] = { pre: b, post: null };
+  for (const b of tx.meta.postTokenBalances || []) if (b && b.owner === owner) { byIdx[b.accountIndex] = byIdx[b.accountIndex] || { pre: null, post: null }; byIdx[b.accountIndex].post = b; }
+  const rawAmt = (b) => BigInt(String((b && b.uiTokenAmount && b.uiTokenAmount.amount) || "0"));
+  for (const { pre, post } of Object.values(byIdx)) {
+    const info = post || pre;
+    const mint = info && info.mint;
+    const hit = Object.entries(TOKENS).find(([, t]) => t.solana === mint);
+    if (!hit) continue;
+    const [sym, t] = hit;
+    const delta = rawAmt(post) - rawAmt(pre);
+    if (delta === 0n) continue;
+    const qty = Number(delta < 0n ? -delta : delta) / (10 ** Number(t.decimals || 0));
+    if (!(qty > 0)) continue;
+    out.push(row(delta > 0n ? "deposit" : "withdraw", sym, qty));
+  }
+  return out;
+}
+
+async function loadSolActivity(env, solAddr, prices) {
+  const key = SOL_CACHE_KEY(solAddr);
+  const cached = await (async () => { try { return JSON.parse((await env.OTP_KV.get(key)) || "null"); } catch { return null; } })();
+  const fresh = cached && cached.at && (Date.now() - Date.parse(cached.at) < CACHE_TTL_MS) && Array.isArray(cached.rows);
+  if (fresh) return { rows: cached.rows, stale: false, error: null };
+  try {
+    const sigs = await solRpc("getSignaturesForAddress", [solAddr, { limit: SOL_SIG_LIMIT }]);
+    const list = (Array.isArray(sigs) ? sigs : []).filter((s) => s && s.signature && !s.err).slice(0, SOL_SIG_LIMIT);
+    const rows = [];
+    for (let i = 0; i < list.length; i += 4) {
+      const chunk = list.slice(i, i + 4);
+      const txs = await Promise.all(chunk.map((s) => solRpc("getTransaction", [s.signature, { encoding: "jsonParsed", maxSupportedTransactionVersion: 0, commitment: "confirmed" }]).catch(() => null)));
+      for (const tx of txs) rows.push(...rowsFromSolTx(tx, solAddr, prices));
+    }
+    try { await env.OTP_KV.put(key, JSON.stringify({ at: new Date().toISOString(), rows }), { expirationTtl: 7 * 86400 }); } catch { /* best effort */ }
+    return { rows, stale: false, error: null };
+  } catch (e) {
+    if (cached && Array.isArray(cached.rows) && cached.rows.length) {
+      return { rows: cached.rows.map((r) => ({ ...r, stale: true })), stale: true, error: String(e && e.message || e).slice(0, 80) };
+    }
+    return { rows: [], stale: false, error: String(e && e.message || e).slice(0, 80) };
+  }
+}
+
 async function spotPrices() {
   const out = {};
   try {
@@ -398,6 +470,18 @@ async function spotPrices() {
     const r = await fetch("https://api.exchange.coinbase.com/products/BNB-USD/ticker", { headers: { Accept: "application/json", "User-Agent": UA } });
     if (r.ok) { const p = Number((await r.json()).price); if (p > 0) out.BNB = p; }
   } catch { /* next */ }
+  try {
+    const r = await fetch("https://api.exchange.coinbase.com/products/SOL-USD/ticker", { headers: { Accept: "application/json", "User-Agent": UA } });
+    if (r.ok) { const p = Number((await r.json()).price); if (p > 0) out.SOL = p; }
+  } catch { /* next */ }
+  const usdaily = TOKENS.USDAILY;
+  if (usdaily && usdaily.gtPool) {
+    try {
+      const r = await fetch("https://api.geckoterminal.com/api/v2/networks/solana/pools/" + usdaily.gtPool, { headers: { Accept: "application/json", "User-Agent": UA } });
+      const d = r.ok ? Number((((await r.json()).data || {}).attributes || {}).base_token_price_usd) : NaN;
+      if (d > 0) out.USDAILY = d;
+    } catch { /* next */ }
+  }
   return out;
 }
 
@@ -455,6 +539,13 @@ export async function buildActivity(env, symbol) {
       if (p.stale) chainStale = true;
       for (const row of p.rows) if (row.symbol === sym) chainRows.push(row);
     }
+  }
+  const solAddr = normalizeSolAddress(cfg && cfg.solAddress);
+  if (solAddr && (sym === "SOL" || (TOKENS[sym] && TOKENS[sym].solana))) {
+    const p = await loadSolActivity(env, solAddr, prices);
+    if (p.error) errors.push(p.error);
+    if (p.stale) chainStale = true;
+    for (const row of p.rows) if (row.symbol === sym) chainRows.push(row);
   }
   let txs = mergeActivity([...fromRh, ...fromDap, ...fromWallet, ...chainRows]);
   const stale = chainStale;

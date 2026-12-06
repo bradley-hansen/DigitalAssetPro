@@ -3,8 +3,8 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=42";
-import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi } from "./twofa.js?v=42";
+import { watchUser, signOutUser } from "./auth.js?v=43";
+import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi } from "./twofa.js?v=43";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -2223,7 +2223,7 @@ function txRow(t) {
   const left = document.createElement("div");
   left.append(el("div", "tx-type", TX_TYPE[t.type] || t.type || "Transfer"), el("div", "tx-when", formatEtDateTime(t.at)));
   const right = document.createElement("div");
-  const native = t.symbol === "ETH" || t.symbol === "BNB" || t.symbol === "BTC";
+  const native = t.symbol === "ETH" || t.symbol === "BNB" || t.symbol === "BTC" || t.symbol === "SOL";
   const qty = t.qty == null ? "—" : `${coinQty(t.qty, native)} ${t.symbol}`;
   right.append(el("div", "tx-amt", qty));
   const bits = [];
@@ -2237,7 +2237,7 @@ function txRow(t) {
   if (t.explorerUrl) {
     const a = document.createElement("a");
     a.href = t.explorerUrl; a.target = "_blank"; a.rel = "noopener noreferrer";
-    a.textContent = (t.chain === "bsc" ? "BscScan" : t.chain === "base" ? "BaseScan" : "Etherscan") + " ↗";
+    a.textContent = (t.chain === "bsc" ? "BscScan" : t.chain === "base" ? "BaseScan" : t.chain === "solana" ? "Solscan" : "Etherscan") + " ↗";
     foot.append(a);
   }
   li.append(foot);

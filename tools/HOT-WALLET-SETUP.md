@@ -37,3 +37,22 @@ Send the line that starts with `0x` under **PUBLIC ADDRESS** (42 characters). Ne
 Max $25 per trade and $50 a day across the wallet (the bot can change these). Every Buy/Sell waits for your yes in the Grok Bot chat.
 The Worker only ever signs swaps through the PancakeSwap V2 router (BSC) or the Uniswap V2 router (Ethereum) back to this same wallet,
 plus the token approval for that router. It never sends coins to any other address.
+
+## 5. Solana receive address (USDAILY, read-only)
+
+This is a **separate** Solana wallet from the 0x EVM one. The dashboard only *shows* SOL and USDAILY
+on it; there is no Solana trading route, so **do not** put a Solana key in Cloudflare.
+
+1. In the same folder (`%USERPROFILE%\hot-wallet`), install the pinned packages (needs the internet just for this):
+   ```
+   cd %USERPROFILE%\hot-wallet
+   npm install bip39@3.1.2 ed25519-hd-key@2.0.0 @solana/web3.js@1.98.4 bs58@5.0.0
+   ```
+2. Save `tools/new-solana-wallet.js` from the repo into that folder as `new-solana-wallet.js`.
+3. Turn Wi-Fi off (recommended), then run: `node new-solana-wallet.js`
+4. **Write the 12 words on paper**, in order. No photos, no files, no email, no chat.
+5. Send Grok Bot **only** the public Solana address (base58, under **PUBLIC SOLANA ADDRESS**).
+   Never send the 12 words or the secret key.
+6. Receive USDAILY on Solana at that address (mint `CvbjdTr2JncrzyQG9i6wcFmwWRQZmjkZX6Tap6Mpmoon`).
+   Don't send ETH, BNB, or Bitcoin there. The dashboard network picker has a Solana option
+   for this address. Buy / Sell / Swap / Send stay disabled on Solana (no trading route yet).
