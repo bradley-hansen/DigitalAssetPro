@@ -3,8 +3,8 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=38";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=38";
+import { watchUser, signOutUser } from "./auth.js?v=39";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=39";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -1571,8 +1571,8 @@ function renderWalletRecv(v) {
   if (walletChain === "solana") {
     const sol = v.solAddress || null;
     if (code) {
-      if (sol) { code.hidden = false; code.textContent = sol; code.title = sol; }
-      else { code.hidden = true; code.textContent = ""; code.removeAttribute("title"); }
+      if (sol) { code.hidden = false; code.textContent = shortAddr(sol); code.title = sol; code.dataset.full = sol; }
+      else { code.hidden = true; code.textContent = ""; code.removeAttribute("title"); delete code.dataset.full; }
     }
     if (setup) { setup.hidden = !!sol; setup.textContent = "Solana wallet not set up yet"; }
     if (copy) copy.hidden = !sol;
@@ -1581,7 +1581,7 @@ function renderWalletRecv(v) {
       if (sol) note.textContent = "Solana only. Don't send ETH, BNB, or Bitcoin here.";
     }
   } else {
-    if (code) { code.hidden = false; code.textContent = v.address; code.title = v.address; }
+    if (code) { code.hidden = false; code.textContent = shortAddr(v.address); code.title = v.address; code.dataset.full = v.address; }
     if (setup) setup.hidden = true;
     if (copy) copy.hidden = false;
     if (note) {
@@ -1734,8 +1734,8 @@ function initWallet() {
   const recvCopy = $("wallet-recv-copy");
   if (recvCopy) recvCopy.addEventListener("click", async () => {
     const el = $("wallet-recv-addr");
-    const addr = (el && !el.hidden && el.textContent) || "";
-    if (!addr || /^0x/i.test(addr) && walletChain === "solana") return;
+    const addr = (el && !el.hidden && (el.dataset.full || el.title)) || "";
+    if (!addr || (walletChain === "solana" && /^0x/i.test(addr))) return;
     const ok = await copyText(addr);
     recvCopy.textContent = ok ? "Copied" : "Copy failed";
     setTimeout(() => { recvCopy.textContent = "Copy"; }, 1500);
