@@ -31,15 +31,15 @@ import { postSignedWebhook } from "./orders.js";
 try { secp256k1.ProjectivePoint.BASE._setWindowSize(2); } catch { /* keep default */ }
 
 export const CHAINS = {
-  bsc: { id: 56, label: "BSC", native: "BNB", rpcs: ["https://bsc-dataseed.bnbchain.org", "https://bsc-rpc.publicnode.com", "https://bsc-dataseed1.defibit.io"],
+  bsc: { id: 56, label: "BSC", native: "BNB", rpcs: ["https://bsc-dataseed.bnbchain.org", "https://bsc-rpc.publicnode.com", "https://bsc-dataseed1.defibit.io", "https://1rpc.io/bnb"],
     // PancakeSwap V2 Router (https://developer.pancakeswap.finance/contracts/v2/addresses); WETH() = WBNB
     router: "0x10ED43C718714eb63d5aA57B78B54704E256024E", wrapped: "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c",
     txType: 0, explorer: "https://bscscan.com/tx/", gasUnits: { buy: 220000, approve: 60000, sell: 230000 } },
-  eth: { id: 1, label: "ETH", native: "ETH", rpcs: ["https://ethereum-rpc.publicnode.com", "https://1rpc.io/eth", "https://eth.llamarpc.com", "https://cloudflare-eth.com"],
+  eth: { id: 1, label: "ETH", native: "ETH", rpcs: ["https://ethereum-rpc.publicnode.com", "https://1rpc.io/eth", "https://eth.drpc.org", "https://eth.llamarpc.com", "https://cloudflare-eth.com"],
     // Uniswap V2 Router02 (https://docs.uniswap.org/contracts/v2/reference/smart-contracts/v2-deployments); WETH() = WETH9
     router: "0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D", wrapped: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
     txType: 2, explorer: "https://etherscan.io/tx/", gasUnits: { buy: 170000, approve: 55000, sell: 190000 } },
-  base: { id: 8453, label: "BASE", native: "ETH", rpcs: ["https://mainnet.base.org", "https://base-rpc.publicnode.com"], readOnly: true },
+  base: { id: 8453, label: "BASE", native: "ETH", rpcs: ["https://mainnet.base.org", "https://base-rpc.publicnode.com", "https://1rpc.io/base"], readOnly: true },
 };
 
 // Contract addresses: official BabyDoge directory (babydoge.com/transparency) and CoinGecko detail_platforms.
@@ -110,30 +110,83 @@ function signingKey(env) {
 }
 
 /* ------------------------------ JSON-RPC ------------------------------ */
+// Public RPCs flake (non-JSON 525s from llama, hung nodes, Internal error). Reads race a few
+// endpoints with a timeout and retry; writes stay sequential so we never broadcast twice.
+const RPC_TIMEOUT_MS = 3500;
 let rpcSeq = 1;
+const rpcRotate = Object.create(null);
+export let rpcFetch = (...args) => fetch(...args);
+export function setRpcFetch(fn) { rpcFetch = fn || ((...args) => fetch(...args)); }
+
+function isFatalRpc(method, msg) {
+  return method === "eth_sendRawTransaction"
+    || ((method === "eth_estimateGas" || method === "eth_call") && /revert|execution reverted|insufficient funds|nonce too (low|high)|replacement transaction/i.test(msg));
+}
+
+async function fetchRpc(url, method, params) {
+  const id = rpcSeq++;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), RPC_TIMEOUT_MS);
+  try {
+    const r = await rpcFetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }), signal: ctrl.signal });
+    const text = await r.text();
+    if (!r.ok) { const e = new Error("rpc_http_" + r.status); e.transient = true; throw e; }
+    let d;
+    try { d = JSON.parse(text); } catch { const e = new Error("rpc_non_json"); e.transient = true; throw e; }
+    if (d && d.error) {
+      const msg = String(d.error.message || "");
+      const e = new Error("rpc_error: " + msg.slice(0, 160)); e.rpc = true;
+      if (isFatalRpc(method, msg)) { e.fatal = true; throw e; }
+      e.transient = true; throw e;
+    }
+    return d.result;
+  } catch (e) {
+    if (e && (e.name === "AbortError" || /abort/i.test(String(e && e.message || e)))) {
+      const t = new Error("rpc_timeout"); t.transient = true; throw t;
+    }
+    throw e;
+  } finally { clearTimeout(timer); }
+}
+
+function rotatedUrls(chainKey) {
+  const urls = (CHAINS[chainKey] && CHAINS[chainKey].rpcs) || [];
+  if (!urls.length) return [];
+  const i = rpcRotate[chainKey] = ((rpcRotate[chainKey] || 0) + 1) % urls.length;
+  return urls.slice(i).concat(urls.slice(0, i));
+}
+
+async function firstOk(urls, method, params) {
+  if (!urls.length) return { ok: false, err: new Error("rpc_failed") };
+  const results = await Promise.all(urls.map(async (url) => {
+    try { return { ok: true, value: await fetchRpc(url, method, params) }; }
+    catch (e) { return { ok: false, err: e }; }
+  }));
+  const hit = results.find((r) => r.ok);
+  if (hit) return hit;
+  const fatal = results.map((r) => r.err).find((e) => e && e.fatal);
+  return { ok: false, err: fatal || results[results.length - 1].err };
+}
+
 export async function rpc(chainKey, method, params) {
-  const ch = CHAINS[chainKey];
-  let lastErr;
-  for (const url of ch.rpcs) {
-    try {
-      const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: rpcSeq++, method, params }) });
-      if (!r.ok) { lastErr = new Error("rpc_http_" + r.status); continue; }
-      const d = await r.json();
-      if (d.error) {
-        const msg = String(d.error.message || "");
-        const e = new Error("rpc_error: " + msg.slice(0, 160)); e.rpc = true;
-        // Reverts / nonce / insufficient funds are the same on every node. Transient "Internal error"
-        // replies (cloudflare-eth, a flaky public RPC) should try the next URL — this is what used to
-        // surface as eth:BABYDOGE balance errors when the first working node wasn't reached.
-        const fatal = method === "eth_sendRawTransaction"
-          || ((method === "eth_estimateGas" || method === "eth_call") && /revert|execution reverted|insufficient funds|nonce too (low|high)|replacement transaction/i.test(msg));
-        if (fatal) throw e;
-        lastErr = e; continue;
-      }
-      return d.result;
-    } catch (e) { if (e.rpc) throw e; lastErr = e; }
+  const urls = rotatedUrls(chainKey);
+  if (!urls.length) throw new Error("unknown_chain");
+  // Never race a broadcast: one URL at a time, stop on the first accepted hash.
+  if (method === "eth_sendRawTransaction") {
+    let lastErr;
+    for (const url of urls) {
+      try { return await fetchRpc(url, method, params); }
+      catch (e) { if (e && e.fatal) throw e; lastErr = e; }
+    }
+    throw lastErr || new Error("rpc_failed");
   }
-  throw lastErr || new Error("rpc_failed");
+  const batch = Math.min(3, urls.length);
+  let attempt = await firstOk(urls.slice(0, batch), method, params);
+  if (attempt.ok) return attempt.value;
+  if (attempt.err && attempt.err.fatal) throw attempt.err;
+  await sleep(200);
+  attempt = await firstOk(urls, method, params);
+  if (attempt.ok) return attempt.value;
+  throw attempt.err || new Error("rpc_failed");
 }
 const call = (chainKey, to, data) => rpc(chainKey, "eth_call", [{ to, data }, "latest"]);
 async function erc20Balance(chainKey, token, owner) {
@@ -248,6 +301,89 @@ function setupState(env, cfg) {
   return st;
 }
 
+/* ------------------------------ last-known-good balances ------------------------------ */
+// When every public RPC for one asset flakes, serve the last successful read from KV (flagged
+// stale) instead of null/0, so the dashboard row never blinks out.
+const LAST_KEY = (addr) => "wallet:lastgood:" + lc(addr);
+export async function loadLastGood(env, addr) {
+  try { return JSON.parse((await env.OTP_KV.get(LAST_KEY(addr))) || "null"); } catch { return null; }
+}
+export async function saveLastGood(env, addr, snap) {
+  try { await env.OTP_KV.put(LAST_KEY(addr), JSON.stringify(snap), { expirationTtl: 30 * 86400 }); } catch { /* best effort */ }
+}
+
+export function applyLastGood(live, last) {
+  if (!last || typeof last !== "object") return live;
+  const staleAt = last.at || null;
+  for (const n of live.natives || []) {
+    const lg = last.natives && last.natives[n.symbol];
+    if (!lg) continue;
+    if (n.qty == null && lg.qty != null && Number.isFinite(Number(lg.qty))) { n.qty = lg.qty; n.stale = true; n.staleAt = staleAt; }
+    if (!(n.priceUsd > 0) && lg.priceUsd > 0) { n.priceUsd = lg.priceUsd; n.priceStale = true; n.staleAt = n.staleAt || staleAt; }
+    n.value = n.qty != null && n.priceUsd ? round(n.qty * n.priceUsd, 2) : n.value;
+  }
+  for (const t of live.tokens || []) {
+    const lg = last.tokens && last.tokens[t.symbol];
+    if (!lg) continue;
+    if (!(t.priceUsd > 0) && lg.priceUsd > 0) { t.priceUsd = lg.priceUsd; t.priceStale = true; t.staleAt = staleAt; }
+    let filled = false;
+    for (const n of t.networks || []) {
+      if (!n.supported) continue;
+      const ln = lg.networks && lg.networks[n.chain];
+      if (n.qty == null && ln && ln.qty != null && Number.isFinite(Number(ln.qty))) {
+        n.qty = ln.qty; n.stale = true; n.staleAt = staleAt; filled = true;
+      }
+      n.value = n.qty != null && t.priceUsd ? round(n.qty * t.priceUsd, 2) : n.value;
+    }
+    const liveNets = (t.networks || []).filter((n) => n.supported);
+    const anyLive = liveNets.some((n) => n.qty != null && !n.stale);
+    const anyMissing = liveNets.some((n) => n.qty == null);
+    if (!anyLive && anyMissing && lg.qty != null && Number.isFinite(Number(lg.qty))) {
+      t.qty = lg.qty; t.stale = true; t.staleAt = staleAt; filled = true;
+    } else {
+      t.qty = liveNets.reduce((s, n) => s + (Number(n.qty) || 0), 0);
+      if (filled) { t.stale = true; t.staleAt = staleAt; }
+    }
+    t.value = t.qty != null && t.priceUsd ? round(t.qty * t.priceUsd, 2) : t.value;
+  }
+  const parts = [...(live.natives || []).map((n) => n.value), ...(live.tokens || []).map((x) => x.value)];
+  live.totalUsd = parts.every((v) => v == null) ? null : round(parts.reduce((s, v) => s + (Number(v) || 0), 0), 2);
+  live.stale = [...(live.natives || []), ...(live.tokens || [])].some((x) => x.stale || x.priceStale);
+  return live;
+}
+
+export function snapshotGood(live, prev) {
+  const snap = { at: (live && live.asOf) || new Date().toISOString(), natives: { ...((prev && prev.natives) || {}) }, tokens: { ...((prev && prev.tokens) || {}) } };
+  for (const n of (live && live.natives) || []) {
+    const keepQty = n.qty != null && !n.stale;
+    const keepPx = n.priceUsd > 0 && !n.priceStale;
+    if (!keepQty && !keepPx) continue;
+    const cur = snap.natives[n.symbol] || {};
+    snap.natives[n.symbol] = {
+      qty: keepQty ? n.qty : cur.qty,
+      priceUsd: keepPx ? n.priceUsd : cur.priceUsd,
+      value: (keepQty ? n.qty : cur.qty) != null && (keepPx ? n.priceUsd : cur.priceUsd) ? round((keepQty ? n.qty : cur.qty) * (keepPx ? n.priceUsd : cur.priceUsd), 2) : (n.value != null && !n.stale ? n.value : cur.value),
+    };
+  }
+  for (const t of (live && live.tokens) || []) {
+    const cur = snap.tokens[t.symbol] || { networks: {} };
+    const nets = { ...(cur.networks || {}) };
+    for (const n of t.networks || []) {
+      if (!n.supported || n.qty == null || n.stale) continue;
+      nets[n.chain] = { qty: n.qty, value: n.value };
+    }
+    const keepPx = t.priceUsd > 0 && !t.priceStale;
+    const keepQty = t.qty != null && !t.stale;
+    snap.tokens[t.symbol] = {
+      qty: keepQty ? t.qty : cur.qty,
+      priceUsd: keepPx ? t.priceUsd : cur.priceUsd,
+      value: (keepQty ? t.qty : cur.qty) != null && (keepPx ? t.priceUsd : cur.priceUsd) ? round((keepQty ? t.qty : cur.qty) * (keepPx ? t.priceUsd : cur.priceUsd), 2) : cur.value,
+      networks: nets,
+    };
+  }
+  return snap;
+}
+
 /* ------------------------------ balances ------------------------------ */
 export async function walletView(env) {
   const cfg = await loadConfig(env);
@@ -259,44 +395,55 @@ export async function walletView(env) {
   const base = { setup, caps, routers: { bsc: CHAINS.bsc.router, eth: CHAINS.eth.router } };
   if (!cfg.address) return { ...base, address: null, totalUsd: null, natives: [], tokens: [] };
   const addr = cfg.address;
-  return memoize("view:" + lc(addr) + ":" + spent, 15000, async () => {
-    const errors = [];
-    const safe = async (label, fn) => { try { return await fn(); } catch (e) { errors.push(label); return null; } };
-    const [bnbW, ethW, bnbPx, ethPx, ...rest] = await Promise.all([
-      safe("bsc", () => nativeBalance("bsc", addr)), safe("eth", () => nativeBalance("eth", addr)),
-      safe("price:BNB", () => nativeUsd("BNB")), safe("price:ETH", () => nativeUsd("ETH")),
-      ...Object.keys(TOKENS).map((s) => safe("price:" + s, () => tokenUsd(s))),
-    ]);
-    const tokPx = Object.fromEntries(Object.keys(TOKENS).map((s, i) => [s, rest[i]]));
-    const positions = await loadPositions(env);
-    const natives = [
-      { symbol: "BNB", name: "BNB", chain: "bsc", network: "BSC", contract: null, note: "Native coin, no contract", qty: bnbW == null ? null : toUnits(bnbW, 18), priceUsd: bnbPx },
-      { symbol: "ETH", name: "Ether", chain: "eth", network: "ETH", contract: null, note: "Native coin, no contract", qty: ethW == null ? null : toUnits(ethW, 18), priceUsd: ethPx },
-    ].map((n) => ({ ...n, value: n.qty != null && n.priceUsd ? round(n.qty * n.priceUsd, 2) : null }));
-    const tokens = [];
-    for (const [sym, t] of Object.entries(TOKENS)) {
-      const nets = await Promise.all(t.networks.map(async ([chain, label]) => {
-        if (chain === "solana") return { chain, label, address: t.solana, explorerName: TOKEN_EXPLORERS.solana[0], explorerUrl: TOKEN_EXPLORERS.solana[1] + t.solana, qty: 0, value: 0, supported: false, tradable: false, note: "Solana isn't supported by this EVM wallet" };
-        if (chain === "ton") return { chain, label, address: t.ton, explorerName: TOKEN_EXPLORERS.ton[0], explorerUrl: TOKEN_EXPLORERS.ton[1] + t.ton, qty: 0, value: 0, supported: false, tradable: false, note: "TON isn't supported by this EVM wallet" };
-        const w = await safe(chain + ":" + sym, () => erc20Balance(chain, t.addrs[chain], addr));
-        const qty = w == null ? null : toUnits(w, t.decimals);
-        return { chain, label, address: t.addrs[chain], explorerName: TOKEN_EXPLORERS[chain][0], explorerUrl: TOKEN_EXPLORERS[chain][1] + t.addrs[chain], qty, value: qty != null && tokPx[sym] ? round(qty * tokPx[sym], 2) : null, supported: true, tradable: chain === t.trade };
-      }));
-      const qty = nets.reduce((s, n) => s + (Number(n.qty) || 0), 0);
-      const value = tokPx[sym] ? round(qty * tokPx[sym], 2) : null;
-      // Cost basis: a bot override, else what this wallet's confirmed swaps paid, if the on-chain amount still matches.
-      let costBasis = null;
-      const override = cfg.costBasisUsd && Number(cfg.costBasisUsd[sym]);
-      const pos = positions[sym];
-      const tradeQty = Number((nets.find((n) => n.chain === t.trade) || {}).qty) || 0;
-      if (Number.isFinite(override) && override > 0) costBasis = override;
-      else if (pos && pos.coins > 0 && pos.costUsd > 0 && tradeQty > 0 && tradeQty <= pos.coins * 1.02 && tradeQty >= pos.coins * 0.98) costBasis = round(pos.costUsd * tradeQty / pos.coins, 2);
-      tokens.push({ symbol: sym, name: t.name, title: t.title, decimals: t.decimals, tradeChain: t.trade, priceUsd: tokPx[sym], qty, value, costBasis, assetClass: "crypto", networks: nets });
-    }
-    const parts = [...natives.map((n) => n.value), ...tokens.map((t) => t.value)];
-    const totalUsd = parts.every((v) => v == null) ? null : round(parts.reduce((s, v) => s + (Number(v) || 0), 0), 2);
-    return { address: getAddress(addr), asOf: new Date().toISOString(), totalUsd, natives, tokens, errors };
-  }).then((data) => ({ ...base, ...data }));
+  const memKey = "view:" + lc(addr) + ":" + spent;
+  const hit = memo.get(memKey);
+  if (hit && Date.now() - hit.at < 8000 && hit.v && !hit.v.stale && !(hit.v.errors && hit.v.errors.length)) return { ...base, ...hit.v };
+  const errors = [];
+  const safe = async (label, fn) => { try { return await fn(); } catch (e) { errors.push(label); return null; } };
+  const [bnbW, ethW, bnbPx, ethPx, ...rest] = await Promise.all([
+    safe("bsc", () => nativeBalance("bsc", addr)), safe("eth", () => nativeBalance("eth", addr)),
+    safe("price:BNB", () => nativeUsd("BNB")), safe("price:ETH", () => nativeUsd("ETH")),
+    ...Object.keys(TOKENS).map((s) => safe("price:" + s, () => tokenUsd(s))),
+  ]);
+  const tokPx = Object.fromEntries(Object.keys(TOKENS).map((s, i) => [s, rest[i]]));
+  const positions = await loadPositions(env);
+  const last = await loadLastGood(env, addr);
+  const natives = [
+    { symbol: "BNB", name: "BNB", chain: "bsc", network: "BSC", contract: null, note: "Native coin, no contract", qty: bnbW == null ? null : toUnits(bnbW, 18), priceUsd: bnbPx },
+    { symbol: "ETH", name: "Ether", chain: "eth", network: "ETH", contract: null, note: "Native coin, no contract", qty: ethW == null ? null : toUnits(ethW, 18), priceUsd: ethPx },
+  ].map((n) => ({ ...n, value: n.qty != null && n.priceUsd ? round(n.qty * n.priceUsd, 2) : null }));
+  const tokens = [];
+  for (const [sym, t] of Object.entries(TOKENS)) {
+    const nets = await Promise.all(t.networks.map(async ([chain, label]) => {
+      if (chain === "solana") return { chain, label, address: t.solana, explorerName: TOKEN_EXPLORERS.solana[0], explorerUrl: TOKEN_EXPLORERS.solana[1] + t.solana, qty: 0, value: 0, supported: false, tradable: false, note: "Solana isn't supported by this EVM wallet" };
+      if (chain === "ton") return { chain, label, address: t.ton, explorerName: TOKEN_EXPLORERS.ton[0], explorerUrl: TOKEN_EXPLORERS.ton[1] + t.ton, qty: 0, value: 0, supported: false, tradable: false, note: "TON isn't supported by this EVM wallet" };
+      const w = await safe(chain + ":" + sym, () => erc20Balance(chain, t.addrs[chain], addr));
+      const qty = w == null ? null : toUnits(w, t.decimals);
+      return { chain, label, address: t.addrs[chain], explorerName: TOKEN_EXPLORERS[chain][0], explorerUrl: TOKEN_EXPLORERS[chain][1] + t.addrs[chain], qty, value: qty != null && tokPx[sym] ? round(qty * tokPx[sym], 2) : null, supported: true, tradable: chain === t.trade };
+    }));
+    // Don't collapse failed reads (null) into 0 — applyLastGood fills those from KV first.
+    const known = nets.filter((n) => n.supported && n.qty != null);
+    const qty = known.length ? known.reduce((s, n) => s + (Number(n.qty) || 0), 0) : null;
+    const value = qty != null && tokPx[sym] ? round(qty * tokPx[sym], 2) : null;
+    // Cost basis: a bot override, else what this wallet's confirmed swaps paid, if the on-chain amount still matches.
+    let costBasis = null;
+    const override = cfg.costBasisUsd && Number(cfg.costBasisUsd[sym]);
+    const pos = positions[sym];
+    const tradeQty = Number((nets.find((n) => n.chain === t.trade) || {}).qty) || 0;
+    if (Number.isFinite(override) && override > 0) costBasis = override;
+    else if (pos && pos.coins > 0 && pos.costUsd > 0 && tradeQty > 0 && tradeQty <= pos.coins * 1.02 && tradeQty >= pos.coins * 0.98) costBasis = round(pos.costUsd * tradeQty / pos.coins, 2);
+    tokens.push({ symbol: sym, name: t.name, title: t.title, decimals: t.decimals, tradeChain: t.trade, priceUsd: tokPx[sym], qty, value, costBasis, assetClass: "crypto", networks: nets });
+  }
+  let data = { address: getAddress(addr), asOf: new Date().toISOString(), totalUsd: null, natives, tokens, errors };
+  applyLastGood(data, last);
+  const parts = [...data.natives.map((n) => n.value), ...data.tokens.map((x) => x.value)];
+  data.totalUsd = parts.every((v) => v == null) ? null : round(parts.reduce((s, v) => s + (Number(v) || 0), 0), 2);
+  const snap = snapshotGood(data, last);
+  if (JSON.stringify(snap.natives) !== JSON.stringify((last && last.natives) || {}) || JSON.stringify(snap.tokens) !== JSON.stringify((last && last.tokens) || {})) {
+    await saveLastGood(env, addr, snap);
+  }
+  if (!data.stale && !errors.length) memo.set(memKey, { at: Date.now(), v: data });
+  return { ...base, ...data };
 }
 
 /* ------------------------------ quotes and checks ------------------------------ */

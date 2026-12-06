@@ -3,8 +3,8 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=34";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=34";
+import { watchUser, signOutUser } from "./auth.js?v=35";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=35";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -1185,19 +1185,78 @@ function showWalletLoading() {
   $("balance-updated").textContent = "";
 }
 
+function mergeNum(prev, next) {
+  return next == null || !Number.isFinite(Number(next)) ? prev : next;
+}
+
+// Keep the last successful qty/price/value when a refresh returns null or omits a row.
+function mergeWalletView(prev, next) {
+  if (!next || !next.address) return prev || next;
+  if (!prev || !prev.address) return next;
+  const bySym = (list, key) => {
+    const m = new Map();
+    for (const x of list || []) if (x && x[key]) m.set(x[key], x);
+    return m;
+  };
+  const mergeNet = (p, n) => {
+    const pm = bySym(p, "chain"), nm = bySym(n, "chain");
+    const chains = [...new Set([...nm.keys(), ...pm.keys()])];
+    return chains.map((c) => {
+      const a = nm.get(c) || {}, b = pm.get(c) || {};
+      const qty = mergeNum(b.qty, a.qty);
+      const value = mergeNum(b.value, a.value);
+      return { ...b, ...a, qty, value, stale: a.qty == null && b.qty != null ? true : a.stale, priceStale: a.priceStale || (a.priceUsd == null && b.priceUsd != null) };
+    });
+  };
+  const mergeAsset = (p, n) => {
+    if (!n) return p;
+    if (!p) return n;
+    const qty = mergeNum(p.qty, n.qty);
+    const priceUsd = mergeNum(p.priceUsd, n.priceUsd);
+    let value = mergeNum(p.value, n.value);
+    if (qty != null && priceUsd != null && (n.qty == null || n.priceUsd == null || n.value == null)) {
+      const v = Math.round(qty * priceUsd * 100) / 100;
+      if (Number.isFinite(v)) value = v;
+    }
+    const networks = (p.networks || n.networks) ? mergeNet(p.networks, n.networks) : n.networks;
+    return { ...p, ...n, qty, priceUsd, value, networks, stale: n.stale || (n.qty == null && p.qty != null), priceStale: n.priceStale || (n.priceUsd == null && p.priceUsd != null) };
+  };
+  const pn = bySym(prev.natives, "symbol"), nn = bySym(next.natives, "symbol");
+  const pt = bySym(prev.tokens, "symbol"), nt = bySym(next.tokens, "symbol");
+  const natives = [...new Set([...nn.keys(), ...pn.keys()])].map((s) => mergeAsset(pn.get(s), nn.get(s)));
+  const tokens = [...new Set([...nt.keys(), ...pt.keys()])].map((s) => mergeAsset(pt.get(s), nt.get(s)));
+  const parts = [...natives.map((x) => x.value), ...tokens.map((x) => x.value)];
+  const totalUsd = parts.every((v) => v == null) ? mergeNum(prev.totalUsd, next.totalUsd) : parts.reduce((s, v) => s + (Number(v) || 0), 0);
+  const stale = next.stale || natives.some((x) => x.stale || x.priceStale) || tokens.some((x) => x.stale || x.priceStale);
+  const errors = [...new Set([...(prev.errors || []), ...(next.errors || [])])];
+  return { ...prev, ...next, natives, tokens, totalUsd: next.totalUsd == null ? (Math.round(totalUsd * 100) / 100) : next.totalUsd, stale, errors };
+}
+
 async function loadWallet() {
   const seq = ++walletSeq;
+  const had = !!(walletView && walletView.address);
+  if (acctMode === "wallet" && had) {
+    const status = $("balance-status");
+    if (status && !/Updating/.test(status.textContent)) status.dataset.prev = status.textContent;
+    if (status) { status.textContent = "Updating…"; status.classList.remove("err"); }
+  }
   try {
     const r = await fetch(API + "/wallet?t=" + Date.now(), { headers: await authHeaders(), cache: "no-store" });
     const d = await r.json().catch(() => ({}));
     if (seq !== walletSeq) return;
     if (!r.ok) throw new Error(d.error || String(r.status));
-    walletView = d;
-    if (acctMode === "wallet") renderWalletBalance(d);
+    walletView = mergeWalletView(walletView, d);
+    if (acctMode === "wallet") renderWalletBalance(walletView);
     if (wd.open) renderWalletDetail();
   } catch {
     if (seq !== walletSeq || acctMode !== "wallet") return;
-    if (!walletView) { showWalletLoading(); $("balance-status").textContent = "Couldn't load the wallet. Tap refresh to try again."; $("balance-status").classList.add("err"); }
+    if (walletView && walletView.address) {
+      if (acctMode === "wallet") renderWalletBalance(walletView);
+      const status = $("balance-status");
+      if (status) { status.textContent = (status.dataset.prev || "Wallet account") + " · couldn't refresh, showing last balances"; }
+      return;
+    }
+    showWalletLoading(); $("balance-status").textContent = "Couldn't load the wallet. Tap refresh to try again."; $("balance-status").classList.add("err");
   }
 }
 
@@ -1247,7 +1306,9 @@ function renderWalletBalance(v) {
     list.appendChild(li);
   }
   list.hidden = false;
-  $("balance-updated").textContent = v.asOf ? formatEt(v.asOf) + (v.errors && v.errors.length ? " · some networks didn't answer" : "") : "";
+  const stale = v.stale || (v.natives || []).some((n) => n.stale || n.priceStale) || (v.tokens || []).some((n) => n.stale || n.priceStale);
+  const note = stale ? " · last good balances" : (v.errors && v.errors.length ? " · some networks didn't answer" : "");
+  $("balance-updated").textContent = v.asOf ? formatEt(v.asOf) + note : (note ? note.slice(3) : "");
 }
 
 function walletAsset(sym) { return walletView ? walletAssets(walletView).find((a) => a.symbol === sym) : null; }
