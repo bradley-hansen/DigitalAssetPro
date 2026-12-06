@@ -162,7 +162,48 @@ export async function fetchExplorerRows(chain, address) {
     }
     lastErr = (results[0].reason || results[1].reason || results[2].reason);
   }
+  if (chain === "eth") {
+    try { return await fetchBlockchairPack(address); }
+    catch (e) { lastErr = e; }
+  }
   throw lastErr || new Error("no_explorer");
+}
+
+// Blockchair includes internal ETH calls (Routescan 429s Cloudflare Worker IPs; Blockscout often challenges them).
+export async function fetchBlockchairPack(address) {
+  const url = "https://api.blockchair.com/ethereum/dashboards/address/" + address + "?limit=80";
+  const r = await fetch(url, { headers: { Accept: "application/json", "User-Agent": UA }, signal: AbortSignal.timeout(10000) });
+  if (!r.ok) { const e = new Error("blockchair_http_" + r.status); e.status = r.status; throw e; }
+  const d = await r.json();
+  const table = d && d.data || {};
+  const rec = table[String(address).toLowerCase()] || table[Object.keys(table)[0]] || {};
+  const intern = [];
+  for (const c of rec.calls || []) {
+    if (!c || !c.transaction_hash) continue;
+    const ts = Date.parse(String(c.time || "").replace(" ", "T") + (String(c.time || "").endsWith("Z") ? "" : "Z"));
+    intern.push({
+      hash: c.transaction_hash,
+      transactionHash: c.transaction_hash,
+      from: c.sender,
+      to: c.recipient,
+      value: String(c.value == null ? "0" : c.value),
+      timeStamp: Number.isFinite(ts) ? String(Math.floor(ts / 1000)) : "",
+      isError: c.transferred === false ? "1" : "0",
+    });
+  }
+  const ext = [];
+  for (const tx of rec.transactions || []) {
+    if (!tx || !(tx.hash || tx.transaction_hash)) continue;
+    const hash = tx.hash || tx.transaction_hash;
+    const ts = Date.parse(String(tx.time || "").replace(" ", "T") + (String(tx.time || "").endsWith("Z") ? "" : "Z"));
+    ext.push({
+      hash, from: tx.sender || tx.from, to: tx.recipient || tx.to,
+      value: String(tx.value == null ? "0" : tx.value),
+      timeStamp: Number.isFinite(ts) ? String(Math.floor(ts / 1000)) : "",
+      isError: "0",
+    });
+  }
+  return { ext, intern, token: [], source: "blockchair" };
 }
 
 function tokenByAddress(chain, contract) {
