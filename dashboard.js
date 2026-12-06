@@ -3,8 +3,8 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=45";
-import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi } from "./twofa.js?v=45";
+import { watchUser, signOutUser } from "./auth.js?v=46";
+import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi } from "./twofa.js?v=46";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -53,6 +53,8 @@ const CRYPTO_BUY_BUFFER = 1.01;
 
 /* ------------------------------ helpers ------------------------------ */
 const money = (n) => "$" + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+// A real but sub-cent holding/transfer reads "<$0.01" instead of a misleading $0.00.
+const moneySmall = (n) => (Number(n) > 0 && Number(n) < 0.005 ? "<$0.01" : money(n));
 
 function floorCents(n) {
   const x = Number(n);
@@ -1152,7 +1154,8 @@ const wd = { open: false, sym: null, chain: null, busy: false };
 function coinQty(n, native) {
   const x = Number(n);
   if (!Number.isFinite(x)) return "—";
-  return x.toLocaleString("en-US", { maximumFractionDigits: native ? 6 : x >= 1000 ? 0 : 4 });
+  // Show the exact token amount (e.g. 35,293.992095); only huge meme-coin balances drop the decimals.
+  return x.toLocaleString("en-US", { maximumFractionDigits: native ? 6 : x >= 1e6 ? 0 : 6 });
 }
 function shortAddr(a) { const s = String(a || ""); return s.length > 14 ? s.slice(0, 6) + "…" + s.slice(-4) : s; }
 
@@ -1372,7 +1375,7 @@ function renderWalletBalance(v) {
     }
     left.append(sym, qty, badges);
     const right = document.createElement("span");
-    const val = document.createElement("span"); val.textContent = valN != null ? money(valN) : (a.priceUsd > 0 ? chartMoney(a.priceUsd) : "—");
+    const val = document.createElement("span"); val.textContent = valN != null ? moneySmall(valN) : "—"; // holding value only (qty × price); never the per-coin price
     const g = a.native ? { text: " —", cls: "na" } : formatHoldingGain({ value: valN, costBasis: a.costBasis, qty: qtyN });
     const c2 = document.createElement("small"); c2.className = g.cls; c2.textContent = g.text;
     right.append(val, c2);
@@ -2238,7 +2241,7 @@ function txRow(t) {
   const qty = t.qty == null ? "—" : `${coinQty(t.qty, native)} ${t.symbol}`;
   right.append(el("div", "tx-amt", qty));
   const bits = [];
-  if (t.value != null && Number.isFinite(Number(t.value))) bits.push(money(t.value));
+  if (t.value != null && Number.isFinite(Number(t.value))) bits.push(moneySmall(t.value));
   if (t.price != null && Number.isFinite(Number(t.price))) bits.push((Number(t.price) < 1 ? chartMoney(t.price) : money(t.price)) + "/" + t.symbol);
   if (bits.length) right.append(el("div", "tx-usd", bits.join(" · ")));
   li.append(left, right);

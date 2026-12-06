@@ -204,10 +204,15 @@ async function erc20Balance(chainKey, token, owner) {
 }
 async function nativeBalance(chainKey, owner) { return BigInt(await rpc(chainKey, "eth_getBalance", [owner, "latest"])); }
 
+// Verified from the Worker (GET /bot/wallet/sol-diag): api.mainnet-beta.solana.com answers Workers with
+// 403 "IP or provider is blocked", PublicNode 429s bursts and 403s indexed methods. Pocket Network's public
+// gateway serves every method we need (getAccountInfo, getSignaturesForAddress, getTransaction,
+// getTokenAccountsByOwner). Tatum's anonymous node serves account reads and getTransaction only.
 const SOL_RPCS = [
-  "https://api.mainnet-beta.solana.com",
+  "https://solana.api.pocket.network",
   "https://solana-rpc.publicnode.com",
-  "https://solana.publicnode.com",
+  "https://api.tatum.io/v3/blockchain/node/solana-mainnet",
+  "https://api.mainnet-beta.solana.com",
 ];
 
 // Solana pubkeys are base58 (no 0, O, I, l). Never accept an EVM 0x address here.
@@ -221,15 +226,11 @@ export function normalizeSolAddress(s) {
 // PublicNode rejects "indexed" methods; the official RPC may 429 from Worker IPs.
 // Go one URL at a time, starting with the one most likely to answer, so we don't
 // burn the Worker's subrequest budget waiting on a hanging peer.
-// getTokenAccountsByOwner is often blocked on PublicNode; getSignaturesForAddress works there.
-const SOL_INDEXED_OFFICIAL_FIRST = /^(getTokenAccountsByOwner|getProgramAccounts)$/;
+// Tatum's anonymous node refuses the indexed methods; skip it for those. One URL at a time so a burst
+// doesn't trip a public rate limit; the first to answer wins.
+const SOL_NO_TATUM = /^(getTokenAccountsByOwner|getSignaturesForAddress|getProgramAccounts)$/;
 export async function solRpc(method, params) {
-  const official = "https://api.mainnet-beta.solana.com";
-  const publicnode = "https://solana-rpc.publicnode.com";
-  const rest = SOL_RPCS.filter((u) => u !== official && u !== publicnode);
-  const urls = SOL_INDEXED_OFFICIAL_FIRST.test(method)
-    ? [official, publicnode, ...rest]
-    : [publicnode, official, ...rest];
+  const urls = SOL_RPCS.filter((u) => !(SOL_NO_TATUM.test(method) && /tatum\.io/.test(u)));
   let lastErr;
   for (const url of urls) {
     try { return await fetchRpc(url, method, params); }
@@ -1379,8 +1380,54 @@ export function createWallet({ json, rateLimit }) {
     return json({ error: "not_found" }, 404, cors);
   }
 
+  // Read-only diagnostic for Solana RPC reachability from the Worker (bot auth only). Public data only.
+  async function solDiag(env, cors, extra) {
+    const cfg = await loadConfig(env);
+    const owner = normalizeSolAddress(cfg.solAddress);
+    if (!owner) return json({ error: "no_sol_address" }, 400, cors);
+    const mint = TOKENS.USDAILY.solana;
+    const ata = await associatedTokenAddress(owner, mint, SPL_TOKEN);
+    const calls = [
+      ["getBalance", [owner, { commitment: "confirmed" }]],
+      ["getAccountInfo", [ata, { encoding: "base64", commitment: "confirmed" }]],
+      ["getTokenAccountBalance", [ata, { commitment: "confirmed" }]],
+      ["getTokenAccountsByOwner", [owner, { mint }, { encoding: "jsonParsed", commitment: "confirmed" }]],
+      ["getSignaturesForAddress", [ata, { limit: 12 }]],
+      ["getSignaturesForAddress", [owner, { limit: 12 }]],
+    ];
+    const urls = [...new Set([...SOL_RPCS, ...(extra || [])])];
+    const out = [];
+    await Promise.all(urls.map(async (url) => { for (const [method, params] of calls) {
+      const t0 = Date.now();
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 9000);
+      let row = { url: url.replace(/^https:\/\//, ""), method, ms: 0 };
+      try {
+        const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: ctrl.signal });
+        const text = await r.text();
+        row.http = r.status; row.bytes = text.length;
+        try {
+          const d = JSON.parse(text);
+          if (d.error) row.error = String(d.error.message || d.error.code).slice(0, 120);
+          else row.ok = true;
+          const v = d.result && (d.result.value !== undefined ? d.result.value : d.result);
+          if (Array.isArray(v)) row.n = v.length;
+          if (method === "getTokenAccountBalance" && v) row.amount = v.amount;
+        } catch { row.nonJson = text.slice(0, 80); }
+      } catch (e) { row.fetchError = String(e && e.message || e).slice(0, 80); }
+      finally { clearTimeout(timer); row.ms = Date.now() - t0; }
+      out.push(row);
+    } }));
+    out.sort((a, b) => (a.url + a.method < b.url + b.method ? -1 : 1));
+    return json({ owner, ata, rows: out }, 200, cors);
+  }
+
   async function handle(request, url, env, ctx, cors, auth) {
     const path = url.pathname;
+    if (path === "/bot/wallet/sol-diag" && request.method === "GET") {
+      if (!(await auth.bot(request))) return json({ error: "unauthorized" }, 401, cors);
+      return solDiag(env, cors, (url.searchParams.get("urls") || "").split(",").filter((u) => /^https:\/\//.test(u)).slice(0, 4));
+    }
     if (path === "/bot/wallet/security" || path.startsWith("/wallet/security/")) return security(request, url, env, cors, auth);
     const m = /^\/(bot\/)?wallet(?:\/(orders|config|precheck|execute)(?:\/([A-Za-z0-9_]{4,64})\/(cancel|status|check))?)?\/?$/.exec(path);
     if (!m) return json({ error: "not_found" }, 404, cors);
