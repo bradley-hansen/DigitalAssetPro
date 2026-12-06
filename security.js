@@ -1,11 +1,12 @@
 // Security page: Google account (link / change / remove), account info,
 // and custom two-factor switches (SMS via Twilio + authenticator app) backed by the dap-otp Worker.
-import { watchUser, signOutUser } from "./auth.js?v=49";
+import { watchUser, signOutUser } from "./auth.js?v=50";
 import {
   googleInfo, canRemoveGoogle, methodsLabel, hasPassword, linkGoogle, finishLinkRedirect, unlinkGoogle,
   linkError, reauthWithPassword, reauthWithGoogle, normalizePhone,
-} from "./account.js?v=49";
-import { mfaApi, requireSecondFactor, getStatus, mfaMessage, passkeySupported, addPasskey, passkeySecondFactor, passkeyError, deviceLabel, clearDeviceToken } from "./twofa.js?v=49";
+  loadAvatar, prepareAvatarFile, putAvatar, deleteAvatar, paintAvatar, writeAvatarCache,
+} from "./account.js?v=50";
+import { mfaApi, requireSecondFactor, getStatus, mfaMessage, passkeySupported, addPasskey, passkeySecondFactor, passkeyError, deviceLabel, clearDeviceToken } from "./twofa.js?v=50";
 
 const $ = (id) => document.getElementById(id);
 let user = null;
@@ -37,6 +38,9 @@ watchUser(async (u) => {
   $("app").hidden = false;
   $("user-email").textContent = u.email || "";
   render();
+  loadAvatar(u, $("acct-avatar")).then((url) => {
+    if ($("avatar-remove")) $("avatar-remove").hidden = !url;
+  });
   if (!wsStarted) { wsStarted = true; loadWalletSec(); }
 });
 
@@ -625,4 +629,54 @@ $("protect-cancel").addEventListener("click", async () => {
     if (!r.ok) return wsErr("protect-error", wsMsg(r.data && r.data.error));
     protectDirty = false; wsApply(r.data); show("sec-info", "Scheduled change canceled.");
   } finally { busy = false; }
+});
+
+
+/* ------------------------------ profile photo ------------------------------ */
+function setAvatarBusy(on) {
+  if ($("avatar-change")) $("avatar-change").disabled = !!on;
+  if ($("avatar-remove")) $("avatar-remove").disabled = !!on;
+}
+$("avatar-change").addEventListener("click", () => $("avatar-file").click());
+$("avatar-file").addEventListener("change", async (ev) => {
+  const file = ev.target.files && ev.target.files[0];
+  ev.target.value = "";
+  if (!file || !user) return;
+  clear();
+  setAvatarBusy(true);
+  $("avatar-status").hidden = false;
+  $("avatar-status").textContent = "Updating photo…";
+  try {
+    const blob = await prepareAvatarFile(file);
+    const dataUrl = await putAvatar(user, blob);
+    paintAvatar($("acct-avatar"), user, dataUrl);
+    $("avatar-remove").hidden = false;
+    $("avatar-status").hidden = true;
+    show("sec-info", "Profile photo updated.");
+  } catch (err) {
+    $("avatar-status").hidden = true;
+    show("sec-error", err && err.message ? err.message : "Couldn't update your photo. Please try again.");
+  } finally {
+    setAvatarBusy(false);
+  }
+});
+$("avatar-remove").addEventListener("click", async () => {
+  if (!user) return;
+  clear();
+  setAvatarBusy(true);
+  $("avatar-status").hidden = false;
+  $("avatar-status").textContent = "Removing photo…";
+  try {
+    await deleteAvatar(user);
+    writeAvatarCache(user.uid, "");
+    paintAvatar($("acct-avatar"), user, "");
+    $("avatar-remove").hidden = true;
+    $("avatar-status").hidden = true;
+    show("sec-info", "Profile photo removed.");
+  } catch (err) {
+    $("avatar-status").hidden = true;
+    show("sec-error", err && err.message ? err.message : "Couldn't remove your photo. Please try again.");
+  } finally {
+    setAvatarBusy(false);
+  }
 });

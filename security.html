@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=49" />
+  <link rel="stylesheet" href="styles.css?v=50" />
   <!-- Small QR code library (renders the authenticator-app QR locally, in the browser) -->
   <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
@@ -22,7 +22,7 @@
 
   <div id="app" hidden>
     <header class="topbar">
-      <a class="logo" href="dashboard.html"><span class="logo-mark"></span><span>AI <b>Invest</b></span></a>
+      <a class="logo" href="dashboard.html"><img class="logo-mark" src="apple-touch-icon.png?v=1" width="36" height="36" alt="DigitalAssetPro" /><span>AI <b>Invest</b></span></a>
       <div class="spacer"></div>
       <div class="user">
         <a class="btn-ghost" href="dashboard.html" style="text-decoration:none">← Dashboard</a>
@@ -43,6 +43,18 @@
       <!-- Account info + Google account -->
       <section class="card sec-card" id="account-info">
         <h2>Account info</h2>
+        <div class="acct-photo">
+          <span class="avatar avatar-lg" id="acct-avatar" aria-hidden="true">?</span>
+          <div class="acct-photo-copy">
+            <div class="sec-actions">
+              <button id="avatar-change" class="btn-ghost" type="button">Change photo</button>
+              <button id="avatar-remove" class="btn-ghost" type="button" hidden>Remove photo</button>
+            </div>
+            <span class="muted-s" id="avatar-hint">JPG, PNG, or WebP. You can also pick one from your camera roll.</span>
+            <span class="muted-s" id="avatar-status" hidden></span>
+          </div>
+          <input id="avatar-file" class="sr-only" type="file" accept="image/jpeg,image/png,image/webp,image/jpg" />
+        </div>
         <dl class="acct">
           <div><dt>Name</dt><dd id="acct-name">—</dd></div>
           <div><dt>Email</dt><dd id="acct-email">—</dd></div>
@@ -190,6 +202,6 @@
     </main>
   </div>
 
-  <script type="module" src="security.js?v=49"></script>
+  <script type="module" src="security.js?v=50"></script>
 </body>
 </html>

@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=49" />
+  <link rel="stylesheet" href="styles.css?v=50" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -20,7 +20,7 @@
 
   <div id="app" hidden>
     <header class="topbar">
-      <a class="logo" href="dashboard.html"><span class="logo-mark"></span><span>AI <b>Invest</b></span></a>
+      <a class="logo" href="dashboard.html"><img class="logo-mark" src="apple-touch-icon.png?v=1" width="36" height="36" alt="DigitalAssetPro" /><span>AI <b>Invest</b></span></a>
       <label class="search">
         <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
         <input id="search" type="search" placeholder="Search to find stocks…" aria-label="Search stocks" autocomplete="off" />
@@ -28,7 +28,7 @@
       <div id="status-pill" class="pill"><span class="dot"></span><span>AI Trading Assistant: <b id="status-text">ACTIVE</b></span></div>
       <div class="spacer"></div>
       <div class="user">
-        <span class="avatar" id="avatar">?</span>
+        <a class="avatar" id="avatar" href="security.html#account-info" title="Account info" aria-label="Account info">?</a>
         <span class="email" id="user-email"></span>
         <a class="btn-ghost" href="security.html#account-info" style="text-decoration:none">Account</a>
         <a class="btn-ghost" href="security.html" style="text-decoration:none">Security</a>
@@ -465,7 +465,7 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status" hidden></div>
-  <script src="qrcode-generator.js?v=49"></script>
-  <script type="module" src="dashboard.js?v=49"></script>
+  <script src="qrcode-generator.js?v=50"></script>
+  <script type="module" src="dashboard.js?v=50"></script>
 </body>
 </html>

@@ -6,6 +6,7 @@
 //   POST /phone/send     {email, phone}          -> texts a code (Twilio Verify)
 //   POST /phone/verify   {email, phone, code}    -> marks phone verified (30 min)
 //   POST /account/create {email, phone, password, name?} -> creates the Firebase user
+//   GET|PUT|DELETE /account/avatar  owner Firebase session (no 2FA); profile photo in OTP_KV (acct:avatar:{uid}), max 200KB jpeg/png/webp
 //
 // Secrets: DAP_RESEND_API_KEY, DAP_TWILIO_ACCOUNT_SID, DAP_TWILIO_AUTH_TOKEN, optional DAP_OTP_PEPPER,
 //          optional DAP_TWILIO_VERIFY_SID, optional DAP_FIREBASE_SERVICE_ACCOUNT (JSON),
@@ -58,6 +59,7 @@ import { createWallet, keyAddress, loadConfig as loadWalletConfig, normalizeSolA
 import { createCoinbase, cdpConfigured } from "./coinbase.js";
 import { createApprovals } from "./approvals.js";
 import { createActivity, mergeRhTransactions } from "./activity.js";
+import { createAvatar } from "./avatar.js";
 export { GeminiGuard } from "./guard.js";
 
 const ALLOWED_ORIGINS = ["https://digitalassetpro.io", "https://www.digitalassetpro.io"];
@@ -205,6 +207,12 @@ export default {
       } catch (err) { console.error("activity route error", String(err && err.message || "error").slice(0, 120)); return json({ error: "server_error" }, 500, cors); }
     }
 
+    if (url.pathname === "/account/avatar" || url.pathname === "/account/avatar/") {
+      if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
+      try { return await avatar.handle(request, url, env, cors, { user: (r) => ownerAuthNoMfa(r, env, cors) }); }
+      catch (err) { console.error("avatar route error", String(err && err.message || "error").slice(0, 120)); return json({ error: "server_error" }, 500, cors); }
+    }
+
     if (request.method !== "POST") return json({ error: "not_found" }, 404, cors);
     if (!ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
 
@@ -230,7 +238,7 @@ export default {
 
 /* ------------------------------ helpers ------------------------------ */
 function corsHeaders(origin) {
-  const h = { "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, Authorization, X-DAP-MFA, X-DAP-DEVICE", "Access-Control-Max-Age": "86400", "Vary": "Origin" };
+  const h = { "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, Authorization, X-DAP-MFA, X-DAP-DEVICE", "Access-Control-Max-Age": "86400", "Vary": "Origin" };
   if (ALLOWED_ORIGINS.includes(origin)) h["Access-Control-Allow-Origin"] = origin;
   return h;
 }
@@ -700,6 +708,15 @@ export async function handleRhRefresh(request, env, ctx, cors, auth, nowMs = Dat
 
 // Owner + 2FA gate shared by user APIs. Returns {payload} or {response}.
 async function ownerAuth(request, env, cors) {
+  const a = await ownerAuthNoMfa(request, env, cors);
+  if (a.response) return a;
+  const blocked = await mfa.guard(request, env, a.payload, cors);
+  if (blocked) return { response: blocked };
+  return a;
+}
+
+// Owner Firebase session without a 2FA check (profile photo only).
+async function ownerAuthNoMfa(request, env, cors) {
   const token = bearer(request);
   if (!token) return { response: json({ error: "unauthorized" }, 401, cors) };
   if (!ownerList(env).length) return { response: json({ error: "not_configured" }, 503, cors) };
@@ -707,8 +724,6 @@ async function ownerAuth(request, env, cors) {
   try { payload = await verifyFirebaseIdToken(token, env); }
   catch (err) { return { response: json({ error: (err && err.message) || "unauthorized" }, 401, cors) }; }
   if (!isOwner(env, payload)) return { response: json({ error: "forbidden" }, 403, cors) };
-  const blocked = await mfa.guard(request, env, payload, cors);
-  if (blocked) return { response: blocked };
   return { payload };
 }
 
@@ -831,6 +846,7 @@ async function verifyIdTokenFromRequest(request, env) {
 const mfa = createMfa({ json, verifyIdToken: verifyIdTokenFromRequest, rateLimit, sha256, pepper, twilioSend, twilioCheck });
 const chart = createChart({ json });
 const activity = createActivity({ json });
+const avatar = createAvatar({ json, rateLimit });
 const wallet = createWallet({ json, rateLimit });
 const approvals = createApprovals({ json, rateLimit });
 const coinbase = createCoinbase({ json, rateLimit, loadConfig: loadWalletConfig, normalizeSolAddress });
