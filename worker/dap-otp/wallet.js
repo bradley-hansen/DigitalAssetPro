@@ -12,6 +12,8 @@
 //
 // Owner (Firebase + 2FA, same gate as /orders):
 //   GET  /wallet                    setup state, balances per network, USD prices, caps
+//   GET  /wallet/watchlist          starred Wallet Watchlist symbols (OTP_KV)
+//   POST /wallet/watchlist          {symbol, starred} or {symbols:[...]} — owner session, no extra 2FA
 //   GET  /wallet/orders             recent wallet orders
 //   POST /wallet/orders             {symbol: BABYDOGE|SHIB|PEPE, side: buy|sell, amountType: dollars|coins, amount, kind?: "swap"}
 //                                   Send REQUEST (never executed by this Worker yet): {symbol: BNB|ETH|BABYDOGE|SHIB|PEPE, side: "send", chain: bsc|eth|base,
@@ -68,7 +70,8 @@ export const TOKEN_EXPLORERS = { bsc: ["BscScan", "https://bscscan.com/token/"],
 
 export const DEFAULT_CONFIG = { address: null, solAddress: null, maxTradeUsd: 25, maxDailyUsd: 50, slippagePct: 3, gasReserveBnb: 0.002, gasReserveEth: 0.002, costBasisUsd: {} };
 const HARD = { maxTradeUsd: 100, maxDailyUsd: 250, slippagePct: 15 };   // config ceilings
-const CFG_KEY = "wallet:config", LIST_KEY = "wallet:orders", POS_KEY = "wallet:positions";
+const CFG_KEY = "wallet:config", LIST_KEY = "wallet:orders", POS_KEY = "wallet:positions", WATCH_KEY = "wallet:watchlist";
+const WATCH_SYMS = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "USDAILY"];
 const ACTIVE = ["executing", "approving", "submitted"];
 const SPENT = ["executing", "approving", "submitted", "confirmed"];
 
@@ -188,14 +191,17 @@ export async function rpc(chainKey, method, params) {
     }
     throw lastErr || new Error("rpc_failed");
   }
-  const batch = Math.min(3, urls.length);
-  let attempt = await firstOk(urls.slice(0, batch), method, params);
-  if (attempt.ok) return attempt.value;
-  if (attempt.err && attempt.err.fatal) throw attempt.err;
-  await sleep(200);
-  attempt = await firstOk(urls, method, params);
-  if (attempt.ok) return attempt.value;
-  throw attempt.err || new Error("rpc_failed");
+  // Workers allow 50 subrequests per invocation, so read in small waves: one provider first, then two, then the rest.
+  let last;
+  for (const wave of [urls.slice(0, 1), urls.slice(1, 3), urls.slice(3)]) {
+    if (!wave.length) continue;
+    const attempt = await firstOk(wave, method, params);
+    if (attempt.ok) return attempt.value;
+    if (attempt.err && attempt.err.fatal) throw attempt.err;
+    last = attempt.err || last;
+    await sleep(120);
+  }
+  throw last || new Error("rpc_failed");
 }
 const call = (chainKey, to, data) => rpc(chainKey, "eth_call", [{ to, data }, "latest"]);
 async function erc20Balance(chainKey, token, owner) {
@@ -337,6 +343,24 @@ async function solAtaAmount(owner, mint, tokenProgram) {
   const ata = await associatedTokenAddress(owner, mint, tokenProgram);
   const r = await solRpc("getAccountInfo", [ata, { encoding: "base64", commitment: "confirmed" }]);
   return splAmountFromAccount(r && r.value);
+}
+
+// One getMultipleAccounts call for the owner (SOL) plus every token's ATAs: 1 subrequest instead of 1 + 2 per token.
+export async function solBalancesMulti(owner, tokens) {
+  const keys = [owner];
+  const slots = [];
+  for (const t of tokens) {
+    const idx = [];
+    for (const prog of [SPL_TOKEN, SPL_TOKEN_2022]) { idx.push(keys.length); keys.push(await associatedTokenAddress(owner, t.mint, prog)); }
+    slots.push(idx);
+  }
+  const r = await solRpc("getMultipleAccounts", [keys, { encoding: "base64", commitment: "confirmed" }]);
+  const vals = r && r.value;
+  if (!Array.isArray(vals) || vals.length !== keys.length) throw new Error("sol_multi");
+  const own = vals[0];
+  const sol = own && Number.isFinite(Number(own.lamports)) ? Number(own.lamports) / 1e9 : 0;
+  const qty = tokens.map((t, i) => toUnits(slots[i].reduce((acc, k) => acc + splAmountFromAccount(vals[k]).raw, 0n), t.decimals));
+  return { sol, qty };
 }
 
 async function solTokenBalance(owner, mint, decimals) {
@@ -529,6 +553,28 @@ export async function saveList(env, list) {
   list.sort((a, b) => (b.createdAt < a.createdAt ? -1 : b.createdAt > a.createdAt ? 1 : 0));
   await env.OTP_KV.put(LIST_KEY, JSON.stringify(list.slice(0, 200)));
 }
+export function normalizeWatch(raw) {
+  const seen = new Set();
+  const symbols = [];
+  const list = Array.isArray(raw && raw.symbols) ? raw.symbols : (Array.isArray(raw) ? raw : []);
+  for (const s of list) {
+    const sym = String(s || "").trim().toUpperCase();
+    if (!WATCH_SYMS.includes(sym) || seen.has(sym)) continue;
+    seen.add(sym);
+    symbols.push(sym);
+  }
+  symbols.sort((a, b) => WATCH_SYMS.indexOf(a) - WATCH_SYMS.indexOf(b));
+  return { symbols, updatedAt: (raw && raw.updatedAt) || null };
+}
+export async function loadWatch(env) {
+  try { return normalizeWatch(JSON.parse((await env.OTP_KV.get(WATCH_KEY)) || "{}")); }
+  catch { return { symbols: [], updatedAt: null }; }
+}
+export async function saveWatch(env, symbols) {
+  const out = { symbols: normalizeWatch({ symbols }).symbols, updatedAt: new Date().toISOString() };
+  await env.OTP_KV.put(WATCH_KEY, JSON.stringify(out));
+  return out;
+}
 async function saveOrder(env, order) {
   const l = await loadList(env);
   const i = l.findIndex((x) => x.id === order.id);
@@ -679,12 +725,41 @@ export async function walletView(env) {
   const hit = memo.get(memKey);
   if (hit && Date.now() - hit.at < 8000 && hit.v && !hit.v.stale && !(hit.v.errors && hit.v.errors.length)) return { ...base, ...hit.v };
   const errors = [];
-  const safe = async (label, fn) => { try { return await fn(); } catch (e) { errors.push(label); return null; } };
+  const errorDetail = {};
+  const safe = async (label, fn) => { try { return await fn(); } catch (e) { errors.push(label); errorDetail[label] = String((e && e.message) || e).slice(0, 120); return null; } };
+  // Cloudflare caps a Worker invocation at 50 subrequests. Start Solana first (it is only a handful of calls) and
+  // serve prices from a short KV cache, so a busy EVM read can't starve the Solana balance.
+  const PX_TTL_MS = 120000;
+  let pxc = {};
+  try { pxc = JSON.parse((await env.OTP_KV.get("wallet:px")) || "{}") || {}; } catch { pxc = {}; }
+  let pxDirty = false;
+  const cpx = async (sym, fn) => {
+    const c = pxc[sym];
+    if (c && Date.now() - c.at < PX_TTL_MS && c.p > 0) return c.p;
+    const p = await fn();
+    if (p > 0) { pxc[sym] = { p, at: Date.now() }; pxDirty = true; }
+    return p;
+  };
+  const solTask = solAddr ? (async () => {
+    const solSyms = Object.entries(TOKENS).filter(([, t]) => t.solana && (t.networks || []).some(([c]) => c === "solana"));
+    let multi = null;
+    try { multi = await solBalancesMulti(solAddr, solSyms.map(([, t]) => ({ mint: t.solana, decimals: t.decimals }))); } catch { /* fall back to single reads */ }
+    const solPxP = safe("price:SOL", () => cpx("SOL", () => nativeUsd("SOL")));
+    const solW = multi ? multi.sol : await safe("solana", () => solNativeBalance(solAddr));
+    const tokQty = {};
+    for (let i = 0; i < solSyms.length; i++) {
+      const [sym, t] = solSyms[i];
+      tokQty[sym] = multi ? multi.qty[i] : await safe("solana:" + sym, () => solTokenBalance(solAddr, t.solana, t.decimals));
+    }
+    return { solW, solPx: await solPxP, tokQty };
+  })() : null;
   const [bnbW, ethW, bnbPx, ethPx, ...rest] = await Promise.all([
     safe("bsc", () => nativeBalance("bsc", addr)), safe("eth", () => nativeBalance("eth", addr)),
-    safe("price:BNB", () => nativeUsd("BNB")), safe("price:ETH", () => nativeUsd("ETH")),
-    ...Object.keys(TOKENS).map((s) => safe("price:" + s, () => tokenUsd(s))),
+    safe("price:BNB", () => cpx("BNB", () => nativeUsd("BNB"))), safe("price:ETH", () => cpx("ETH", () => nativeUsd("ETH"))),
+    ...Object.keys(TOKENS).map((s) => safe("price:" + s, () => cpx(s, () => tokenUsd(s)))),
   ]);
+  const solRes = solTask ? await solTask : null;
+  if (pxDirty) { try { await env.OTP_KV.put("wallet:px", JSON.stringify(pxc), { expirationTtl: 3600 }); } catch { /* best effort */ } }
   const tokPx = Object.fromEntries(Object.keys(TOKENS).map((s, i) => [s, rest[i]]));
   const positions = await loadPositions(env);
   const last = await loadLastGood(env, addr);
@@ -692,11 +767,8 @@ export async function walletView(env) {
     { symbol: "BNB", name: "BNB", chain: "bsc", network: "BSC", contract: null, note: "Native coin, no contract", qty: bnbW == null ? null : toUnits(bnbW, 18), priceUsd: bnbPx },
     { symbol: "ETH", name: "Ether", chain: "eth", network: "ETH", contract: null, note: "Native coin, no contract", qty: ethW == null ? null : toUnits(ethW, 18), priceUsd: ethPx },
   ].map((n) => ({ ...n, value: n.qty != null && n.priceUsd ? round(n.qty * n.priceUsd, 2) : null }));
-  if (solAddr) {
-    const [solW, solPx] = await Promise.all([
-      safe("solana", () => solNativeBalance(solAddr)),
-      safe("price:SOL", () => nativeUsd("SOL")),
-    ]);
+  if (solAddr && solRes) {
+    const { solW, solPx } = solRes;
     natives.push({ symbol: "SOL", name: "Solana", chain: "solana", network: "SOL", contract: null, note: "Native coin, no contract",
       qty: solW, priceUsd: solPx, value: solW != null && solPx ? round(solW * solPx, 2) : null });
   }
@@ -707,7 +779,7 @@ export async function walletView(env) {
         const ca = t.solana;
         const baseNet = { chain, label, address: ca, explorerName: TOKEN_EXPLORERS.solana[0], explorerUrl: TOKEN_EXPLORERS.solana[1] + ca, supported: true, tradable: false };
         if (!solAddr) return { ...baseNet, qty: null, value: null, note: "Solana wallet not set up yet" };
-        const qty = await safe("solana:" + sym, () => solTokenBalance(solAddr, ca, t.decimals));
+        const qty = solRes && solRes.tokQty[sym] !== undefined ? solRes.tokQty[sym] : null;
         return { ...baseNet, qty, value: qty != null && tokPx[sym] ? round(qty * tokPx[sym], 2) : null };
       }
       if (chain === "ton") return { chain, label, address: t.ton, explorerName: TOKEN_EXPLORERS.ton[0], explorerUrl: TOKEN_EXPLORERS.ton[1] + t.ton, qty: 0, value: 0, supported: false, tradable: false, note: "TON isn't supported by this EVM wallet" };
@@ -731,6 +803,7 @@ export async function walletView(env) {
   let data = { address: getAddress(addr), solAddress: solAddr || null, asOf: new Date().toISOString(), totalUsd: null, natives, tokens, errors };
   applyLastGood(data, last);
   data.errors = quietDisplayErrors(errors, data, last);
+  data.errorDetail = Object.fromEntries(data.errors.map((l) => [l, errorDetail[l]]).filter(([, v]) => v));
   const parts = [...data.natives.map((n) => n.value), ...data.tokens.map((x) => x.value)];
   data.totalUsd = parts.every((v) => v == null) ? null : round(parts.reduce((s, v) => s + (Number(v) || 0), 0), 2);
   const snap = snapshotGood(data, last);
@@ -1424,8 +1497,33 @@ export function createWallet({ json, rateLimit }) {
     return json({ owner, ata, rows: out }, 200, cors);
   }
 
+  async function watchlist(request, url, env, cors, auth) {
+    const path = url.pathname.replace(/\/$/, "");
+    if (path !== "/wallet/watchlist") return json({ error: "not_found" }, 404, cors);
+    const a = await auth.user(request);
+    if (a.response) return a.response;
+    if (request.method === "GET") return json(await loadWatch(env), 200, cors);
+    if (request.method !== "POST") return json({ error: "not_found" }, 404, cors);
+    if (!(await rateLimit(env, "wallet-watch:" + a.payload.sub, 60, 3600))) return json({ error: "rate_limited" }, 429, cors);
+    let body = {};
+    try { body = await request.json(); } catch { body = {}; }
+    const cur = await loadWatch(env);
+    let symbols;
+    if (Array.isArray(body.symbols)) symbols = normalizeWatch({ symbols: body.symbols }).symbols;
+    else {
+      const sym = String(body.symbol || "").trim().toUpperCase();
+      if (!WATCH_SYMS.includes(sym)) return json({ error: "invalid_symbol", allowed: WATCH_SYMS }, 400, cors);
+      const starred = body.starred !== undefined ? !!body.starred : !cur.symbols.includes(sym);
+      symbols = cur.symbols.filter((s) => s !== sym);
+      if (starred) symbols.push(sym);
+    }
+    const out = await saveWatch(env, symbols);
+    return json({ ok: true, ...out }, 200, cors);
+  }
+
   async function handle(request, url, env, ctx, cors, auth) {
     const path = url.pathname;
+    if (path === "/wallet/watchlist" || path === "/wallet/watchlist/") return watchlist(request, url, env, cors, auth);
     if (path === "/bot/wallet/sol-diag" && request.method === "GET") {
       if (!(await auth.bot(request))) return json({ error: "unauthorized" }, 401, cors);
       return solDiag(env, cors, (url.searchParams.get("urls") || "").split(",").filter((u) => /^https:\/\//.test(u)).slice(0, 4));
