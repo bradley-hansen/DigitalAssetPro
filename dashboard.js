@@ -3,8 +3,8 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=40";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=40";
+import { watchUser, signOutUser } from "./auth.js?v=42";
+import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi } from "./twofa.js?v=42";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -399,7 +399,7 @@ function aiReply(q) {
   if (rec) {
     const first = (rec.reasons || [])[0] || "";
     const val = rec.assetClass === "stock" && rec.intrinsicValue != null ? ` Estimated value ${money(rec.intrinsicValue)} vs price ${money(rec.price)} (margin of safety ${pctTxt(rec.marginOfSafety)}).` : "";
-    return `${rec.symbol}: ${badgeText(rec)}.${val} ${first} Use Buy or Sell to send an order request (it waits for your approval in the Grok Bot chat).`;
+    return `${rec.symbol}: ${badgeText(rec)}.${val} ${first} Use Buy or Sell to send an order request (it waits for your approval: 2FA code on the website, or yes in chat).`;
   }
   return "Ask about any watchlist symbol (for example “KO” or “why SELL AAPL”) and I'll explain the value engine's call.";
 }
@@ -1251,6 +1251,9 @@ async function loadWallet() {
     if (seq !== walletSeq) return;
     if (!r.ok) throw new Error(d.error || String(r.status));
     walletView = mergeWalletView(walletView, d);
+    if (d.serverNow) serverSkewMs = Date.parse(d.serverNow) - Date.now();
+    if (sw.open) swRender();
+    if (sn.open) snRender();
     if (acctMode === "wallet") renderWalletBalance(walletView);
     if (wd.open) renderWalletDetail();
   } catch {
@@ -1463,20 +1466,31 @@ function renderWalletDetail() {
     const CA_LABEL = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana", ton: "TON" };
     for (const n of nets) if (n.address) cl.append(contractRow(CA_LABEL[n.chain] || n.label || n.chain, n.address, n.explorerName, n.explorerUrl));
   }
-  // Trade box (BABYDOGE on BSC; SHIB/PEPE on Ethereum)
-  const tradable = !a.native && WALLET_TRADABLE.includes(a.symbol);
-  const tb = $("wd-trade"); tb.hidden = !tradable;
-  if (tradable) {
+  // Trade box: Buy / Sell / Swap for every wallet asset. Routes that don't exist are shown disabled with the reason.
+  const routes = walletRoutes(a, wd.chain);
+  const tb = $("wd-trade"); tb.hidden = false;
+  const direct = !a.native && routes.buy.ok;
+  const swapOnly = a.native && routes.swap.ok;
+  $("wd-amount").hidden = !direct; $("wd-amt-label").hidden = !direct;
+  if (direct) {
     const onChain = a.tradeChain === "bsc" ? "BSC" : "Ethereum";
-    const gasCoin = a.tradeChain === "bsc" ? "BNB" : "ETH";
     $("wd-trade-title").textContent = `Trade on ${onChain} (${a.tradeChain === "bsc" ? "PancakeSwap" : "Uniswap"})`;
-    const caps = v.caps || {};
-    const ready = v.setup && v.setup.ready;
-    $("wd-caps").textContent = ready
-      ? `Max ${money(caps.maxTradeUsd || 25)} per trade · ${money(caps.remainingTodayUsd ?? caps.maxDailyUsd ?? 50)} left today of ${money(caps.maxDailyUsd || 50)} · gas paid in ${gasCoin} · each trade waits for your yes in the Grok Bot chat`
-      : (v.setup && v.setup.message) || WALLET_SETUP_MSG;
-    $("wd-buy").disabled = !ready || wd.busy; $("wd-sell").disabled = !ready || wd.busy;
-  }
+  } else $("wd-trade-title").textContent = swapOnly ? `Trade ${a.symbol} (${a.chain === "bsc" ? "PancakeSwap on BSC" : "Uniswap on Ethereum"})` : "Trade";
+  const caps = v.caps || {};
+  if (direct) {
+    const gasCoin = a.tradeChain === "bsc" ? "BNB" : "ETH";
+    $("wd-caps").textContent = `Max ${money(caps.maxTradeUsd || 25)} per trade · ${money(caps.remainingTodayUsd ?? caps.maxDailyUsd ?? 50)} left today of ${money(caps.maxDailyUsd || 50)} · gas paid in ${gasCoin} · each trade waits for your approval (2FA on the website, or yes in chat)`;
+  } else if (swapOnly) {
+    $("wd-caps").textContent = `Max ${money(caps.maxTradeUsd || 25)} per swap · ${money(caps.remainingTodayUsd ?? caps.maxDailyUsd ?? 50)} left today of ${money(caps.maxDailyUsd || 50)} · each swap waits for your approval (2FA on the website, or yes in chat)`;
+  } else $("wd-caps").textContent = "";
+  $("wd-caps").hidden = !$("wd-caps").textContent;
+  setActBtn($("wd-buy"), routes.buy, wd.busy);
+  setActBtn($("wd-sell"), routes.sell, wd.busy);
+  setActBtn($("wd-swap"), routes.swap, wd.busy);
+  setActBtn($("wd-send"), routes.send, wd.busy);
+  const note = $("wd-act-note"), why = actNote(routes);
+  note.textContent = why; note.hidden = !why;
+  wd.routes = routes;
   renderWalletOrders();
 }
 
@@ -1486,6 +1500,10 @@ const WALLET_ERR = {
   insufficient_gas: "Not enough gas coin to pay for the swap.", amount_too_small: "Minimum is $1.", invalid_amount: "Enter a dollar amount like 10 or 10.50.",
   too_many_pending: "Too many wallet requests are waiting. Approve or cancel some first.", rate_limited: "Too many requests. Try again later.", quote_unavailable: "Couldn't get a price right now. Try again.",
   no_liquidity_quote: "The DEX didn't return a price. Try again.",
+  recipient_not_allowlisted: "That address isn't on your Allow list. Add it in Security → Allow list first.", recipient_pending: "That address is still in its 48-hour hold.",
+  wrong_network_address: "That's not an EVM address (for example a Solana address).", bad_checksum: "The address checksum doesn't match.", invalid_address: "That isn't a valid address.",
+  recipient_is_wallet: "That's this wallet's own address.", recipient_is_contract: "That's a token or router contract, not a wallet.", gas_estimate_failed: "Couldn't estimate the network fee, so the transfer may fail.",
+  invalid_chain: "That network isn't supported for sending.", invalid_symbol: "That asset can't be sent here.", insufficient_native: "Not enough gas coin (amount + network fee + gas reserve).",
 };
 async function submitWalletOrder(side) {
   const a = walletAsset(wd.sym);
@@ -1507,7 +1525,7 @@ async function submitWalletOrder(side) {
     } else {
       const o = d.order, gas = o.gasEstimate || {};
       const out = o.quote ? ` ≈ ${coinQty(o.quote.expectedOut, o.side === "sell")} ${o.quote.outSymbol}` : "";
-      show(`Sent for approval in the Grok Bot chat: ${side === "buy" ? "Buy" : "Sell"} ${money(Number(o.usdEstimate ?? o.amount) || 0)} of ${o.symbol}${out}. Est. gas ${gas.usd != null ? money(gas.usd) : "—"} (${gas.native != null ? Number(gas.native).toPrecision(2) : "—"} ${gas.symbol || ""}).`);
+      show(`Sent for approval (Approve with 2FA below, or say yes in chat): ${side === "buy" ? "Buy" : "Sell"} ${money(Number(o.usdEstimate ?? o.amount) || 0)} of ${o.symbol}${out}. Est. gas ${gas.usd != null ? money(gas.usd) : "—"} (${gas.native != null ? Number(gas.native).toPrecision(2) : "—"} ${gas.symbol || ""}).`);
       $("wd-amount").value = "";
       walletOrders = [o, ...walletOrders.filter((x) => x.id !== o.id)];
       renderWalletOrders();
@@ -1516,8 +1534,613 @@ async function submitWalletOrder(side) {
   wd.busy = false; renderWalletDetail();
 }
 
+/* ------------------------------ Buy / Sell / Swap / Send routes ------------------------------ */
+// A route is {ok, reason}. Routes that don't exist stay visible but disabled, with the reason as a tooltip and a small note.
+const CHAIN_INFO = {
+  bsc: { label: "BSC", native: "BNB", dex: "PancakeSwap", wrapped: "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c", reserveKey: "BNB", explorer: "https://bscscan.com/tx/",
+    rpcs: ["https://bsc-rpc.publicnode.com", "https://bsc-dataseed.bnbchain.org", "https://bsc-dataseed1.defibit.io", "https://1rpc.io/bnb"] },
+  eth: { label: "Ethereum", native: "ETH", dex: "Uniswap", wrapped: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", reserveKey: "ETH", explorer: "https://etherscan.io/tx/",
+    rpcs: ["https://ethereum-rpc.publicnode.com", "https://1rpc.io/eth", "https://cloudflare-eth.com", "https://eth.drpc.org"] },
+  base: { label: "Base", native: "ETH", dex: null, wrapped: null, reserveKey: "ETH", explorer: "https://basescan.org/tx/",
+    rpcs: ["https://mainnet.base.org", "https://base-rpc.publicnode.com", "https://1rpc.io/base"] },
+};
+const SOL_NO_ROUTE = "Solana trading and sending aren't available yet: the Solana wallet is read-only.";
+const SEND_CHAIN_KEYS = ["bsc", "eth", "base"];
+
+function setActBtn(btn, route, busy) {
+  if (!btn) return;
+  btn.disabled = !route.ok || !!busy;
+  btn.title = route.ok ? "" : route.reason;
+  btn.setAttribute("aria-disabled", String(btn.disabled));
+}
+function actNote(routes) {
+  const reasons = [...new Set(["buy", "sell", "swap", "send"].map((k) => routes[k]).filter((r) => r && !r.ok).map((r) => r.reason))];
+  return [routes.info, ...reasons].filter(Boolean).join(" ");
+}
+function swapAssetList() {
+  const v = walletView; if (!v) return [];
+  const out = [];
+  for (const n of v.natives || []) if (n.chain === "bsc" || n.chain === "eth") out.push({ symbol: n.symbol, chain: n.chain, native: true, address: null, decimals: 18, qty: n.qty, priceUsd: n.priceUsd });
+  for (const t of v.tokens || []) {
+    if (t.tradeChain !== "bsc" && t.tradeChain !== "eth") continue;
+    const net = (t.networks || []).find((x) => x.chain === t.tradeChain);
+    if (net && net.address) out.push({ symbol: t.symbol, chain: t.tradeChain, native: false, address: net.address, decimals: t.decimals, qty: net.qty, priceUsd: t.priceUsd });
+  }
+  return out;
+}
+function sendAssetList() {
+  const v = walletView; if (!v) return [];
+  const out = [];
+  for (const n of v.natives || []) if ((n.chain === "bsc" || n.chain === "eth") && Number(n.qty) > 0) out.push({ symbol: n.symbol, chain: n.chain, native: true, address: null, decimals: 18, qty: n.qty, priceUsd: n.priceUsd });
+  for (const t of v.tokens || []) for (const net of t.networks || []) {
+    if (!SEND_CHAIN_KEYS.includes(net.chain) || !net.supported || !net.address || !(Number(net.qty) > 0)) continue;
+    out.push({ symbol: t.symbol, chain: net.chain, native: false, address: net.address, decimals: t.decimals, qty: net.qty, priceUsd: t.priceUsd });
+  }
+  return out;
+}
+function walletRoutes(a, chain) {
+  const v = walletView || {};
+  const no = (reason) => ({ ok: false, reason });
+  const ready = !!(v.setup && v.setup.ready);
+  if (!ready) { const m = (v.setup && v.setup.message) || WALLET_SETUP_MSG; return { buy: no(m), sell: no(m), swap: no(m), send: no(m) }; }
+  const yes = { ok: true };
+  if (a.native) {
+    if (a.chain !== "bsc" && a.chain !== "eth") { const m = no(SOL_NO_ROUTE); return { buy: m, sell: m, swap: m, send: m }; }
+    const ci = CHAIN_INFO[a.chain];
+    const partners = swapAssetList().filter((x) => !x.native && x.chain === a.chain).map((x) => x.symbol);
+    const held = Number(a.qty) > 0;
+    return { buy: yes, sell: yes, swap: yes, send: held ? yes : no(`You don't hold any ${a.symbol} to send.`),
+      info: `${a.symbol} trades as a swap with ${partners.join(" or ")} on ${ci.dex}.` };
+  }
+  const tc = a.tradeChain;
+  const trade = tc === "bsc" || tc === "eth"
+    ? (chain === tc || !chain ? yes : no(`No trade route on ${CHAIN_INFO[chain] ? CHAIN_INFO[chain].label : chain}: ${a.symbol} trades on ${CHAIN_INFO[tc].label}.`))
+    : no(`No trade route: ${a.symbol} is on Solana, and the Solana wallet is read-only.`);
+  let send;
+  const net = (a.networks || []).find((n) => n.chain === chain);
+  if (chain === "solana") send = no(SOL_NO_ROUTE);
+  else if (!SEND_CHAIN_KEYS.includes(chain) || !net || !net.supported) send = no(`${a.symbol} can't be sent on that network from this wallet.`);
+  else if (!(Number(net.qty) > 0)) send = no(`You don't hold any ${a.symbol} on ${CHAIN_INFO[chain].label}.`);
+  else send = yes;
+  return { buy: trade, sell: trade, swap: trade, send };
+}
+
+/* ------------------------------ amounts, public RPC reads, address checks ------------------------------ */
+function parseUnitsStr(str, dec) {
+  const s = String(str || "").trim();
+  if (!/^\d*\.?\d*$/.test(s) || s === "" || s === ".") return null;
+  const [i, f = ""] = s.split(".");
+  if (f.length > dec) return null;
+  return BigInt(i || "0") * 10n ** BigInt(dec) + BigInt((f + "0".repeat(dec)).slice(0, dec) || "0");
+}
+function formatUnitsStr(big, dec, maxDp = 8) {
+  const neg = big < 0n; if (neg) big = -big;
+  const base = 10n ** BigInt(dec);
+  const i = big / base; let f = (big % base).toString().padStart(dec, "0").slice(0, maxDp).replace(/0+$/, "");
+  return (neg ? "-" : "") + i.toLocaleString("en-US") + (f ? "." + f : "");
+}
+function fmtCoins(n, max = 6) {
+  const x = Number(n); if (!Number.isFinite(x)) return "—";
+  return x.toLocaleString("en-US", { maximumFractionDigits: x >= 1000 ? 0 : x >= 1 ? 4 : max });
+}
+async function publicRpc(chain, method, params) {
+  const urls = (CHAIN_INFO[chain] || {}).rpcs || [];
+  const one = async (url) => {
+    const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), 6000);
+    try {
+      const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: ctrl.signal });
+      const d = await r.json();
+      if (d.error) { const e = new Error(String(d.error.message || "rpc_error")); e.rpc = true; throw e; }
+      return d.result;
+    } finally { clearTimeout(t); }
+  };
+  try { return await Promise.any(urls.map(one)); }
+  catch (agg) { const e = new Error((agg && agg.errors && agg.errors.find((x) => x && x.rpc)?.message) || "rpc_unavailable"); throw e; }
+}
+const hex32 = (h) => String(h).replace(/^0x/, "").toLowerCase().padStart(64, "0");
+async function routerAmountsOut(chain, router, amountIn, path) {
+  const data = "0xd06ca61f" + hex32(amountIn.toString(16)) + hex32("40") + hex32("2") + hex32(path[0]) + hex32(path[1]);
+  const out = await publicRpc(chain, "eth_call", [{ to: router, data }, "latest"]);
+  const h = String(out || "").replace(/^0x/, "");
+  if (h.length < 64 * 4) throw new Error("no_quote");
+  return BigInt("0x" + h.slice(-64));
+}
+
+// Keccak-256 (for EIP-55 address checksums). Verified against known vectors in the headless tests.
+const KECCAK_RC = (() => {
+  const out = []; let R = 1;
+  const rc = (t) => { if (t % 255 === 0) return 1; let r = 1; for (let i = 1; i <= t % 255; i++) { r <<= 1; if (r & 0x100) r ^= 0x171; } return r & 1; };
+  for (let ir = 0; ir < 24; ir++) { let c = 0n; for (let j = 0; j < 7; j++) if (rc(j + 7 * ir)) c |= 1n << BigInt((1 << j) - 1); out.push(c); }
+  return out;
+})();
+const KECCAK_ROT = [[0, 36, 3, 41, 18], [1, 44, 10, 45, 2], [62, 6, 43, 15, 61], [28, 55, 25, 21, 56], [27, 20, 39, 8, 14]];
+function keccak256Hex(bytes) {
+  const M = (1n << 64n) - 1n, rotl = (v, n) => n === 0 ? v : ((v << BigInt(n)) | (v >> BigInt(64 - n))) & M;
+  const st = new Array(25).fill(0n), rate = 136;
+  const padded = new Uint8Array(Math.ceil((bytes.length + 1) / rate) * rate); padded.set(bytes); padded[bytes.length] ^= 0x01; padded[padded.length - 1] ^= 0x80;
+  for (let off = 0; off < padded.length; off += rate) {
+    for (let i = 0; i < rate / 8; i++) { let v = 0n; for (let b = 7; b >= 0; b--) v = (v << 8n) | BigInt(padded[off + i * 8 + b]); st[i] ^= v; }
+    for (let r = 0; r < 24; r++) {
+      const C = [0, 1, 2, 3, 4].map((x) => st[x] ^ st[x + 5] ^ st[x + 10] ^ st[x + 15] ^ st[x + 20]);
+      for (let x = 0; x < 5; x++) { const D = C[(x + 4) % 5] ^ rotl(C[(x + 1) % 5], 1); for (let y = 0; y < 5; y++) st[x + 5 * y] ^= D; }
+      const B = new Array(25).fill(0n);
+      for (let x = 0; x < 5; x++) for (let y = 0; y < 5; y++) B[y + 5 * ((2 * x + 3 * y) % 5)] = rotl(st[x + 5 * y], KECCAK_ROT[x][y]);
+      for (let x = 0; x < 5; x++) for (let y = 0; y < 5; y++) st[x + 5 * y] = B[x + 5 * y] ^ ((~B[(x + 1) % 5 + 5 * y] & M) & B[(x + 2) % 5 + 5 * y]);
+      st[0] ^= KECCAK_RC[r];
+    }
+  }
+  let hex = "";
+  for (let i = 0; i < 4; i++) { let v = st[i]; for (let b = 0; b < 8; b++) { hex += Number(v & 0xffn).toString(16).padStart(2, "0"); v >>= 8n; } }
+  return hex;
+}
+function toChecksumAddress(addr) {
+  const a = addr.toLowerCase().replace(/^0x/, "");
+  const h = keccak256Hex(new TextEncoder().encode(a));
+  let out = "0x"; for (let i = 0; i < 40; i++) out += parseInt(h[i], 16) >= 8 ? a[i].toUpperCase() : a[i];
+  return out;
+}
+// Returns {address} (checksummed) or {error}. chain picks the wording for wrong-network pastes.
+function checkEvmRecipient(raw, chain) {
+  const a = String(raw || "").trim();
+  const label = (CHAIN_INFO[chain] || {}).label || "this network";
+  if (!a) return {};
+  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(a) && !/^0x/i.test(a)) return { error: `That looks like a Solana address. ${label} needs an 0x address.` };
+  if (/^(bc1|tb1)/i.test(a) || /^[13][1-9A-HJ-NP-Za-km-z]{25,34}$/.test(a)) return { error: `That looks like a Bitcoin address. ${label} needs an 0x address.` };
+  if (/^(EQ|UQ)[\w-]{40,}$/.test(a)) return { error: `That looks like a TON address. ${label} needs an 0x address.` };
+  if (!/^0x[0-9a-fA-F]{40}$/.test(a)) return { error: `That isn't a valid ${label} address (0x followed by 40 hex characters).` };
+  const body = a.slice(2);
+  const mixed = body !== body.toLowerCase() && body !== body.toUpperCase();
+  const cs = toChecksumAddress(a);
+  if (mixed && cs !== a) return { error: "The address checksum doesn't match. Check it for typos." };
+  return { address: cs };
+}
+const fmtLeft = (ms) => {
+  const m = Math.max(0, Math.ceil(ms / 60000)); const h = Math.floor(m / 60);
+  return h >= 1 ? `${h}h ${m % 60}m` : `${m % 60}m`;
+};
+let serverSkewMs = 0;
+const nowMs = () => Date.now() + serverSkewMs;
+function allowEntries(chain) {
+  const list = (walletView && walletView.allowlist) || [];
+  return list.filter((e) => !chain || e.chain === chain).map((e) => ({ ...e, left: Date.parse(e.usableAt) - nowMs() }));
+}
+
+const feeUsd = (n) => (Number(n) < 0.01 ? "$" + Number(n).toFixed(4) : money(Number(n)));
+
+/* ------------------------------ order list (buy / sell / swap / send) ------------------------------ */
+function orderTitle(o) {
+  if (o.side === "send") return `Send ${fmtCoins(o.amount)} ${o.symbol} to ${shortAddr(o.to)}`;
+  const nat = (CHAIN_INFO[o.chain] || {}).native || "";
+  if (o.kind === "swap") return o.side === "buy" ? `Swap ${nat} → ${o.symbol}` : `Swap ${o.symbol} → ${nat}`;
+  return `${o.side === "buy" ? "Buy" : "Sell"} ${money(Number(o.usdEstimate) || Number(o.amount) || 0)} ${o.symbol}`;
+}
+function fillOrderList(ul, orders) {
+  ul.replaceChildren();
+  for (const o of orders) {
+    const li = document.createElement("li");
+    const main = el("div", "o-main"); main.append(el("b", null, orderTitle(o)), el("span", "tag", (o.chain || "").toUpperCase()));
+    const right = el("div", "o-right");
+    let [label, cls] = WALLET_STATUS[o.status] || [o.status, "off"];
+    const held = o.hold && o.status === "awaiting_approval" && Date.parse(o.hold.until) > nowMs();
+    if (held) { label = `On hold · ${fmtLeft(Date.parse(o.hold.until) - nowMs())} left`; cls = "wait"; }
+    right.append(el("span", "ost " + cls, label));
+    if (o.status === "awaiting_approval") {
+      const ap = apState(o);
+      if (ap === "active") { label = "Approved with 2FA"; cls = "prog"; }
+      right.querySelector(".ost").className = "ost " + cls; right.querySelector(".ost").textContent = label;
+      if (!held) right.append(approveBtn("wallet", o));
+      const c = document.createElement("button"); c.type = "button"; c.className = "o-cancel"; c.dataset.wcancel = o.id; c.textContent = "Reject"; right.append(c);
+    }
+    const bits = [formatEt(o.createdAt).replace(/^Updated /, "")];
+    if (o.status === "awaiting_approval") { const t = apNote(o); if (t) bits.push(t); }
+    if (o.side === "send" && o.usdEstimate != null) bits.push(`≈ ${money(o.usdEstimate)}`);
+    if (o.gasEstimate && o.gasEstimate.usd != null) bits.push(`est. gas ${money(o.gasEstimate.usd)}`);
+    if (held) bits.push(`over your ${money(o.hold.thresholdUsd)} daily threshold; can't be approved until ${formatEt(o.hold.until).replace(/^Updated /, "")}`);
+    const swap = (o.txs || []).find((t) => t.kind === "swap");
+    if (swap) bits.push("tx " + shortAddr(swap.hash));
+    if (o.message) bits.push(o.message);
+    li.append(main, right, el("div", "o-meta", bits.join(" · ")));
+    ul.append(li);
+  }
+}
+function cancelWalletOrder(ul) {
+  ul.addEventListener("click", async (e) => {
+    const b = e.target.closest("button[data-wcancel]");
+    if (!b) return;
+    b.disabled = true;
+    try { await fetch(API + "/wallet/orders/" + encodeURIComponent(b.dataset.wcancel) + "/cancel", { method: "POST", headers: await authHeaders() }); } catch { /* ignore */ }
+    await loadWalletOrders();
+    renderSwapOrders(); renderSendOrders();
+  });
+}
+function openSheet(id, focusId) {
+  $(id).hidden = false; document.body.classList.add("cm-lock");
+  const o = document.activeElement; if (focusId) $(focusId).focus({ preventScroll: true });
+  return o;
+}
+function closeSheet(id) {
+  $(id).hidden = true;
+  if (document.querySelectorAll(".cm-backdrop:not([hidden])").length === 0) document.body.classList.remove("cm-lock");
+}
+
+/* ------------------------------ Swap sheet (DEX quote; creates an approval request only) ------------------------------ */
+const sw = { open: false, from: null, to: null, seq: 0, busy: false, quote: null, timer: 0, opener: null };
+function swapPair(fromSym) {
+  const list = swapAssetList(); const f = list.find((x) => x.symbol === fromSym); if (!f) return [];
+  return list.filter((x) => x.chain === f.chain && x.native !== f.native);
+}
+function openSwap(sym, side) {
+  const list = swapAssetList(); const a = list.find((x) => x.symbol === sym);
+  if (!a) return;
+  const partner = list.find((x) => !x.native && x.chain === a.chain && Number(x.qty) > 0) || list.find((x) => !x.native && x.chain === a.chain);
+  let from = a, to;
+  if (a.native) { to = partner; if (side === "buy") { from = partner; to = a; } }
+  else to = list.find((x) => x.native && x.chain === a.chain);
+  if (!from || !to) return;
+  Object.assign(sw, { open: true, from: from.symbol, to: to.symbol, quote: null, busy: false });
+  $("sw-amount").value = ""; $("sw-msg").hidden = true;
+  swFillSelects(); swRender(); loadWalletOrders().then(renderSwapOrders);
+  sw.opener = openSheet("sw", "sw-close");
+}
+function closeSwap() { if (!sw.open) return; sw.open = false; sw.seq++; closeSheet("sw"); if (sw.opener && sw.opener.focus) { try { sw.opener.focus({ preventScroll: true }); } catch { /* gone */ } } }
+function swFillSelects() {
+  const list = swapAssetList();
+  const fs = $("sw-from"); fs.replaceChildren();
+  for (const x of list) { const o = document.createElement("option"); o.value = x.symbol; o.textContent = `${x.symbol} · ${CHAIN_INFO[x.chain].label}`; fs.append(o); }
+  fs.value = sw.from;
+  const ts = $("sw-to"); ts.replaceChildren();
+  for (const x of swapPair(sw.from)) { const o = document.createElement("option"); o.value = x.symbol; o.textContent = `${x.symbol} · ${CHAIN_INFO[x.chain].label}`; ts.append(o); }
+  if (!swapPair(sw.from).some((x) => x.symbol === sw.to)) sw.to = (swapPair(sw.from)[0] || {}).symbol;
+  ts.value = sw.to;
+}
+function swCheck() {
+  const list = swapAssetList(); const f = list.find((x) => x.symbol === sw.from), t = list.find((x) => x.symbol === sw.to);
+  const v = walletView || {}, caps = v.caps || {};
+  if (!f || !t) return { err: "Pick a supported pair." };
+  const raw = $("sw-amount").value.trim();
+  if (!raw) return { empty: true, f, t };
+  const base = parseUnitsStr(raw, f.decimals);
+  if (base == null || base <= 0n) return { err: f.decimals && /\./.test(raw) && raw.split(".")[1].length > f.decimals ? `${f.symbol} has at most ${f.decimals} decimals.` : "Enter an amount like 0.01.", f, t };
+  const nat = CHAIN_INFO[f.chain].native;
+  const reserve = Number((caps.gasReserve || {})[nat]) || 0;
+  const bal = parseUnitsStr(String(f.qty == null ? 0 : Number(f.qty).toFixed(Math.min(f.decimals, 18))), f.decimals) || 0n;
+  if (f.native) {
+    const keep = parseUnitsStr(reserve.toFixed(8), 18) || 0n;
+    if (base > bal - keep) return { err: `Keep ${reserve} ${nat} for gas. You can swap up to ${bal > keep ? formatUnitsStr(bal - keep, 18, 6) : "0"} ${nat}.`, f, t };
+  } else if (base > bal) return { err: `You only have ${fmtCoins(f.qty)} ${f.symbol}.`, f, t };
+  const usd = Number(raw) * Number(f.priceUsd);
+  if (!(usd > 0)) return { err: "No price for that asset right now. Try again.", f, t };
+  if (usd < 1) return { err: `Minimum is $1 (this is about ${money(usd)}).`, f, t, usd };
+  if (usd > Number(caps.maxTradeUsd || 25) + 0.005) return { err: `Over the ${money(caps.maxTradeUsd || 25)} per-swap limit (this is about ${money(usd)}).`, f, t, usd };
+  const left = caps.remainingTodayUsd;
+  if (left != null && usd > Number(left) + 0.005) return { err: `Over today's limit: ${money(left)} left of ${money(caps.maxDailyUsd || 50)}.`, f, t, usd };
+  return { ok: true, f, t, base, usd, raw, nat, reserve };
+}
+function swRender() {
+  const c = swCheck(); const f = c.f, t = c.t;
+  const v = walletView || {}, caps = v.caps || {};
+  const ci = f ? CHAIN_INFO[f.chain] : null;
+  $("sw-sub").textContent = ci ? `${ci.dex} on ${ci.label}` : "";
+  if (f) {
+    const nat = ci.native, reserve = Number((caps.gasReserve || {})[nat]) || 0;
+    $("sw-bal").textContent = `Balance: ${fmtCoins(f.qty)} ${f.symbol}` + (f.native ? ` · keeps ${reserve} ${nat} for gas` : "");
+    $("sw-reserve").textContent = `${reserve} ${nat}`;
+    $("sw-slip").textContent = `${caps.slippagePct != null ? caps.slippagePct : 3}%`;
+  }
+  const lim = `Max ${money(caps.maxTradeUsd || 25)} per swap · ${money(caps.remainingTodayUsd ?? caps.maxDailyUsd ?? 50)} left today of ${money(caps.maxDailyUsd || 50)}`;
+  const capsEl = $("sw-caps");
+  capsEl.classList.toggle("err", !!c.err);
+  capsEl.textContent = c.err || ((c.usd ? `≈ ${money(c.usd)} · ` : "") + lim);
+  const ready = !!(c.ok && sw.quote && sw.quote.key === swKey(c) && sw.quote.out != null) && !sw.busy;
+  $("sw-submit").disabled = !ready;
+  if (!c.ok) { sw.quote = null; swShowQuote(null, c); }
+  else swQueueQuote(c);
+}
+const swKey = (c) => `${c.f && c.f.symbol}>${c.t && c.t.symbol}:${c.raw}`;
+function swShowQuote(q, c) {
+  const caps = (walletView || {}).caps || {};
+  if (!q || q.out == null) {
+    $("sw-out").textContent = q && q.error ? "—" : (c && c.ok ? "Getting a live quote…" : "—"); $("sw-min").textContent = "—"; $("sw-rate").textContent = q && q.error ? q.error : "";
+    return;
+  }
+  const slipBps = BigInt(Math.round((caps.slippagePct != null ? caps.slippagePct : 3) * 100));
+  const min = q.out * (10000n - slipBps) / 10000n;
+  const td = c.t.decimals;
+  $("sw-out").textContent = `≈ ${formatUnitsStr(q.out, td, 6)} ${c.t.symbol}`;
+  $("sw-min").textContent = `${formatUnitsStr(min, td, 6)} ${c.t.symbol}`;
+  const perOne = q.unit != null ? `1 ${c.f.symbol} ≈ ${formatUnitsStr(q.unit, td, 6)} ${c.t.symbol} · ` : "";
+  $("sw-rate").textContent = `${perOne}live ${CHAIN_INFO[c.f.chain].dex} V2 router quote (getAmountsOut via public RPC).`;
+}
+function swQueueQuote(c) {
+  clearTimeout(sw.timer);
+  const key = swKey(c);
+  if (sw.quote && sw.quote.key === key && sw.quote.out != null) { swShowQuote(sw.quote, c); $("sw-submit").disabled = sw.busy; return; }
+  swShowQuote(null, c);
+  $("sw-submit").disabled = true;
+  const mine = ++sw.seq;
+  sw.timer = setTimeout(async () => {
+    try {
+      const ci = CHAIN_INFO[c.f.chain], router = ((walletView || {}).routers || {})[c.f.chain];
+      if (!router) throw new Error("no_router");
+      const path = c.f.native ? [ci.wrapped, c.t.address] : [c.f.address, ci.wrapped];
+      const out = await routerAmountsOut(c.f.chain, router, c.base, path);
+      let unit = null;
+      try { unit = await routerAmountsOut(c.f.chain, router, 10n ** BigInt(c.f.decimals), path); } catch { /* optional */ }
+      if (mine !== sw.seq || !sw.open) return;
+      if (out <= 0n) throw new Error("zero");
+      sw.quote = { key, out, unit };
+      swShowQuote(sw.quote, c); $("sw-submit").disabled = sw.busy;
+    } catch {
+      if (mine !== sw.seq || !sw.open) return;
+      sw.quote = null; swShowQuote({ error: "Couldn't get a live quote right now. Try again in a moment." }, c); $("sw-submit").disabled = true;
+    }
+  }, 350);
+}
+function renderSwapOrders() {
+  const mine = (walletOrders || []).filter((o) => o.kind === "swap").slice(0, 5);
+  $("sw-orders-box").hidden = !mine.length;
+  fillOrderList($("sw-orders"), mine);
+}
+async function submitSwap() {
+  const c = swCheck();
+  if (!c.ok || sw.busy || !sw.quote) return;
+  const msg = $("sw-msg"); const show = (t, err) => { msg.textContent = t; msg.hidden = false; msg.classList.toggle("err", !!err); };
+  sw.busy = true; $("sw-submit").disabled = true;
+  const note = `Swap ${c.raw} ${c.f.symbol} → ${c.t.symbol} on ${CHAIN_INFO[c.f.chain].dex} (swap sheet)`;
+  const body = c.f.native
+    ? { symbol: c.t.symbol, side: "buy", amountType: "dollars", amount: Number(c.usd.toFixed(2)), kind: "swap", note }
+    : { symbol: c.f.symbol, side: "sell", amountType: "coins", amount: Number(c.raw), kind: "swap", note };
+  try {
+    const r = await fetch(API + "/wallet/orders", { method: "POST", headers: { ...(await authHeaders()), "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const p = (d.problems && d.problems[0]) || d;
+      let t = WALLET_ERR[d.error] || `Couldn't create the request (${d.error || r.status}).`;
+      if (d.error === "exceeds_trade_cap" && (d.max || p.max)) t += ` Max ${money(d.max || p.max)}.`;
+      if (d.error === "exceeds_daily_cap" && p.remainingTodayUsd != null) t += ` ${money(p.remainingTodayUsd)} left today.`;
+      show(t, true);
+    } else {
+      const o = d.order, gas = o.gasEstimate || {};
+      walletOrders = [o, ...walletOrders.filter((x) => x.id !== o.id)];
+      show(`Swap request sent for approval (Approve with 2FA below, or say yes in chat): ${orderTitle(o)} (≈ ${money(o.usdEstimate)}). Est. gas ${gas.usd != null ? money(gas.usd) : "—"}. Pending: nothing is swapped until you say yes.`);
+      $("sw-amount").value = ""; sw.quote = null;
+      renderSwapOrders(); loadWallet();
+    }
+  } catch { show("Couldn't reach the server. Try again.", true); }
+  sw.busy = false; swRender();
+}
+
+/* ------------------------------ Send sheet (allowlisted recipients only; creates an approval request only) ------------------------------ */
+const sn = { open: false, key: null, step: "form", gas: null, seq: 0, busy: false, timer: 0, opener: null, tick: 0 };
+const snKey = (a) => `${a.symbol}|${a.chain}`;
+function openSend(sym, chain) {
+  const list = sendAssetList();
+  const a = list.find((x) => x.symbol === sym && x.chain === chain) || list.find((x) => x.symbol === sym) || list[0];
+  if (!a) return;
+  Object.assign(sn, { open: true, key: snKey(a), step: "form", gas: null, busy: false });
+  $("sn-to").value = ""; $("sn-amount").value = ""; $("sn-msg").hidden = true;
+  snFillAssets(); snShowStep(); snRender(); loadWalletOrders().then(renderSendOrders);
+  sn.opener = openSheet("sn", "sn-close");
+  clearInterval(sn.tick); sn.tick = setInterval(() => { if (sn.open) { snRenderAllow(); renderSendOrders(); } }, 30000);
+}
+function closeSend() { if (!sn.open) return; sn.open = false; sn.seq++; clearInterval(sn.tick); closeSheet("sn"); if (sn.opener && sn.opener.focus) { try { sn.opener.focus({ preventScroll: true }); } catch { /* gone */ } } }
+function snAsset() { return sendAssetList().find((x) => snKey(x) === sn.key) || null; }
+function snFillAssets() {
+  const sel = $("sn-asset"); sel.replaceChildren();
+  for (const x of sendAssetList()) { const o = document.createElement("option"); o.value = snKey(x); o.textContent = `${x.symbol} · ${CHAIN_INFO[x.chain].label}`; sel.append(o); }
+  sel.value = sn.key;
+}
+function snShowStep() { $("sn-form").hidden = sn.step !== "form"; $("sn-confirm").hidden = sn.step !== "confirm"; }
+function snRenderAllow() {
+  const a = snAsset(); const box = $("sn-allow"); if (!box) return;
+  box.replaceChildren();
+  const entries = a ? allowEntries(a.chain) : [];
+  if (!entries.length) {
+    const p = el("p", "muted small", `No ${a ? CHAIN_INFO[a.chain].label : ""} addresses on your Allow list yet. `);
+    const l = document.createElement("a"); l.href = "security.html#allowlist"; l.textContent = "Add one in Security → Allow list"; p.append(l, document.createTextNode(". New addresses can be used after a 48-hour hold."));
+    box.append(p); return;
+  }
+  for (const e of entries) {
+    const b = document.createElement("button"); b.type = "button"; b.className = "sn-chip"; b.dataset.addr = e.address;
+    const pend = e.left > 0;
+    b.disabled = pend; b.setAttribute("aria-disabled", String(pend));
+    b.append(el("b", null, e.label), el("span", "muted small", ` ${shortAddr(e.address)}`));
+    if (pend) b.append(el("small", "sn-pend", `Pending, usable in ${fmtLeft(e.left)}`));
+    box.append(b);
+  }
+  const l = document.createElement("a"); l.href = "security.html#allowlist"; l.className = "small"; l.textContent = "Manage Allow list"; box.append(l);
+}
+function snCheck() {
+  const a = snAsset(); const v = walletView || {}, caps = v.caps || {};
+  const r = { a };
+  if (!a) return { ...r, addrErr: "Nothing to send on this network." };
+  const toRaw = $("sn-to").value.trim();
+  if (toRaw) {
+    const c = checkEvmRecipient(toRaw, a.chain);
+    if (c.error) r.addrErr = c.error;
+    else if (lcs(c.address) === lcs(v.address)) r.addrErr = "That's this wallet's own address.";
+    else if (isContractAddr(c.address, a.chain)) r.addrErr = "That's a token or router contract, not a wallet. Sending there would lose the funds.";
+    else {
+      r.to = c.address;
+      const ent = allowEntries(a.chain).find((e) => lcs(e.address) === lcs(c.address));
+      if (!ent) r.addrErr = "not_allowlisted";
+      else if (ent.left > 0) { r.addrErr = "pending"; r.left = ent.left; r.entry = ent; }
+      else r.entry = ent;
+    }
+  }
+  const raw = $("sn-amount").value.trim();
+  if (raw) {
+    const base = parseUnitsStr(raw, a.decimals);
+    if (base == null || base <= 0n) r.amtErr = "Enter an amount like 0.01.";
+    else {
+      r.base = base; r.raw = raw;
+      const bal = parseUnitsStr(String(Number(a.qty).toFixed(Math.min(a.decimals, 18))), a.decimals) || 0n;
+      const nat = CHAIN_INFO[a.chain].native, reserveN = Number((caps.gasReserve || {})[nat]) || 0;
+      const keep = parseUnitsStr(reserveN.toFixed(8), 18) || 0n;
+      if (a.native && base > bal - keep) r.amtErr = `Keep ${reserveN} ${nat} for gas. Max is ${bal > keep ? formatUnitsStr(bal - keep, 18, 6) : "0"} ${nat} before the network fee.`;
+      else if (!a.native && base > bal) r.amtErr = `You only have ${fmtCoins(a.qty)} ${a.symbol} on ${CHAIN_INFO[a.chain].label}.`;
+      else {
+        r.usd = Number(raw) * Number(a.priceUsd);
+        if (!(r.usd > 0)) r.amtErr = "No price for that asset right now. Try again.";
+        else if (r.usd < 1) r.amtErr = `Minimum is $1 (this is about ${money(r.usd)}).`;
+        else if (r.usd > Number(caps.maxTradeUsd || 25) + 0.005) r.amtErr = `Over the ${money(caps.maxTradeUsd || 25)} per-transaction limit (this is about ${money(r.usd)}).`;
+        else if (caps.remainingTodayUsd != null && r.usd > Number(caps.remainingTodayUsd) + 0.005) r.amtErr = `Over today's limit: ${money(caps.remainingTodayUsd)} left of ${money(caps.maxDailyUsd || 50)}.`;
+      }
+    }
+  }
+  return r;
+}
+const lcs = (x) => String(x || "").toLowerCase();
+function isContractAddr(addr, chain) {
+  const v = walletView || {}; const l = lcs(addr);
+  if (lcs((v.routers || {})[chain]) === l || lcs((CHAIN_INFO[chain] || {}).wrapped) === l) return true;
+  for (const t of v.tokens || []) for (const n of t.networks || []) if (n.chain === chain && lcs(n.address) === l) return true;
+  return false;
+}
+function snRender() {
+  const c = snCheck(); const a = c.a;
+  snRenderAllow();
+  const v = walletView || {}, caps = v.caps || {};
+  const toMsg = $("sn-to-msg");
+  let m = c.addrErr || "";
+  if (m === "not_allowlisted") m = "That address isn't on your Allow list. Add it in Security → Allow list first (new addresses are usable after 48 hours).";
+  if (m === "pending") m = `Pending, usable in ${fmtLeft(c.left)}: ${c.entry.label} was added less than 48 hours ago.`;
+  toMsg.textContent = m; toMsg.hidden = !m;
+  if (a) {
+    const nat = CHAIN_INFO[a.chain].native, reserveN = Number((caps.gasReserve || {})[nat]) || 0;
+    $("sn-bal").textContent = `Balance: ${fmtCoins(a.qty)} ${a.symbol} on ${CHAIN_INFO[a.chain].label}`;
+    $("sn-reserve").textContent = `${reserveN} ${nat}`;
+    $("sn-sub").textContent = `From your hot wallet · ${CHAIN_INFO[a.chain].label}`;
+  }
+  $("sn-usd").textContent = c.usd ? `≈ ${money(c.usd)}` : "—";
+  $("sn-caps").textContent = `${money(caps.maxTradeUsd || 25)} per tx · ${money(caps.remainingTodayUsd ?? caps.maxDailyUsd ?? 50)} left today`;
+  const g = sn.gas && sn.gas.key === snGasKey(c) ? sn.gas : null;
+  $("sn-gas").textContent = g ? (g.error ? "Unavailable" : `${g.nativeText} ${CHAIN_INFO[a.chain].native}${g.usd != null ? ` (~${feeUsd(g.usd)})` : ""}`) : (c.to && c.base && !c.amtErr && !c.addrErr ? "Estimating…" : "—");
+  const err = $("sn-err"); const e2 = c.amtErr || (g && g.error) || "";
+  err.textContent = e2; err.hidden = !e2;
+  $("sn-review").disabled = !(c.to && !c.addrErr && c.base && !c.amtErr && g && !g.error);
+  if (c.to && !c.addrErr && c.base && !c.amtErr && !g) snQueueGas(c);
+}
+const snGasKey = (c) => c.a && c.to && c.raw ? `${snKey(c.a)}>${c.to}:${c.raw}` : "";
+function snQueueGas(c) {
+  clearTimeout(sn.timer);
+  const key = snGasKey(c), mine = ++sn.seq;
+  sn.timer = setTimeout(async () => {
+    try {
+      const a = c.a, from = walletView.address;
+      const tx = a.native ? { from, to: c.to, value: "0x" + c.base.toString(16) }
+        : { from, to: a.address, data: "0xa9059cbb" + hex32(c.to) + hex32(c.base.toString(16)) };
+      const [gu, gp] = await Promise.all([publicRpc(a.chain, "eth_estimateGas", [tx]), publicRpc(a.chain, "eth_gasPrice", [])]);
+      if (mine !== sn.seq || !sn.open) return;
+      const units = BigInt(gu), priceWei = BigInt(gp) * 12n / 10n, wei = units * priceWei;
+      const nPx = a.native ? Number(a.priceUsd) : Number(((walletView.natives || []).find((n) => n.symbol === CHAIN_INFO[a.chain].native) || {}).priceUsd);
+      sn.gas = { key, units: Number(units), wei, nativeText: formatUnitsStr(wei, 18, 6), usd: Number.isFinite(nPx) ? Number(wei) / 1e18 * nPx : null };
+    } catch (e) {
+      if (mine !== sn.seq || !sn.open) return;
+      sn.gas = { key, error: "Couldn't get a network fee estimate (the transfer may fail). Try again." };
+    }
+    snRender();
+  }, 450);
+}
+async function snMax() {
+  const c = snCheck(); const a = c.a; if (!a) return;
+  const caps = (walletView || {}).caps || {};
+  const nat = CHAIN_INFO[a.chain].native, reserveN = Number((caps.gasReserve || {})[nat]) || 0;
+  const bal = parseUnitsStr(String(Number(a.qty).toFixed(Math.min(a.decimals, 18))), a.decimals) || 0n;
+  let max = bal;
+  if (a.native) {
+    let feeWei = 0n;
+    try {
+      const gu = await publicRpc(a.chain, "eth_estimateGas", [{ from: walletView.address, to: c.to || "0x000000000000000000000000000000000000dEaD", value: "0x1" }]);
+      const gp = await publicRpc(a.chain, "eth_gasPrice", []);
+      feeWei = BigInt(gu) * BigInt(gp) * 12n / 10n;
+    } catch { $("sn-err").textContent = "Couldn't estimate the network fee for Max. Enter an amount instead."; $("sn-err").hidden = false; return; }
+    const keep = (parseUnitsStr(reserveN.toFixed(8), 18) || 0n) + feeWei;
+    max = bal > keep ? bal - keep : 0n;
+  }
+  const capUsd = Math.min(Number(caps.maxTradeUsd || 25), caps.remainingTodayUsd != null ? Number(caps.remainingTodayUsd) : Infinity);
+  const capCoins = capUsd / Number(a.priceUsd);
+  if (Number.isFinite(capCoins) && capCoins > 0) {
+    const capBase = BigInt(Math.floor(capCoins * 10 ** Math.min(a.decimals, 9) * 0.995)) * 10n ** BigInt(Math.max(0, a.decimals - 9));
+    if (capBase < max) max = capBase;
+  }
+  $("sn-amount").value = max > 0n ? formatUnitsStr(max, a.decimals, a.decimals).replace(/,/g, "") : "0";
+  sn.gas = null; snRender();
+}
+function snReview() {
+  const c = snCheck(); const g = sn.gas;
+  if (!(c.to && c.base && !c.addrErr && !c.amtErr && g && !g.error)) return;
+  const a = c.a, v = walletView || {};
+  const list = $("sn-review-list"); list.replaceChildren();
+  const row = (k, val, cls) => { const d = el("div"); d.append(el("dt", null, k), el("dd", cls || null, val)); list.append(d); };
+  row("Asset", `${a.symbol}${a.native ? " (native)" : ""}`);
+  row("Network", CHAIN_INFO[a.chain].label);
+  row("From", v.address, "addr");
+  row("To", `${c.entry.label}\n${c.to}`, "addr");
+  row("Amount", `${c.raw} ${a.symbol} (≈ ${money(c.usd)})`);
+  row("Est. network fee", `${g.nativeText} ${CHAIN_INFO[a.chain].native}${g.usd != null ? ` (~${feeUsd(g.usd)})` : ""}`);
+  const prot = v.protect || {}; const rolling = Number(prot.rollingSendUsd || 0) + c.usd;
+  if (prot.thresholdUsd != null && rolling > Number(prot.thresholdUsd)) row("Hold", `Over your ${money(prot.thresholdUsd)} daily threshold: this send will be on hold for ${prot.delayHours}h before it can be approved.`);
+  row("Next", "Waits for your approval: 2FA code on the website, or yes in chat");
+  list.querySelectorAll("dd.addr").forEach((x) => { x.style.whiteSpace = "pre-wrap"; });
+  sn.step = "confirm"; snShowStep(); $("sn-msg").hidden = true;
+}
+async function snSubmit() {
+  const c = snCheck(); if (sn.busy || !c.to) return;
+  const msg = $("sn-msg"); const show = (t, err) => { msg.textContent = t; msg.hidden = false; msg.classList.toggle("err", !!err); };
+  sn.busy = true; $("sn-submit").disabled = true;
+  try {
+    const r = await fetch(API + "/wallet/orders", { method: "POST", headers: { ...(await authHeaders()), "Content-Type": "application/json" },
+      body: JSON.stringify({ symbol: c.a.symbol, side: "send", chain: c.a.chain, to: c.to, amountType: "coins", amount: Number(c.raw), kind: "send", note: `Send ${c.raw} ${c.a.symbol} to ${c.entry.label} (send sheet)` }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const p = (d.problems && d.problems[0]) || d;
+      let t = WALLET_ERR[d.error] || `Couldn't create the request (${d.error || r.status}).`;
+      if (d.error === "recipient_pending" && p.usableAt) t = `Pending, usable in ${fmtLeft(Date.parse(p.usableAt) - nowMs())}.`;
+      if (d.error === "exceeds_trade_cap" && (d.max || p.max)) t += ` Max ${money(d.max || p.max)}.`;
+      sn.step = "form"; snShowStep(); show(t, true);
+    } else {
+      const o = d.order;
+      walletOrders = [o, ...walletOrders.filter((x) => x.id !== o.id)];
+      const hold = o.hold ? ` It's on hold for ${o.hold.delayHours}h (over your ${money(o.hold.thresholdUsd)} daily threshold) and can't be approved until then.` : "";
+      sn.step = "form"; snShowStep();
+      show(`Send request created and waiting for your approval (Approve with 2FA below, or say yes in chat): ${orderTitle(o)} (≈ ${money(o.usdEstimate)}).${hold} Nothing has been sent.`);
+      $("sn-amount").value = ""; sn.gas = null;
+      renderSendOrders(); loadWallet();
+    }
+  } catch { sn.step = "form"; snShowStep(); show("Couldn't reach the server. Try again.", true); }
+  sn.busy = false; snRender(); $("sn-submit").disabled = false;
+}
+function renderSendOrders() {
+  const mine = (walletOrders || []).filter((o) => o.side === "send").slice(0, 5);
+  $("sn-orders-box").hidden = !mine.length;
+  fillOrderList($("sn-orders"), mine);
+}
+function initSwapSend() {
+  $("sw-close").addEventListener("click", closeSwap);
+  $("sw").addEventListener("click", (e) => { if (e.target === $("sw")) closeSwap(); });
+  $("sw-from").addEventListener("change", () => { sw.from = $("sw-from").value; sw.quote = null; swFillSelects(); swRender(); });
+  $("sw-to").addEventListener("change", () => { sw.to = $("sw-to").value; sw.quote = null; swRender(); });
+  $("sw-flip").addEventListener("click", () => { const f = sw.from; sw.from = sw.to; sw.to = f; sw.quote = null; swFillSelects(); swRender(); });
+  $("sw-amount").addEventListener("input", () => { $("sw-msg").hidden = true; swRender(); });
+  $("sw-submit").addEventListener("click", submitSwap);
+  cancelWalletOrder($("sw-orders"));
+  $("sn-close").addEventListener("click", closeSend);
+  $("sn").addEventListener("click", (e) => { if (e.target === $("sn")) closeSend(); });
+  $("sn-asset").addEventListener("change", () => { sn.key = $("sn-asset").value; sn.gas = null; $("sn-amount").value = ""; $("sn-msg").hidden = true; snRender(); });
+  $("sn-to").addEventListener("input", () => { sn.gas = null; $("sn-msg").hidden = true; snRender(); });
+  $("sn-amount").addEventListener("input", () => { sn.gas = null; $("sn-msg").hidden = true; snRender(); });
+  $("sn-allow").addEventListener("click", (e) => { const b = e.target.closest("button[data-addr]"); if (!b || b.disabled) return; $("sn-to").value = b.dataset.addr; sn.gas = null; snRender(); });
+  $("sn-max").addEventListener("click", snMax);
+  $("sn-review").addEventListener("click", snReview);
+  $("sn-back").addEventListener("click", () => { sn.step = "form"; snShowStep(); });
+  $("sn-submit").addEventListener("click", snSubmit);
+  cancelWalletOrder($("sn-orders"));
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (sw.open) closeSwap(); else if (sn.open) closeSend(); } });
+}
+
 const WALLET_STATUS = {
-  awaiting_approval: ["Waiting for your approval in chat", "wait"], approved: ["Approved", "ok"], executing: ["Sending…", "wait"], approving: ["Approving token…", "wait"],
+  awaiting_approval: ["Waiting for your approval", "wait"], approved: ["Approved", "ok"], executing: ["Sending…", "wait"], approving: ["Approving token…", "wait"],
   submitted: ["Submitted", "wait"], confirmed: ["Confirmed", "ok"], failed: ["Failed", "bad"], rejected: ["Rejected", "bad"], declined: ["Declined", "off"],
   canceled: ["Canceled", "off"], canceled_by_user: ["Canceled", "off"],
 };
@@ -1528,28 +2151,16 @@ async function loadWalletOrders() {
     const d = await r.json();
     walletOrders = Array.isArray(d.orders) ? d.orders : [];
     renderWalletOrders();
+    if (sw.open) renderSwapOrders();
+    if (sn.open) renderSendOrders();
   } catch { /* keep */ }
 }
 function renderWalletOrders() {
   const box = $("wd-orders-box"), ul = $("wd-orders");
-  const mine = walletOrders.filter((o) => o.symbol === wd.sym).slice(0, 5);
+  const a = walletAsset(wd.sym);
+  const mine = walletOrders.filter((o) => o.symbol === wd.sym || (a && a.native && o.kind === "swap" && o.chain === a.chain)).slice(0, 5);
   box.hidden = !mine.length;
-  ul.replaceChildren();
-  for (const o of mine) {
-    const li = document.createElement("li");
-    const main = el("div", "o-main"); main.append(el("b", null, `${o.side === "buy" ? "Buy" : "Sell"} ${money(Number(o.usdEstimate) || Number(o.amount) || 0)} ${o.symbol}`), el("span", "tag", (o.chain || "").toUpperCase()));
-    const right = el("div", "o-right");
-    const [label, cls] = WALLET_STATUS[o.status] || [o.status, "off"];
-    right.append(el("span", "ost " + cls, label));
-    if (o.status === "awaiting_approval") { const c = document.createElement("button"); c.type = "button"; c.className = "o-cancel"; c.dataset.wcancel = o.id; c.textContent = "Cancel"; right.append(c); }
-    const bits = [formatEt(o.createdAt).replace(/^Updated /, "")];
-    if (o.gasEstimate && o.gasEstimate.usd != null) bits.push(`est. gas ${money(o.gasEstimate.usd)}`);
-    const swap = (o.txs || []).find((t) => t.kind === "swap");
-    if (swap) bits.push("tx " + shortAddr(swap.hash));
-    if (o.message) bits.push(o.message);
-    li.append(main, right, el("div", "o-meta", bits.join(" · ")));
-    ul.append(li);
-  }
+  fillOrderList(ul, mine);
 }
 
 async function copyText(t) {
@@ -1740,8 +2351,12 @@ function initWallet() {
     recvCopy.textContent = ok ? "Copied" : "Copy failed";
     setTimeout(() => { recvCopy.textContent = "Copy"; }, 1500);
   });
-  $("wd-buy").addEventListener("click", () => submitWalletOrder("buy"));
-  $("wd-sell").addEventListener("click", () => submitWalletOrder("sell"));
+  const wdTrade = (side) => { const a = walletAsset(wd.sym); if (a && a.native) { closeWalletDetail(); openSwap(a.symbol, side); } else submitWalletOrder(side); };
+  $("wd-buy").addEventListener("click", () => wdTrade("buy"));
+  $("wd-sell").addEventListener("click", () => wdTrade("sell"));
+  $("wd-swap").addEventListener("click", () => { const a = walletAsset(wd.sym); if (!a || !wd.routes || !wd.routes.swap.ok) return; closeWalletDetail(); openSwap(a.symbol, "sell"); });
+  $("wd-send").addEventListener("click", () => { const a = walletAsset(wd.sym); if (!a || !wd.routes || !wd.routes.send.ok) return; const ch = a.native ? a.chain : wd.chain; closeWalletDetail(); openSend(a.symbol, ch); });
+  initSwapSend();
   $("wd-orders").addEventListener("click", async (e) => {
     const b = e.target.closest("button[data-wcancel]");
     if (!b) return;
@@ -1762,6 +2377,7 @@ function init() {
     resumePendingRefresh();
   });
   initTrading();
+  initApprove();
   initAi();
   initWatchlist();
   initChartModal();
@@ -1862,7 +2478,7 @@ async function askAi() {
     } else {
       aiState.history.push({ role: "user", text: q }, { role: "model", text: d.reply || "" });
       addMsg(d.reply || "No answer.", "ai", "Gemini · uses only value-engine data");
-      (d.orders || []).forEach((o) => addMsg(`Queued: ${o.side === "buy" ? "Buy" : "Sell"} ${money(o.notionalUsd)} of ${o.symbol}. Waiting for your approval in the Grok Bot chat.`, "ai", "order queued · Suggested by Gemini"));
+      (d.orders || []).forEach((o) => addMsg(`Queued: ${o.side === "buy" ? "Buy" : "Sell"} ${money(o.notionalUsd)} of ${o.symbol}. Waiting for your approval (2FA on the website, or chat).`, "ai", "order queued · Suggested by Gemini"));
       (d.rejected || []).forEach((o) => addMsg(`Not queued: ${o.side || ""} ${o.symbol || ""}: ${rejWhy(o)}.`, "ai", "guardrail"));
       loadOrders(); loadAiStatus();
     }
@@ -1913,7 +2529,7 @@ function renderAi(st) {
     [bold("Per order: "), txt(`max ${m(c.maxOrderUsd)}`)],
     [bold("Per day (ET): "), txt(`max ${m(c.maxDailyUsd)} queued · ${m(st.spentTodayUsd)} used · ${m(st.remainingTodayUsd)} left`)],
     [bold("Cash reserve: "), txt(`Gemini's auto-trades keep buying power above ${m(c.cashReserveUsd)}. Your own trades aren't affected.`)],
-    [bold("Rules: "), txt("sell only what you hold · no margin or shorting · no duplicate pending orders · every order needs your approval in chat")],
+    [bold("Rules: "), txt("sell only what you hold · no margin or shorting · no duplicate pending orders · every order needs your approval (2FA code on the website, or yes in chat)")],
     [bold("Automatic runs: "), txt(c.enabled ? "ON after each daily engine run" : "OFF (Run now only)")],
     [bold("Model: "), txt(c.model || "Gemini")],
   ].forEach((r) => L.append(aiLi(r)));
@@ -2126,7 +2742,7 @@ function reviewTicket() {
   meta.textContent = `${r.order.assetClass === "crypto" ? "Crypto" : "Stock"} · Robinhood MCP account${r.order.note ? " · Note: " + r.order.note : ""}`;
   const warn = document.createElement("div");
   warn.className = "warn";
-  warn.textContent = "This sends a request to the Grok Bot chat. Nothing is placed in Robinhood until you approve it there.";
+  warn.textContent = "This creates a request. Nothing is placed in Robinhood until you approve it with a 2FA code here or say yes in the Grok Bot chat.";
   box.append(head, meta, warn);
   box.hidden = false;
   $("t-review-btn").hidden = true;
@@ -2155,13 +2771,13 @@ async function submitTicket() {
       }
       return showTicketError(ERR_TEXT[d.error] || "Couldn't send the order (" + (d.error || r.status) + ").");
     }
-    toast("Order sent. Approve it in the Grok Bot chat.");
-    addMsg(`Order request: ${describe(d.order)}. Waiting for your approval in the Grok Bot chat.`, "ai", "order queued");
+    toast("Order sent. Approve it here with your 2FA code, or say yes in chat.");
+    addMsg(`Order request: ${describe(d.order)}. Waiting for your approval (2FA on the website, or chat).`, "ai", "order queued");
     resetReview();
     $("t-amount").value = ""; $("t-limit").value = ""; $("t-note").value = "";
     const ok = $("t-success");
     if (ok) {
-      ok.textContent = "Request sent: " + describe(d.order) + ". Approve it in the Grok Bot chat. It also appears in your Orders list.";
+      ok.textContent = "Request sent: " + describe(d.order) + ". Approve it in your Orders list with a 2FA code, or say yes in the Grok Bot chat.";
       ok.hidden = false;
     }
     loadOrders();
@@ -2243,18 +2859,21 @@ function orderLi(o) {
   if (o.source === "gemini") { const t2 = document.createElement("span"); t2.className = "tag"; t2.textContent = "Suggested by Gemini"; main.append(t2); }
   const right = document.createElement("div");
   right.className = "o-right";
-  const [label, cls] = o.source === "gemini" && o.status === "awaiting_approval" ? ["Waiting for your approval in chat", "wait"] : (STATUS_LABEL[o.status] || [o.status, "off"]);
+  let [label, cls] = o.source === "gemini" && o.status === "awaiting_approval" ? ["Waiting for your approval", "wait"] : (STATUS_LABEL[o.status] || [o.status, "off"]);
+  if (o.status === "awaiting_approval" && apState(o) === "active") { label = "Approved with 2FA"; cls = "prog"; }
   const st = document.createElement("span");
   st.className = "ost " + cls; st.textContent = label;
   right.append(st);
   if (o.status === "awaiting_approval") {
+    right.append(approveBtn("robinhood", o));
     const c = document.createElement("button");
-    c.type = "button"; c.className = "o-cancel"; c.dataset.cancel = o.id; c.textContent = "Cancel";
+    c.type = "button"; c.className = "o-cancel"; c.dataset.cancel = o.id; c.textContent = "Reject";
     right.append(c);
   }
   const meta = document.createElement("div");
   meta.className = "o-meta";
   const bits = [formatEt(o.createdAt).replace(/^Updated /, "")];
+  if (o.status === "awaiting_approval") { const t = apNote(o); if (t) bits.push(t); }
   if (o.timeInForce === "gtc") bits.push("Good till canceled");
   if (o.filledQty != null) bits.push(`Filled ${o.filledQty}${o.avgPrice != null ? " @ " + money(Number(o.avgPrice)) : ""}`);
   if (o.message) bits.push(o.message);
@@ -2295,14 +2914,141 @@ async function loadOrders() {
 }
 
 async function cancelOrder(id, btn) {
-  if (!confirm("Cancel this order request?")) return;
+  if (!confirm("Reject this order request?")) return;
   btn.disabled = true;
   try {
     const r = await fetch(API + "/orders/" + encodeURIComponent(id) + "/cancel", { method: "POST", headers: { ...(await authHeaders()), "Content-Type": "application/json" }, body: "{}" });
     const d = await r.json().catch(() => ({}));
-    toast(r.ok ? "Order canceled." : d.error === "not_cancelable" ? "Too late to cancel here: it's already " + (STATUS_LABEL[d.status] || [d.status])[0] + "." : "Couldn't cancel the order.");
+    toast(r.ok ? "Order rejected." : d.error === "not_cancelable" ? "Too late to cancel here: it's already " + (STATUS_LABEL[d.status] || [d.status])[0] + "." : "Couldn't cancel the order.");
   } catch { toast("Network error."); }
   loadOrders();
+}
+
+/* ------------------------------ approve on the website (fresh owner 2FA code) ------------------------------ */
+// The code is checked by the dap-otp Worker (authenticator app, or the text message sent straight to your phone).
+// The bot and Gemini can't see or mint it. The approval stores a hash of the exact order, expires after 15 minutes, and is single use.
+const ap = { venue: null, order: null, busy: false, opener: null, status: null };
+function apLeftMs(o) { return o && o.approval && !o.approval.usedAt ? Date.parse(o.approval.expiresAt) - nowMs() : 0; }
+function apState(o) { if (!o || !o.approval || o.approval.usedAt) return "none"; return apLeftMs(o) > 0 ? "active" : "expired"; }
+function apNote(o) {
+  const s = apState(o);
+  if (s === "active") return `Approved with 2FA · expires in ${fmtLeft(apLeftMs(o))}`;
+  if (s === "expired") return "Earlier approval expired · approve again";
+  return "";
+}
+function approveBtn(venue, o) {
+  const b = document.createElement("button");
+  b.type = "button"; b.className = "o-approve"; b.dataset.approve = venue + ":" + o.id;
+  b.textContent = apState(o) === "active" ? "Revoke" : "Approve";
+  if (apState(o) === "active") b.dataset.revoke = "1";
+  return b;
+}
+function apRows(venue, o) {
+  const rows = [];
+  const srcName = o.source === "gemini" ? "Gemini suggestion" : o.source === "bot" ? "Grok Bot proposal" : o.source === "dashboard" ? (venue === "wallet" ? "You, wallet screen" : "You, Trade tab") : (venue === "wallet" ? "Wallet request" : "Trade tab");
+  rows.push(["Source", srcName]);
+  if (venue === "robinhood") {
+    rows.push(["Account", "Robinhood MCP ••6892"], ["Side", o.side === "buy" ? "Buy" : "Sell"], ["Asset", `${o.symbol} (${o.assetClass === "crypto" ? "crypto" : "stock"})`]);
+    rows.push(["Quantity", o.amountType === "dollars" ? money(Number(o.amount)) + " worth" : `${o.amount} ${o.assetClass === "crypto" ? o.symbol : (o.amount === 1 ? "share" : "shares")}`]);
+    rows.push(["Est. USD", o.amountType === "dollars" ? money(Number(o.amount)) : "At the market price when it runs"]);
+    rows.push(["Order type", o.orderType === "limit" ? `Limit at ${money(Number(o.limitPrice))}${o.timeInForce === "gtc" ? ", good till canceled" : ""}` : "Market"]);
+    rows.push(["Network", "Robinhood (no wallet)"]);
+  } else {
+    const nat = (CHAIN_INFO[o.chain] || {}).native || "";
+    const kind = o.side === "send" ? "Send" : o.kind === "swap" ? "Swap" : o.side === "buy" ? "Buy" : "Sell";
+    rows.push(["Account", "Hot wallet"], ["Action", kind], ["Asset", o.kind === "swap" ? (o.side === "buy" ? `${nat} → ${o.symbol}` : `${o.symbol} → ${nat}`) : o.symbol]);
+    rows.push([o.side === "send" ? "Amount" : "Quantity", o.side === "send" ? `${fmtCoins(o.amount)} ${o.symbol}` : o.amountType === "dollars" ? money(Number(o.amount)) + " worth" : `${fmtCoins(o.amount)} ${o.symbol}`]);
+    rows.push(["Est. USD", o.usdEstimate != null ? "≈ " + money(Number(o.usdEstimate)) : "—"]);
+    rows.push(["Network", (CHAIN_INFO[o.chain] || {}).label || (o.chain || "").toUpperCase()]);
+    if (o.side === "send") rows.push(["Recipient", o.to, "addr"]);
+  }
+  if (o.note) rows.push(["Note", o.note]);
+  return rows;
+}
+function apErr(msg) { $("ap-err").textContent = msg || ""; $("ap-err").hidden = !msg; }
+const AP_ERR = {
+  code_required: "Enter your code.", invalid_code: "That code didn't work. Try again.", too_many_attempts: "Too many tries. Wait a bit and try again.", rate_limited: "Too many tries. Wait a bit and try again.",
+  mfa_not_enabled: "Turn on 2FA in Security first.", not_pending: "That request isn't waiting for approval anymore.", not_found: "That request no longer exists.",
+  transfer_hold_active: "It's on hold by Transfer protection and can't be approved yet.", exceeds_buying_power: "It's more than your buying power.",
+  exceeds_trade_cap: "It's over your per-trade limit.", exceeds_daily_cap: "It would go over your daily limit.", quote_unavailable: "Couldn't get a live quote just now. Try again.",
+  recipient_not_allowed: "That recipient isn't on your Allow list.", recipient_pending: "That recipient is still in its 48-hour wait.", insufficient_gas: "Not enough gas reserve.", network: "Network error. Try again.",
+};
+const apMsg = (e) => AP_ERR[e] || "Couldn't approve (" + e + ").";
+async function openApprove(venue, o) {
+  ap.venue = venue; ap.order = o; ap.opener = document.activeElement; ap.busy = false;
+  const dl = $("ap-details"); dl.replaceChildren();
+  for (const [k, v, cls] of apRows(venue, o)) { const row = el("div"); row.append(el("dt", null, k), el("dd", cls || null, String(v))); dl.append(row); }
+  apErr(""); $("ap-code").value = "";
+  const sel = $("ap-method"); sel.replaceChildren();
+  $("ap-ok").disabled = true; $("ap-code-box").hidden = false;
+  openSheet("ap");
+  const r = await mfaApi(currentUser, "/mfa/status");
+  const st = ap.status = r.ok ? r.data : null;
+  const add = (v, t) => { const op = document.createElement("option"); op.value = v; op.textContent = t; sel.append(op); };
+  if (st && st.totp && st.totp.enabled) add("totp", "Authenticator app");
+  if (st && st.sms && st.sms.enabled) add("sms", "Text message to " + st.sms.phone);
+  if (st) add("recovery", "Recovery code");
+  if (!st || !sel.options.length || sel.options.length === 1 && sel.value === "recovery" && !(st.recoveryLeft > 0)) { apErr(st ? "Turn on an authenticator app or text-message 2FA in Security to approve here. You can still say yes in the Grok Bot chat." : "Couldn't check your 2FA setup. Close this and try again."); $("ap-code-box").hidden = true; return; }
+  apSync(); $("ap-ok").disabled = false; $("ap-code").focus({ preventScroll: true });
+}
+function apSync() { $("ap-send").hidden = $("ap-method").value !== "sms"; $("ap-code").value = ""; }
+function closeApprove() { closeSheet("ap"); const o = ap.opener; ap.order = null; if (o && o.focus) o.focus({ preventScroll: true }); }
+async function submitApprove() {
+  if (!ap.order || ap.busy) return;
+  const code = $("ap-code").value.trim();
+  if (!code) return apErr("Enter your code.");
+  ap.busy = true; $("ap-ok").disabled = true; apErr("");
+  const { venue, order } = ap;
+  const r = await mfaApi(currentUser, "/approvals/approve", { items: [{ venue, id: order.id }], code, method: $("ap-method").value });
+  ap.busy = false; $("ap-ok").disabled = false;
+  if (!r.ok) {
+    const f = r.data && r.data.failed && r.data.failed[0];
+    return apErr(apMsg(f ? f.error : r.data && r.data.error || "network"));
+  }
+  const f = r.data.failed && r.data.failed[0];
+  if (f || !(r.data.approved || []).length) return apErr(apMsg(f ? f.error : "not_pending"));
+  closeApprove();
+  toast("Approved with 2FA. It expires in 15 minutes if it hasn't run.");
+  await refreshAfterApproval();
+}
+async function revokeApproval(venue, id) {
+  const r = await mfaApi(currentUser, "/approvals/revoke", { venue, id });
+  toast(r.ok ? "Approval withdrawn." : "Couldn't withdraw the approval.");
+  await refreshAfterApproval();
+}
+async function refreshAfterApproval() {
+  await loadOrders();
+  await loadWalletOrders();
+  renderSwapOrders(); renderSendOrders();
+}
+function initApprove() {
+  $("ap-close").addEventListener("click", closeApprove);
+  $("ap-cancel").addEventListener("click", closeApprove);
+  $("ap-ok").addEventListener("click", submitApprove);
+  $("ap-method").addEventListener("change", apSync);
+  $("ap-code").addEventListener("keydown", (e) => { if (e.key === "Enter") submitApprove(); });
+  $("ap-send").addEventListener("click", async () => {
+    apErr("");
+    const r = await mfaApi(currentUser, "/mfa/challenge/send");
+    if (!r.ok) return apErr(apMsg(r.data && r.data.error || "network"));
+    toast("Code sent to your phone."); $("ap-code").focus();
+  });
+  $("ap").addEventListener("click", (e) => { if (e.target === $("ap")) closeApprove(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("ap").hidden) closeApprove(); });
+  document.addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-approve]");
+    if (!b) return;
+    const [venue, id] = b.dataset.approve.split(":");
+    const o = venue === "wallet" ? walletOrders.find((x) => x.id === id) : ordersCache.find((x) => x.id === id);
+    if (!o) return;
+    if (b.dataset.revoke) return revokeApproval(venue, id);
+    openApprove(venue, o);
+  });
+  setInterval(() => {
+    if (document.hidden) return;
+    if (ordersCache.some((o) => apState(o) !== "none")) renderOrders(ordersCache);
+    if (walletOrders.some((o) => apState(o) !== "none")) { renderSwapOrders(); renderSendOrders(); }
+  }, 30000);
 }
 
 function initTrading() {
@@ -2749,7 +3495,7 @@ function cmRenderHead() {
 function cmRenderPosition() {
   const h = lastHoldings.get(cm.sym);
   const box = $("cm-pos");
-  if (!h) { box.hidden = true; $("cm-sell").hidden = true; return; }
+  if (!h) { box.hidden = true; return; }
   const list = $("cm-pos-list"); list.replaceChildren();
   const crypto = String(h.assetClass || "").toLowerCase() === "crypto" || cm.asset === "crypto";
   const cost = holdingCostBasis(h);
@@ -2760,7 +3506,6 @@ function cmRenderPosition() {
   row("Cost basis", cost != null && Number.isFinite(cost) ? money(cost) : "—", cost == null ? "na" : null);
   row("Gain / loss", g.text.trim(), g.cls);
   box.hidden = false;
-  $("cm-sell").hidden = false;
 }
 
 function cmDraw() {
@@ -2868,6 +3613,23 @@ function cmRenderContracts() {
   box.hidden = false;
 }
 
+// Buy / Sell / Swap / Send on every asset. Missing routes are disabled with the reason, never hidden.
+function cmRenderActions() {
+  const sym = cm.sym; let routes;
+  if (cm.wallet) {
+    const a = walletAsset(sym);
+    routes = a ? walletRoutes(a, a.native ? a.chain : a.tradeChain) : (() => { const n = { ok: false, reason: `${sym} isn't in the hot wallet.` }; return { buy: n, sell: n, swap: n, send: n }; })();
+  } else {
+    const h = lastHoldings.get(sym);
+    const swapWhy = cm.asset === "crypto" ? "Swaps run from the hot wallet on a DEX. Open this coin from the Wallet account." : "Swaps are for crypto in the Wallet account.";
+    routes = { buy: { ok: true }, sell: h ? { ok: true } : { ok: false, reason: `You don't hold any ${sym} in Robinhood.` },
+      swap: { ok: false, reason: swapWhy }, send: { ok: false, reason: "Sending out of Robinhood isn't available here. Use the Wallet account to send." } };
+  }
+  cm.routes = routes;
+  setActBtn($("cm-buy"), routes.buy); setActBtn($("cm-sell"), routes.sell); setActBtn($("cm-swap"), routes.swap); setActBtn($("cm-send"), routes.send);
+  const note = $("cm-act-note"), why = actNote(routes); note.textContent = why; note.hidden = !why;
+}
+
 function openChart(sym, asset, opts = {}) {
   sym = String(sym || "").toUpperCase();
   if (!sym) return;
@@ -2881,11 +3643,12 @@ function openChart(sym, asset, opts = {}) {
   $("cm-sub").textContent = asset === "crypto" ? "Crypto · USD" : "Stock · USD";
   $("cm-buy").dataset.sym = sym; $("cm-buy").dataset.asset = asset;
   $("cm-sell").dataset.sym = sym; $("cm-sell").dataset.asset = asset;
-  const fromWallet = !!(opts.wallet && WALLET_TRADABLE.includes(sym));
-  $("cm-buy").dataset.wallet = fromWallet ? "1" : ""; $("cm-sell").dataset.wallet = fromWallet ? "1" : "";
+  cm.wallet = !!opts.wallet;
+  $("cm-buy").dataset.wallet = cm.wallet ? "1" : ""; $("cm-sell").dataset.wallet = cm.wallet ? "1" : "";
   cmRenderPosition();
   cmRenderContracts();
-  if (opts.wallet) { $("cm-pos").hidden = true; $("cm-sell").hidden = !fromWallet; $("cm-buy").hidden = !fromWallet; } else $("cm-buy").hidden = false;
+  if (cm.wallet) $("cm-pos").hidden = true;
+  cmRenderActions();
   $("cm").hidden = false;
   document.body.classList.add("cm-lock");
   cm.opener = document.activeElement;
@@ -2930,9 +3693,19 @@ function initChartModal() {
   for (const id of ["cm-buy", "cm-sell"]) {
     $(id).addEventListener("click", (e) => {
       const b = e.currentTarget, side = id === "cm-sell" ? "sell" : "buy";
+      if (b.disabled) return;
       closeChart();
-      if (b.dataset.wallet === "1") return openWalletDetail(b.dataset.sym);   // hot-wallet coin: wallet sheet
+      if (b.dataset.wallet === "1") {   // hot-wallet coin: native coins trade as a swap, tokens open the wallet sheet
+        const a = walletAsset(b.dataset.sym);
+        return a && a.native ? openSwap(a.symbol, side) : openWalletDetail(b.dataset.sym);
+      }
       prefillTicket(side, b.dataset.sym, b.dataset.asset);   // only fills the ticket; nothing is sent
     });
   }
+  $("cm-swap").addEventListener("click", () => { if ($("cm-swap").disabled) return; const sym = cm.sym; closeChart(); openSwap(sym, "sell"); });
+  $("cm-send").addEventListener("click", () => {
+    if ($("cm-send").disabled) return;
+    const sym = cm.sym, a = walletAsset(sym); closeChart();
+    if (a) openSend(sym, a.native ? a.chain : a.tradeChain);
+  });
 }

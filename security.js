@@ -1,17 +1,18 @@
 // Security page: Google account (link / change / remove), account info,
 // and custom two-factor switches (SMS via Twilio + authenticator app) backed by the dap-otp Worker.
-import { watchUser, signOutUser } from "./auth.js?v=40";
+import { watchUser, signOutUser } from "./auth.js?v=42";
 import {
   googleInfo, canRemoveGoogle, methodsLabel, hasPassword, linkGoogle, finishLinkRedirect, unlinkGoogle,
   linkError, reauthWithPassword, reauthWithGoogle, normalizePhone,
-} from "./account.js?v=40";
-import { mfaApi, requireSecondFactor, getStatus, mfaMessage, passkeySupported, addPasskey, passkeySecondFactor, passkeyError, deviceLabel, clearDeviceToken } from "./twofa.js?v=40";
+} from "./account.js?v=42";
+import { mfaApi, requireSecondFactor, getStatus, mfaMessage, passkeySupported, addPasskey, passkeySecondFactor, passkeyError, deviceLabel, clearDeviceToken } from "./twofa.js?v=42";
 
 const $ = (id) => document.getElementById(id);
 let user = null;
 let status = null;
 let busy = false;
 let started = false;
+let wsStarted = false;
 
 function show(id, msg) { const b = $(id); b.textContent = msg; b.hidden = !msg; }
 function clear() { show("sec-error", ""); show("sec-info", ""); }
@@ -36,6 +37,7 @@ watchUser(async (u) => {
   $("app").hidden = false;
   $("user-email").textContent = u.email || "";
   render();
+  if (!wsStarted) { wsStarted = true; loadWalletSec(); }
 });
 
 $("signout").addEventListener("click", async () => {
@@ -489,4 +491,138 @@ $("device-forget-all").addEventListener("click", async () => {
   clearDeviceToken(user.uid);
   show("sec-info", "All trusted devices forgotten.");
   await refreshStatus();
+});
+
+
+/* ------------------------- Wallet security: Allow list + Transfer protection ------------------------- */
+// Server-side rules live in the dap-otp Worker (KV). This is only the editor. Changes need a fresh 2FA check (withFresh).
+let ws = null, wsTimer = 0, wsSkew = 0;
+const WS_ERR = {
+  label_required: "Give the address a label.", invalid_chain: "Pick BSC, Ethereum, or Base.", invalid_address: "That isn't a valid address (0x followed by 40 hex characters).",
+  wrong_network_address: "That looks like a Solana or other non-EVM address. Use an 0x address.", bad_checksum: "The address checksum doesn't match. Check it for typos.",
+  recipient_is_wallet: "That's your hot wallet's own address.", recipient_is_contract: "That's a token or router contract, not a wallet.", already_allowlisted: "That address is already on the list for this network.",
+  allowlist_full: "The Allow list is full (25 addresses). Remove one first.", invalid_threshold: "Enter a threshold between $1 and $1,000,000.", invalid_delay: "Pick 6, 12, 24, or 48 hours.",
+  mfa_not_enabled: "Turn on two-factor authentication above first. These settings need a 2FA check.", rate_limited: "Too many changes. Try again later.", nothing_to_change: "Nothing to change.",
+};
+const wsMsg = (e) => WS_ERR[e] || mfaMessage(e) || `Something went wrong (${e || "error"}).`;
+const wsMoney = (n) => "$" + Number(n).toLocaleString("en-US", { maximumFractionDigits: 2 });
+const wsNow = () => Date.now() + wsSkew;
+function wsLeft(ms) { const m = Math.max(0, Math.ceil(ms / 60000)), h = Math.floor(m / 60); return h >= 1 ? `${h}h ${m % 60}m` : `${m % 60}m`; }
+function wsApply(d) {
+  ws = { allowlist: d.allowlist || [], protect: d.protect || {}, allowHoldHours: d.allowHoldHours || 48 };
+  if (d.now) wsSkew = Date.parse(d.now) - Date.now();
+  $("ws-loading").hidden = true;
+  renderAllow(); renderProtect();
+}
+async function loadWalletSec() {
+  const r = await mfaApi(user, "/wallet/security/state", {});
+  if (!r.ok) { $("ws-loading").textContent = "Couldn't load wallet security (" + (r.data && r.data.error || r.status) + ")."; return; }
+  wsApply(r.data);
+  setWsTab(location.hash === "#transfer-protection" ? "protect" : "allow");
+  if (location.hash === "#allowlist" || location.hash === "#transfer-protection") $("wallet-sec").scrollIntoView({ block: "start" });
+  clearInterval(wsTimer); wsTimer = setInterval(() => { if (ws) { renderAllow(); renderProtect(true); } }, 30000);
+}
+function setWsTab(which) {
+  for (const k of ["allow", "protect"]) {
+    const on = k === which;
+    $("tab-" + k).classList.toggle("on", on); $("tab-" + k).setAttribute("aria-selected", String(on));
+    $("panel-" + k).hidden = !on;
+  }
+}
+$("tab-allow").addEventListener("click", () => setWsTab("allow"));
+$("tab-protect").addEventListener("click", () => setWsTab("protect"));
+const CHAIN_NAME = { bsc: "BSC", eth: "Ethereum", base: "Base" };
+function renderAllow() {
+  if (!ws) return;
+  const ul = $("allow-list"); ul.replaceChildren();
+  if (!ws.allowlist.length) { const li = document.createElement("li"); li.className = "muted"; li.textContent = "No addresses yet. Sends are blocked until you add one."; ul.append(li); return; }
+  for (const e of ws.allowlist) {
+    const left = Date.parse(e.usableAt) - wsNow();
+    const li = document.createElement("li");
+    const main = document.createElement("div"); main.className = "al-main";
+    const b = document.createElement("b"); b.textContent = e.label;
+    const net = document.createElement("span"); net.className = "al-net"; net.textContent = CHAIN_NAME[e.chain] || e.chain; b.append(net);
+    const addr = document.createElement("span"); addr.className = "al-addr"; addr.textContent = e.address;
+    const st = document.createElement("span"); st.className = "al-state" + (left > 0 ? " pend" : "");
+    st.textContent = left > 0 ? `Pending, usable in ${wsLeft(left)}` : "Active";
+    main.append(b, addr, st);
+    const rm = document.createElement("button"); rm.type = "button"; rm.className = "btn-danger"; rm.textContent = "Remove"; rm.dataset.id = e.id;
+    li.append(main, rm); ul.append(li);
+  }
+}
+function wsErr(id, m) { show(id, m); }
+$("allow-list").addEventListener("click", async (ev) => {
+  const b = ev.target.closest("button[data-id]"); if (!b || busy) return;
+  const e = ws.allowlist.find((x) => x.id === b.dataset.id); if (!e) return;
+  if (!confirm(`Remove ${e.label} (${CHAIN_NAME[e.chain] || e.chain}) from the Allow list?`)) return;
+  clear(); busy = true;
+  try {
+    const r = await withFresh("/wallet/security/allow/remove", { id: e.id });
+    if (!r) return;
+    if (!r.ok) return show("sec-error", wsMsg(r.data && r.data.error));
+    wsApply(r.data); show("sec-info", `${e.label} removed from the Allow list.`);
+  } finally { busy = false; }
+});
+$("allow-add").addEventListener("click", async () => {
+  if (busy) return;
+  clear(); wsErr("allow-error", "");
+  const label = $("allow-label").value.trim(), chain = $("allow-chain").value, address = $("allow-addr").value.trim();
+  if (!label) return wsErr("allow-error", WS_ERR.label_required);
+  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address) && !/^0x/i.test(address)) return wsErr("allow-error", WS_ERR.wrong_network_address);
+  if (!/^0x[0-9a-fA-F]{40}$/.test(address)) return wsErr("allow-error", WS_ERR.invalid_address);
+  busy = true;
+  try {
+    const r = await withFresh("/wallet/security/allow/add", { label, chain, address });
+    if (!r) return;
+    if (!r.ok) return wsErr("allow-error", wsMsg(r.data && r.data.error));
+    wsApply(r.data);
+    $("allow-label").value = ""; $("allow-addr").value = "";
+    show("sec-info", `${label} added. It can receive sends after the 48-hour hold.`);
+  } finally { busy = false; }
+});
+let protectDirty = false;
+function renderProtect(tick) {
+  if (!ws || !ws.protect) return;
+  const p = ws.protect, pend = p.pending || {};
+  const now = $("protect-now"); now.replaceChildren();
+  const row = (k, v) => { const d = document.createElement("div"); const dt = document.createElement("dt"); dt.textContent = k; const dd = document.createElement("dd"); dd.textContent = v; d.append(dt, dd); now.append(d); };
+  row("Daily threshold", wsMoney(p.thresholdUsd)); row("Time delay", `${p.delayHours} hours`);
+  row("Sent in the last 24h", wsMoney(p.rollingSendUsd || 0)); row("Hot wallet limits", "$25 per tx · $50 per day");
+  const lines = [];
+  if (pend.thresholdUsd) lines.push(`Threshold changes to ${wsMoney(pend.thresholdUsd.value)} in ${wsLeft(Date.parse(pend.thresholdUsd.effectiveAt) - wsNow())}.`);
+  if (pend.delayHours) lines.push(`Delay changes to ${pend.delayHours.value} hours in ${wsLeft(Date.parse(pend.delayHours.effectiveAt) - wsNow())}.`);
+  const box = $("protect-pending"); box.textContent = lines.length ? "Scheduled (loosening waits out your current delay): " + lines.join(" ") : ""; box.hidden = !lines.length;
+  $("protect-cancel").hidden = !lines.length;
+  if (!tick || !protectDirty) { $("protect-threshold").value = p.thresholdUsd; $("protect-delay").value = String(p.delayHours); }
+}
+$("protect-threshold").addEventListener("input", () => { protectDirty = true; });
+$("protect-delay").addEventListener("change", () => { protectDirty = true; });
+$("protect-save").addEventListener("click", async () => {
+  if (busy || !ws) return;
+  clear(); wsErr("protect-error", "");
+  const t = Number($("protect-threshold").value), d = Number($("protect-delay").value), cur = ws.protect;
+  if (!Number.isFinite(t) || t < 1 || t > 1000000) return wsErr("protect-error", WS_ERR.invalid_threshold);
+  const body = {};
+  if (t !== cur.thresholdUsd) body.thresholdUsd = t;
+  if (d !== cur.delayHours) body.delayHours = d;
+  if (!Object.keys(body).length) return wsErr("protect-error", WS_ERR.nothing_to_change);
+  busy = true;
+  try {
+    const r = await withFresh("/wallet/security/protect", body);
+    if (!r) return;
+    if (!r.ok) return wsErr("protect-error", wsMsg(r.data && r.data.error));
+    protectDirty = false; wsApply(r.data);
+    const pend = r.data.protect.pending || {};
+    show("sec-info", pend.thresholdUsd || pend.delayHours ? "Saved. Tightening applied now; loosening is scheduled after your current delay." : "Protection updated.");
+  } finally { busy = false; }
+});
+$("protect-cancel").addEventListener("click", async () => {
+  if (busy) return;
+  clear(); busy = true;
+  try {
+    const r = await withFresh("/wallet/security/protect/cancel", {});
+    if (!r) return;
+    if (!r.ok) return wsErr("protect-error", wsMsg(r.data && r.data.error));
+    protectDirty = false; wsApply(r.data); show("sec-info", "Scheduled change canceled.");
+  } finally { busy = false; }
 });

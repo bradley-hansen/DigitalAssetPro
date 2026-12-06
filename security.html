@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=40" />
+  <link rel="stylesheet" href="styles.css?v=42" />
   <!-- Small QR code library (renders the authenticator-app QR locally, in the browser) -->
   <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
@@ -130,6 +130,39 @@
         <div class="sec-actions"><button id="recovery-copy" class="btn-google" type="button">Copy codes</button><button id="recovery-done" class="btn-primary" type="button">I've saved them</button></div>
       </section>
 
+      <!-- Wallet security: recipient allowlist + transfer protection (enforced server-side in the dap-otp Worker) -->
+      <section class="card sec-card" id="wallet-sec">
+        <h2>Wallet security</h2>
+        <p class="sub">Controls for sending crypto out of your hot wallet. Every change needs a 2FA check, and every send still needs your yes in the Grok Bot chat.</p>
+        <div class="seg" role="tablist" aria-label="Wallet security">
+          <button type="button" role="tab" id="tab-allow" class="on" aria-selected="true" aria-controls="panel-allow">Allow list</button>
+          <button type="button" role="tab" id="tab-protect" aria-selected="false" aria-controls="panel-protect">Transfer protection</button>
+        </div>
+        <div id="ws-loading" class="sub">Loading…</div>
+        <div id="panel-allow" role="tabpanel" aria-labelledby="tab-allow" hidden>
+          <p class="sub">Sends only go to addresses on this list. A new address is on hold for <b>48 hours</b> before it can receive a send. Removing one is immediate.</p>
+          <ul id="allow-list" class="factor-list allow-list"></ul>
+          <div class="setup" id="allow-form">
+            <div class="field"><label for="allow-label">Label</label><input id="allow-label" type="text" maxlength="40" placeholder="Ledger, Coinbase, …" autocomplete="off" /></div>
+            <div class="field"><label for="allow-chain">Network</label><select id="allow-chain"><option value="bsc">BSC</option><option value="eth">Ethereum</option><option value="base">Base</option></select></div>
+            <div class="field"><label for="allow-addr">Full address</label><input id="allow-addr" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="0x…" /></div>
+            <div id="allow-error" class="alert error" role="alert" hidden></div>
+            <div class="sec-actions"><button id="allow-add" class="btn-primary" type="button">Add to Allow list</button></div>
+          </div>
+        </div>
+        <div id="panel-protect" role="tabpanel" aria-labelledby="tab-protect" hidden>
+          <p class="sub">If a send would push your rolling 24-hour send total over the threshold, it goes on hold and can't be approved until the delay has passed. You can cancel it while it waits. Tightening (lower threshold, longer delay) applies immediately. Loosening (higher threshold, shorter delay) takes effect only after your current delay. The hot wallet limits ($25 per transaction, $50 per day) still apply on top.</p>
+          <dl class="ws-now" id="protect-now"></dl>
+          <div id="protect-pending" class="alert info" hidden></div>
+          <div class="field"><label for="protect-threshold">Daily threshold (USD)</label><input id="protect-threshold" type="number" inputmode="decimal" min="1" step="1" /></div>
+          <div class="field"><label for="protect-delay">Time delay</label>
+            <select id="protect-delay"><option value="6">6 hours</option><option value="12">12 hours</option><option value="24">24 hours</option><option value="48">48 hours</option></select></div>
+          <p class="sub">The time delay is the verification method for now.</p>
+          <div id="protect-error" class="alert error" role="alert" hidden></div>
+          <div class="sec-actions"><button id="protect-save" class="btn-primary" type="button">Save protection</button><button id="protect-cancel" class="btn-ghost" type="button" hidden>Cancel scheduled change</button></div>
+        </div>
+      </section>
+
       <!-- Re-authentication dialog (Firebase recent-login, for Google link/unlink) -->
       <div id="reauth-dialog" class="overlay" hidden role="dialog" aria-modal="true" aria-labelledby="reauth-title"><div class="dlg">
         <div id="reauth-form">
@@ -157,6 +190,6 @@
     </main>
   </div>
 
-  <script type="module" src="security.js?v=40"></script>
+  <script type="module" src="security.js?v=42"></script>
 </body>
 </html>

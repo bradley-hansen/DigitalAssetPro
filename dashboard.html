@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=40" />
+  <link rel="stylesheet" href="styles.css?v=42" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -188,7 +188,7 @@
               <button id="t-back" type="button" class="btn-ghost" hidden>Edit</button>
               <button id="t-submit" type="button" class="t-primary" hidden>Send for approval</button>
             </div>
-            <p class="muted small t-copy">Your order waits for your approval in the Grok Bot chat before anything is placed.</p>
+            <p class="muted small t-copy">Your order waits for your approval before anything is placed: enter your 2FA code on the Approve button in Orders, or say yes in the Grok Bot chat.</p>
           </form>
         </section>
       </aside>
@@ -201,7 +201,7 @@
             <h3>✦ AI plan (Gemini)</h3>
             <button type="button" id="ai-close" class="trade-close" aria-label="Close AI panel">×</button>
           </div>
-          <p class="muted ai-sub">Gemini reads only the value engine's data and can only <b>queue</b> orders. Nothing is placed until you approve it in the Grok Bot chat. Not financial advice.</p>
+          <p class="muted ai-sub">Gemini reads only the value engine's data and can only <b>queue</b> orders. Nothing is placed until you approve it (2FA code here, or yes in the Grok Bot chat). Not financial advice.</p>
           <div class="ai-actions">
             <button type="button" id="ai-run" class="btn-ghost">Run now</button>
             <span id="ai-run-note" class="muted" aria-live="polite"></span>
@@ -249,8 +249,11 @@
       </div>
       <div class="cm-actions">
         <button type="button" class="buy" id="cm-buy">Buy</button>
-        <button type="button" class="sell" id="cm-sell" hidden>Sell</button>
+        <button type="button" class="sell" id="cm-sell">Sell</button>
+        <button type="button" class="swap" id="cm-swap">Swap</button>
+        <button type="button" class="send" id="cm-send">Send</button>
       </div>
+      <p class="muted small cm-act-note" id="cm-act-note" hidden></p>
       <div class="cm-pos cm-tx" id="cm-tx">
         <h4>Transaction History</h4>
         <p class="muted small cm-tx-empty" id="cm-tx-empty">Loading transactions…</p>
@@ -274,13 +277,16 @@
       </div>
       <div class="cm-pos" id="wd-trade" hidden>
         <h4 id="wd-trade-title">Trade</h4>
-        <label class="wd-amt" for="wd-amount">Amount (USD)</label>
+        <label class="wd-amt" for="wd-amount" id="wd-amt-label">Amount (USD)</label>
         <input id="wd-amount" type="number" inputmode="decimal" min="1" step="0.01" placeholder="10.00" />
         <p class="muted small" id="wd-caps"></p>
         <div class="cm-actions">
           <button type="button" class="buy" id="wd-buy">Buy</button>
           <button type="button" class="sell" id="wd-sell">Sell</button>
+          <button type="button" class="swap" id="wd-swap">Swap</button>
+          <button type="button" class="send" id="wd-send">Send</button>
         </div>
+        <p class="muted small cm-act-note" id="wd-act-note" hidden></p>
         <p class="small wd-msg" id="wd-msg" role="status" hidden></p>
       </div>
       <div class="cm-pos" id="wd-orders-box" hidden>
@@ -295,7 +301,96 @@
     </div>
   </div>
 
+  <div class="cm-backdrop" id="sw" hidden>
+    <div class="cm-dialog" role="dialog" aria-modal="true" aria-labelledby="sw-title">
+      <div class="cm-head">
+        <div class="sym"><span class="ico" aria-hidden="true">⇄</span><div><b id="sw-title">Swap</b><small id="sw-sub"></small></div></div>
+        <button type="button" id="sw-close" class="trade-close" aria-label="Close swap">×</button>
+      </div>
+      <label class="wd-amt" for="sw-from">From</label>
+      <select id="sw-from" class="sw-sel"></select>
+      <label class="wd-amt" for="sw-amount">Amount to swap</label>
+      <input id="sw-amount" class="sw-in" type="number" inputmode="decimal" min="0" step="any" placeholder="0.0" />
+      <p class="muted small" id="sw-bal"></p>
+      <div class="sw-flip"><button type="button" id="sw-flip" aria-label="Flip From and To">⇅</button></div>
+      <label class="wd-amt" for="sw-to">To</label>
+      <select id="sw-to" class="sw-sel"></select>
+      <dl class="sw-quote" id="sw-quote">
+        <div><dt>You get (est.)</dt><dd id="sw-out">—</dd></div>
+        <div><dt>Min received</dt><dd id="sw-min">—</dd></div>
+        <div><dt>Slippage</dt><dd id="sw-slip">—</dd></div>
+        <div><dt>Gas reserve kept</dt><dd id="sw-reserve">—</dd></div>
+      </dl>
+      <p class="muted small" id="sw-rate"></p>
+      <p class="muted small" id="sw-caps"></p>
+      <div class="cm-actions"><button type="button" class="swap" id="sw-submit">Request swap</button></div>
+      <p class="small wd-msg" id="sw-msg" role="status" hidden></p>
+      <div class="cm-pos" id="sw-orders-box" hidden>
+        <h4>Swap requests</h4>
+        <ul class="orders" id="sw-orders"></ul>
+      </div>
+    </div>
+  </div>
+
+  <div class="cm-backdrop" id="ap" hidden>
+    <div class="cm-dialog" role="dialog" aria-modal="true" aria-labelledby="ap-title">
+      <div class="cm-head">
+        <div class="sym"><span class="ico" aria-hidden="true">✓</span><div><b id="ap-title">Approve request</b><small id="ap-sub">Check the details, then enter a fresh 2FA code</small></div></div>
+        <button type="button" id="ap-close" class="trade-close" aria-label="Close approval">×</button>
+      </div>
+      <dl class="sn-review" id="ap-details"></dl>
+      <div id="ap-code-box">
+        <label class="wd-amt" for="ap-method">Code from</label>
+        <select id="ap-method" class="sw-sel"></select>
+        <button type="button" class="ghost-btn" id="ap-send" hidden>Text me a code</button>
+        <label class="wd-amt" for="ap-code">6-digit code</label>
+        <input id="ap-code" class="sw-in" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="12" autocapitalize="none" spellcheck="false" />
+      </div>
+      <p class="muted small" id="ap-note">A code is needed every time. The approval expires 15 minutes after you give it if the order hasn't run. Daily and per-trade limits, the gas reserve and your Allow list are checked again when it runs. Saying yes in the Grok Bot chat still works too.</p>
+      <p class="small wd-msg err" id="ap-err" hidden></p>
+      <div class="cm-actions"><button type="button" class="ghost-btn" id="ap-cancel">Close</button><button type="button" class="send" id="ap-ok">Approve with 2FA</button></div>
+    </div>
+  </div>
+  <div class="cm-backdrop" id="sn" hidden>
+    <div class="cm-dialog" role="dialog" aria-modal="true" aria-labelledby="sn-title">
+      <div class="cm-head">
+        <div class="sym"><span class="ico" aria-hidden="true">↗</span><div><b id="sn-title">Send</b><small id="sn-sub">From your hot wallet</small></div></div>
+        <button type="button" id="sn-close" class="trade-close" aria-label="Close send">×</button>
+      </div>
+      <div id="sn-form">
+        <label class="wd-amt" for="sn-asset">Asset and network</label>
+        <select id="sn-asset" class="sw-sel"></select>
+        <label class="wd-amt" for="sn-to">Recipient (must be on your Allow list)</label>
+        <div class="sn-allow" id="sn-allow"></div>
+        <input id="sn-to" class="sw-in" type="text" inputmode="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="0x…" />
+        <p class="small wd-msg err" id="sn-to-msg" hidden></p>
+        <label class="wd-amt" for="sn-amount">Amount</label>
+        <div class="sn-amt-row"><input id="sn-amount" class="sw-in" type="number" inputmode="decimal" min="0" step="any" placeholder="0.0" /><button type="button" id="sn-max" class="sn-max">Max</button></div>
+        <p class="muted small" id="sn-bal"></p>
+        <dl class="sw-quote">
+          <div><dt>Value</dt><dd id="sn-usd">—</dd></div>
+          <div><dt>Est. network fee</dt><dd id="sn-gas">—</dd></div>
+          <div><dt>Gas reserve kept</dt><dd id="sn-reserve">—</dd></div>
+          <div><dt>Limits</dt><dd id="sn-caps">—</dd></div>
+        </dl>
+        <p class="small wd-msg err" id="sn-err" hidden></p>
+        <div class="cm-actions"><button type="button" class="send" id="sn-review">Review</button></div>
+      </div>
+      <div id="sn-confirm" hidden>
+        <h4 class="sn-h">Review your send</h4>
+        <dl class="sn-review" id="sn-review-list"></dl>
+        <p class="muted small">This only creates a request. Nothing is sent until you approve it with a 2FA code here or say yes in the Grok Bot chat.</p>
+        <div class="cm-actions"><button type="button" class="ghost-btn" id="sn-back">Back</button><button type="button" class="send" id="sn-submit">Request send</button></div>
+      </div>
+      <p class="small wd-msg" id="sn-msg" role="status" hidden></p>
+      <div class="cm-pos" id="sn-orders-box" hidden>
+        <h4>Send requests</h4>
+        <ul class="orders" id="sn-orders"></ul>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast" role="status" hidden></div>
-  <script type="module" src="dashboard.js?v=40"></script>
+  <script type="module" src="dashboard.js?v=42"></script>
 </body>
 </html>
