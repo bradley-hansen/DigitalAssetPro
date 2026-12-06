@@ -17,7 +17,7 @@
 //
 // Robinhood snapshot (MCP account only):
 //   POST /rh/snapshot   Authorization: Bearer DAP_SYNC_TOKEN
-//                       {total, buyingPower, holdings:[...], asOf, requestId?, transactions?:[{symbol, type|side, qty, price?, value?, status?, at, id?}]}
+//                       {total, buyingPower, holdings:[...], asOf, requestId?, transactions?:[{id, symbol, assetClass?, side|type, qty, price?, value?, status, createdAt?, filledAt?, at?}]}
 //   GET  /chart?symbol=STRK&range=1d|7d|1m|1y|all[&asset=stock]   price history (public market data via chart.js;
 //                       owner + 2FA like /recs, or the bot Bearer token)
 //   GET  /quotes?symbols=STRK:crypto,KO:stock   live prices (same sources and auth as /chart)

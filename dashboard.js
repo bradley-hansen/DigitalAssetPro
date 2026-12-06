@@ -3,8 +3,8 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=36";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=36";
+import { watchUser, signOutUser } from "./auth.js?v=37";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=37";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -1538,13 +1538,18 @@ function txRow(t) {
   return li;
 }
 function renderTxList(prefix, payload) {
+  const box = $(prefix + "-tx");
+  if (box) box.hidden = false;
   const list = $(prefix + "-tx-list"), empty = $(prefix + "-tx-empty");
   if (!list || !empty) return;
   const txs = payload && Array.isArray(payload.txs) ? payload.txs : [];
+  const failed = !!(payload && (payload.error || (payload.errors && payload.errors.length)));
   if (!txs.length) {
     list.hidden = true; list.replaceChildren();
     empty.hidden = false;
-    empty.textContent = payload && payload.error ? "Couldn't load transactions. Try again in a moment." : "No transactions yet.";
+    empty.textContent = failed
+      ? "Couldn't load transactions. Try again in a moment."
+      : "No transactions yet.";
     return;
   }
   list.replaceChildren(...txs.map(txRow));
@@ -1552,8 +1557,10 @@ function renderTxList(prefix, payload) {
   empty.hidden = true;
 }
 async function loadTxHistory(prefix, symbol) {
-  symbol = String(symbol || "").toUpperCase();
+  symbol = String(symbol || "").trim().toUpperCase().replace(/-USD$/, "");
   const seq = ++txSeq;
+  const box = $(prefix + "-tx");
+  if (box) box.hidden = false;
   const cached = txCache.get(symbol);
   if (cached && cached.txs && cached.txs.length) renderTxList(prefix, cached);
   else {
@@ -1561,12 +1568,17 @@ async function loadTxHistory(prefix, symbol) {
     if (empty) { empty.hidden = false; empty.textContent = "Loading transactions…"; }
     if (list) list.hidden = true;
   }
+  const dialog = box && box.closest(".cm-dialog");
+  if (box && dialog) {
+    const need = box.offsetTop + Math.min(box.offsetHeight, 120) - dialog.clientHeight;
+    if (need > dialog.scrollTop) dialog.scrollTop = Math.max(0, need);
+  }
   try {
     const r = await fetch(API + "/activity?symbol=" + encodeURIComponent(symbol) + "&t=" + Date.now(), { headers: await authHeaders(), cache: "no-store" });
     const d = await r.json().catch(() => ({}));
     if (seq !== txSeq) return;
     if (!r.ok) throw new Error(d.error || String(r.status));
-    const merged = { ...d, txs: mergeTxLists(cached && cached.txs, d.txs) };
+    const merged = { ...d, txs: mergeTxLists(cached && cached.txs, d.txs), error: false };
     txCache.set(symbol, merged);
     renderTxList(prefix, merged);
   } catch {

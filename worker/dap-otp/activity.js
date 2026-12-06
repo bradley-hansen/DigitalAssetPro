@@ -9,7 +9,7 @@
 //      (native transfers in/out, ERC-20 transfers, via a free explorer API; last-good in KV if the explorer flakes).
 // Nothing here places, previews, or cancels an order, and nothing calls get_accounts.
 
-import { TOKENS, CHAINS, loadConfig } from "./wallet.js";
+import { TOKENS, CHAINS, loadConfig, keyAddress } from "./wallet.js";
 
 const RH_TX_KEY = "rh:transactions";
 const RH_TX_MAX = 500;
@@ -21,16 +21,30 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
 const UA = "dap-otp-activity/1.0 (+https://digitalassetpro.io)";
 
 export const EXPLORER_TX = { eth: "https://etherscan.io/tx/", bsc: "https://bscscan.com/tx/", base: "https://basescan.org/tx/" };
-// Free etherscan-compatible explorers. ETH (incl. internal transfers) is served by Routescan without a key.
+// Free etherscan-compatible explorers. Prefer Blockscout for ETH (Routescan 429s from Workers).
 const EXPLORERS = {
-  eth: ["https://api.routescan.io/v2/network/mainnet/evm/1/etherscan/api"],
-  bsc: ["https://api.routescan.io/v2/network/bnb/mainnet/evm/56/etherscan/api", "https://api.routescan.io/v2/network/mainnet/evm/56/etherscan/api"],
-  base: ["https://api.routescan.io/v2/network/mainnet/evm/8453/etherscan/api"],
+  eth: [
+    "https://eth.blockscout.com/api",
+    "https://api.routescan.io/v2/network/mainnet/evm/1/etherscan/api",
+  ],
+  bsc: [
+    "https://api.routescan.io/v2/network/bnb/mainnet/evm/56/etherscan/api",
+    "https://api.routescan.io/v2/network/mainnet/evm/56/etherscan/api",
+  ],
+  base: [
+    "https://api.routescan.io/v2/network/mainnet/evm/8453/etherscan/api",
+  ],
 };
 
 const lc = (a) => String(a || "").toLowerCase();
 const round = (n, dp) => { const f = 10 ** dp; return Math.round(Number(n) * f) / f; };
 const FINITE = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; };
+
+export function canonSymbol(s) {
+  let x = String(s || "").trim().toUpperCase();
+  if (x.endsWith("-USD")) x = x.slice(0, -4);
+  return x;
+}
 
 export function normalizeRhTx(raw) {
   if (!raw || typeof raw !== "object") return null;
@@ -43,7 +57,7 @@ export function normalizeRhTx(raw) {
   else if (/deposit|receive|transfer_?in|credit/i.test(type)) type = "deposit";
   else if (/withdraw|send|transfer_?out|debit/i.test(type)) type = "withdraw";
   else return null;
-  const atRaw = raw.at || raw.createdAt || raw.updatedAt || raw.time || raw.timestamp || raw.filledAt;
+  const atRaw = raw.at || raw.filledAt || raw.executedAt || raw.updatedAt || raw.createdAt || raw.time || raw.timestamp;
   const at = new Date(typeof atRaw === "number" && atRaw < 1e12 ? atRaw * 1000 : atRaw);
   if (Number.isNaN(at.getTime())) return null;
   const qty = FINITE(raw.qty != null ? raw.qty : (raw.filledQty != null ? raw.filledQty : raw.quantity));
@@ -120,31 +134,33 @@ async function loadJsonList(env, key) {
 
 async function etherscanAccount(base, action, address) {
   const qs = new URLSearchParams({ module: "account", action, address, sort: "desc", page: "1", offset: "80" });
-  const r = await fetch(base + "?" + qs, { headers: { Accept: "application/json", "User-Agent": UA } });
+  const r = await fetch(base + "?" + qs, { headers: { Accept: "application/json", "User-Agent": UA }, signal: AbortSignal.timeout(10000) });
   const text = await r.text();
+  if (!r.ok) { const e = new Error("explorer_http_" + r.status); e.status = r.status; throw e; }
   let d;
   try { d = JSON.parse(text); } catch { const e = new Error("explorer_non_json"); e.status = r.status; throw e; }
-  if (!r.ok) { const e = new Error("explorer_http_" + r.status); e.status = r.status; throw e; }
   if (String(d.status) === "0" && !Array.isArray(d.result)) {
     const msg = String(d.result || d.message || "error");
-    if (/no transaction|not found|empty/i.test(msg)) return [];
+    if (/no transaction|not found|empty|chain not supported/i.test(msg)) return [];
     const e = new Error("explorer_" + msg.slice(0, 80)); throw e;
   }
   return Array.isArray(d.result) ? d.result : [];
 }
 
-async function fetchExplorerRows(chain, address) {
+export async function fetchExplorerRows(chain, address) {
   const bases = EXPLORERS[chain] || [];
   let lastErr;
   for (const base of bases) {
-    try {
-      const [ext, intern, token] = await Promise.all([
-        etherscanAccount(base, "txlist", address),
-        etherscanAccount(base, "txlistinternal", address),
-        etherscanAccount(base, "tokentx", address),
-      ]);
+    const results = await Promise.allSettled([
+      etherscanAccount(base, "txlist", address),
+      etherscanAccount(base, "txlistinternal", address),
+      etherscanAccount(base, "tokentx", address),
+    ]);
+    const [ext, intern, token] = results.map((r) => r.status === "fulfilled" ? r.value : []);
+    if (results.some((r) => r.status === "fulfilled")) {
       return { ext, intern, token, source: base };
-    } catch (e) { lastErr = e; }
+    }
+    lastErr = (results[0].reason || results[1].reason || results[2].reason);
   }
   throw lastErr || new Error("no_explorer");
 }
@@ -171,7 +187,7 @@ export function rowsFromExplorer({ chain, address, ext = [], intern = [], token 
     const type = to === me ? "deposit" : "withdraw";
     const qty = Number(valueWei) / 1e18;
     const price = FINITE(nativePrice);
-    const hash = row.hash;
+    const hash = row.hash || row.transactionHash;
     const ts = Number(row.timeStamp);
     if (!hash || !Number.isFinite(ts)) return;
     out.push({
@@ -195,7 +211,7 @@ export function rowsFromExplorer({ chain, address, ext = [], intern = [], token 
     if (raw <= 0n) continue;
     const qty = Number(raw) / 10 ** decimals;
     const price = FINITE(prices[meta.symbol]);
-    const hash = r.hash;
+    const hash = r.hash || r.transactionHash;
     const ts = Number(r.timeStamp);
     if (!hash || !Number.isFinite(ts)) continue;
     out.push({
@@ -263,7 +279,7 @@ export function mergeActivity(rows) {
 }
 
 export async function buildActivity(env, symbol) {
-  const sym = String(symbol || "").trim().toUpperCase();
+  const sym = canonSymbol(symbol);
   const errors = [];
   const [rhTx, dapOrders, walletOrders, cfg] = await Promise.all([
     loadRhTransactions(env),
@@ -271,20 +287,26 @@ export async function buildActivity(env, symbol) {
     loadJsonList(env, WALLET_LIST_KEY),
     loadConfig(env),
   ]);
-  const fromRh = rhTx.filter((t) => t.symbol === sym);
-  const fromDap = dapOrders.map(mapDapOrder).filter((t) => t && t.symbol === sym);
-  const fromWallet = walletOrders.map(mapWalletOrder).filter((t) => t && t.symbol === sym);
+  const fromRh = rhTx.filter((t) => canonSymbol(t.symbol) === sym);
+  const fromDap = dapOrders.map(mapDapOrder).filter((t) => t && canonSymbol(t.symbol) === sym);
+  const fromWallet = walletOrders.map(mapWalletOrder).filter((t) => t && canonSymbol(t.symbol) === sym);
   const prices = await spotPrices();
-  const addr = cfg && cfg.address;
+  let addr = cfg && cfg.address;
+  if (!addr) {
+    try {
+      const k = keyAddress(env);
+      if (k && k !== "invalid") addr = k;
+    } catch { /* no key */ }
+  }
   const chainRows = [];
   let chainStale = false;
   if (addr) {
     const wantChains = [];
+    // Only query explorers that actually list this asset. Skip Base by default:
+    // Routescan does not support chain 8453 and the extra calls 429 the shared Worker IP.
     if (sym === "ETH" || (TOKENS[sym] && TOKENS[sym].addrs && TOKENS[sym].addrs.eth)) wantChains.push("eth");
     if (sym === "BNB" || (TOKENS[sym] && TOKENS[sym].addrs && TOKENS[sym].addrs.bsc)) wantChains.push("bsc");
     if (TOKENS[sym] && TOKENS[sym].addrs && TOKENS[sym].addrs.base) wantChains.push("base");
-    // Native ETH also appears on Base; include Base reads for ETH.
-    if (sym === "ETH" && !wantChains.includes("base")) wantChains.push("base");
     const packs = await Promise.all(wantChains.map((c) => loadChainActivity(env, c, addr, prices)));
     for (const p of packs) {
       if (p.error) errors.push(p.error);
@@ -316,7 +338,7 @@ export async function buildActivity(env, symbol) {
 export function createActivity({ json }) {
   async function handle(request, url, env, cors) {
     if (request.method !== "GET") return json({ error: "not_found" }, 404, cors);
-    const symbol = String(url.searchParams.get("symbol") || "").trim().toUpperCase();
+    const symbol = canonSymbol(url.searchParams.get("symbol") || "");
     if (!/^[A-Z0-9.-]{1,16}$/.test(symbol)) return json({ error: "invalid_symbol" }, 400, cors);
     const body = await buildActivity(env, symbol);
     return json(body, 200, { ...cors, "Cache-Control": "private, no-store, no-cache" });
