@@ -317,14 +317,21 @@ function sumSplAccounts(list, decimals) {
   }
   return toUnits(raw, dec);
 }
+function splAmountFromAccount(val) {
+  if (!val) return { raw: 0n, dec: null };
+  const ta = val.data && val.data.parsed && val.data.parsed.info && val.data.parsed.info.tokenAmount;
+  if (ta) return { raw: BigInt(String(ta.amount || "0")), dec: Number.isFinite(Number(ta.decimals)) ? Number(ta.decimals) : null };
+  // Some RPCs ignore jsonParsed and return [base64, encoding]. SPL / Token-2022 amount is u64 LE at offset 64.
+  try {
+    const bytes = b64Bytes(val.data);
+    if (bytes.length >= 72) return { raw: u64le(bytes, 64), dec: null };
+  } catch { /* not base64 */ }
+  return { raw: 0n, dec: null };
+}
 async function solAtaAmount(owner, mint, tokenProgram) {
   const ata = await associatedTokenAddress(owner, mint, tokenProgram);
-  const r = await solRpc("getAccountInfo", [ata, { encoding: "jsonParsed", commitment: "confirmed" }]);
-  const val = r && r.value;
-  if (!val) return { raw: 0n, dec: null };
-  const ta = val.data && (val.data.parsed && val.data.parsed.info && val.data.parsed.info.tokenAmount);
-  if (ta) return { raw: BigInt(String(ta.amount || "0")), dec: Number.isFinite(Number(ta.decimals)) ? Number(ta.decimals) : null };
-  return { raw: 0n, dec: null };
+  const r = await solRpc("getAccountInfo", [ata, { encoding: "base64", commitment: "confirmed" }]);
+  return splAmountFromAccount(r && r.value);
 }
 
 async function solTokenBalance(owner, mint, decimals) {

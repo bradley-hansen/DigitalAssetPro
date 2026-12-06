@@ -389,7 +389,7 @@ async function loadChainActivity(env, chain, address, prices) {
   }
 }
 
-const SOL_CACHE_KEY = (addr) => "activity:chain:solana:v2:" + String(addr || "");
+const SOL_CACHE_KEY = (addr) => "activity:chain:solana:v3:" + String(addr || "");
 const SOL_SIG_LIMIT = 12;
 const pubkey = (k) => typeof k === "string" ? k : (k && (k.pubkey || k.toString())) || "";
 
