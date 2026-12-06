@@ -560,7 +560,7 @@ body.cm-lock{overflow:hidden}
 .wallet-recv{margin:6px 0 8px}
 .wallet-recv[hidden]{display:none}
 .wallet-recv-row{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
-.wallet-recv code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.78rem;color:var(--text);word-break:break-all;flex:1;min-width:0;line-height:1.35}
+.wallet-recv code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.78rem;color:var(--text);word-break:keep-all;white-space:nowrap;flex:none;line-height:1.35}
 .wallet-recv-net-wrap{flex:none;min-width:0}
 .wallet-recv-net{display:block;max-width:100%;font:inherit;font-size:.78rem;font-weight:600;color:var(--cyan);border:1px solid var(--line);border-radius:999px;padding:3px 8px;line-height:1.3;background:var(--bg2);cursor:pointer}
 .wallet-recv-net:focus{outline:2px solid var(--cyan);outline-offset:2px}

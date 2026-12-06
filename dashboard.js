@@ -3,8 +3,8 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=39";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=39";
+import { watchUser, signOutUser } from "./auth.js?v=40";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=40";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
