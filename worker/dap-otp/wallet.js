@@ -207,8 +207,7 @@ async function nativeBalance(chainKey, owner) { return BigInt(await rpc(chainKey
 const SOL_RPCS = [
   "https://api.mainnet-beta.solana.com",
   "https://solana-rpc.publicnode.com",
-  "https://solana.drpc.org",
-  "https://1rpc.io/solana",
+  "https://solana.publicnode.com",
 ];
 
 // Solana pubkeys are base58 (no 0, O, I, l). Never accept an EVM 0x address here.
@@ -222,12 +221,13 @@ export function normalizeSolAddress(s) {
 // PublicNode rejects "indexed" methods; the official RPC may 429 from Worker IPs.
 // Go one URL at a time, starting with the one most likely to answer, so we don't
 // burn the Worker's subrequest budget waiting on a hanging peer.
-const SOL_INDEXED = /^(getTokenAccountsByOwner|getSignaturesForAddress|getProgramAccounts)$/;
+// getTokenAccountsByOwner is often blocked on PublicNode; getSignaturesForAddress works there.
+const SOL_INDEXED_OFFICIAL_FIRST = /^(getTokenAccountsByOwner|getProgramAccounts)$/;
 export async function solRpc(method, params) {
   const official = "https://api.mainnet-beta.solana.com";
   const publicnode = "https://solana-rpc.publicnode.com";
   const rest = SOL_RPCS.filter((u) => u !== official && u !== publicnode);
-  const urls = SOL_INDEXED.test(method)
+  const urls = SOL_INDEXED_OFFICIAL_FIRST.test(method)
     ? [official, publicnode, ...rest]
     : [publicnode, official, ...rest];
   let lastErr;
@@ -329,15 +329,19 @@ async function solAtaAmount(owner, mint, tokenProgram) {
 
 async function solTokenBalance(owner, mint, decimals) {
   // Prefer getAccountInfo on the ATAs: PublicNode allows it, and a missing account is qty 0.
-  // getTokenAccountsByOwner is a fallback for a non-ATA token account, when an RPC allows it.
-  try {
-    const parts = await Promise.all([SPL_TOKEN, SPL_TOKEN_2022].map((prog) => solAtaAmount(owner, mint, prog)));
-    const dec = parts.find((x) => x.dec != null)?.dec ?? decimals;
-    return toUnits(parts.reduce((s, x) => s + x.raw, 0n), dec);
-  } catch {
-    const r = await solRpc("getTokenAccountsByOwner", [owner, { mint }, { encoding: "jsonParsed", commitment: "confirmed" }]);
-    return sumSplAccounts((r && r.value) || [], decimals);
+  // Do not fail the whole read if one token program's RPC flakes — keep any ATA that answered.
+  // Race getTokenAccountsByOwner too, in case a non-ATA token account exists and official RPC allows it.
+  const ataP = Promise.all([SPL_TOKEN, SPL_TOKEN_2022].map((prog) => solAtaAmount(owner, mint, prog).then((x) => x, () => null)));
+  const idxP = solRpc("getTokenAccountsByOwner", [owner, { mint }, { encoding: "jsonParsed", commitment: "confirmed" }])
+    .then((r) => sumSplAccounts((r && r.value) || [], decimals), () => null);
+  const [parts, indexed] = await Promise.all([ataP, idxP]);
+  const good = parts.filter((x) => x);
+  if (good.length) {
+    const dec = good.find((x) => x.dec != null)?.dec ?? decimals;
+    return toUnits(good.reduce((s, x) => s + x.raw, 0n), dec);
   }
+  if (indexed != null) return indexed;
+  throw new Error("sol_token_balance");
 }
 
 

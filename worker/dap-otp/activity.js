@@ -463,7 +463,12 @@ async function loadSolActivity(env, solAddr, prices) {
   if (fresh) return { rows: cached.rows, stale: false, error: null };
   try {
     const addrs = await solActivityAddresses(solAddr);
-    const packs = await Promise.all(addrs.map((a) => solRpc("getSignaturesForAddress", [a, { limit: SOL_SIG_LIMIT }]).catch(() => [])));
+    let sigOk = 0, sigErr = 0;
+    const packs = await Promise.all(addrs.map(async (a) => {
+      try { const r = await solRpc("getSignaturesForAddress", [a, { limit: SOL_SIG_LIMIT }]); sigOk++; return r; }
+      catch { sigErr++; return []; }
+    }));
+    if (!sigOk && sigErr) throw new Error("sol_signatures");
     const bySig = new Map();
     for (const sigs of packs) {
       for (const s of Array.isArray(sigs) ? sigs : []) {
@@ -572,11 +577,12 @@ export async function buildActivity(env, symbol) {
     for (const row of p.rows) if (row.symbol === sym) chainRows.push(row);
   }
   let txs = mergeActivity([...fromRh, ...fromDap, ...fromWallet, ...chainRows]);
-  const stale = chainStale;
+  let stale = chainStale;
   if (!txs.length || stale) {
     try {
       const last = JSON.parse((await env.OTP_KV.get(LAST_KEY(sym))) || "null");
       if (last && Array.isArray(last.txs) && last.txs.length) {
+        stale = true;
         if (!txs.length) { txs = last.txs.map((t) => ({ ...t, stale: true })); }
         else {
           const have = new Set(txs.map((t) => t.id));
