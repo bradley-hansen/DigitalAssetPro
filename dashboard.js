@@ -3,10 +3,10 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=54";
-import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi } from "./twofa.js?v=54";
-import { initCoinbase } from "./coinbase-pay.js?v=54";
-import { loadAvatar } from "./account.js?v=54";
+import { watchUser, signOutUser } from "./auth.js?v=55";
+import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi } from "./twofa.js?v=55";
+import { initCoinbase } from "./coinbase-pay.js?v=55";
+import { loadAvatar } from "./account.js?v=55";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -1721,7 +1721,8 @@ const WALLET_ERR = {
   too_many_decimals: "Too many decimal places for this coin.", recipient_token_account_invalid: "The recipient's token account looks wrong. Double-check the address.", recipient_token_account_frozen: "The recipient's token account is frozen.",
   sol_accounts_unavailable: "Couldn't read Solana right now. Try again.",
   robinhood_unsupported_asset: "Robinhood doesn't support this coin.",
-  not_robinhood_destination: "That address isn't flagged as a Robinhood deposit address.",
+  not_robinhood_destination: "That address isn't a Robinhood MCP deposit address.",
+  send_execution_not_enabled: "Sending on that network isn't available yet.",
   invalid_purpose: "That transfer type isn't supported.",
 };
 function solProblemText(p) {
@@ -2435,19 +2436,21 @@ function renderSendOrders() {
   fillOrderList($("sn-orders"), mine);
 }
 
-/* ------------------------------ Transfer to Robinhood (SOL send to a flagged Allow-list address) ------------------------------ */
-// Destination comes only from Allow-list entries flagged as Robinhood deposit addresses, on the chosen coin's chain.
+/* ------------------------------ Transfer to Robinhood (a Robinhood MCP deposit address on the chosen coin's chain) ------------------------------ */
+// Coin picker: coins the wallet holds. Destination: Robinhood MCP entries on that coin's chain.
 // One usable address is auto-selected; several show a picker (on-hold entries are listed, disabled, with time left).
-const RH_TRANSFER_ASSETS = [{ symbol: "SOL", chain: "solana" }];
+// EVM chains show the address but cannot be sent (execution stays disabled server-side).
+const RH_TRANSFER_ASSETS = [{ symbol: "SOL", chain: "solana" }, { symbol: "ETH", chain: "eth" }, { symbol: "BNB", chain: "bsc" }, { symbol: "ETH", chain: "base" }];
 const tr = { open: false, key: null, step: "form", unit: "coin", toId: null, gas: null, seq: 0, busy: false, timer: 0, opener: null, tick: 0 };
 const rhAssetOk = (x) => RH_TRANSFER_ASSETS.some((a) => a.symbol === x.symbol && a.chain === x.chain);
+const rhExecOk = (x) => !!(x && x.chain === "solana");
+const chainLabel = (c) => (CHAIN_INFO[c] && CHAIN_INFO[c].label) || c;
 function rhAssetList() {
-  const chains = new Set(RH_TRANSFER_ASSETS.map((a) => a.chain));
-  const list = sendAssetList().filter((x) => chains.has(x.chain)).map((x) => ({ ...x, rhOk: rhAssetOk(x) }));
-  for (const spec of RH_TRANSFER_ASSETS) {
-    if (list.some((x) => x.symbol === spec.symbol && x.chain === spec.chain)) continue;
-    const n = ((walletView || {}).natives || []).find((x) => x.symbol === spec.symbol && x.chain === spec.chain);
-    if (n) list.unshift({ symbol: n.symbol, chain: n.chain, native: true, address: null, decimals: n.chain === "solana" ? 9 : 18, qty: n.qty, priceUsd: n.priceUsd, rhOk: true });
+  const list = sendAssetList().map((x) => ({ ...x, rhOk: rhAssetOk(x), execOk: rhExecOk(x) }));
+  for (const n of ((walletView || {}).natives || [])) {
+    if (n.chain !== "base" || !(Number(n.qty) > 0)) continue;
+    if (list.some((x) => x.symbol === n.symbol && x.chain === "base")) continue;
+    list.push({ symbol: n.symbol, chain: "base", native: true, address: null, decimals: 18, qty: n.qty, priceUsd: n.priceUsd, rhOk: rhAssetOk({ symbol: n.symbol, chain: "base" }), execOk: false });
   }
   return list;
 }
@@ -2551,6 +2554,7 @@ function trCheck() {
   else if (!entry) r.addrErr = "pick";
   else if (entry.left > 0) { r.addrErr = "pending"; r.left = entry.left; }
   else r.to = entry.address;
+  if (r.to && !rhExecOk(a)) r.execErr = `Sending on ${chainLabel(a.chain)} isn't available yet.`;
   const raw = $("tr-amount") ? $("tr-amount").value.trim() : "";
   if (raw) {
     const parsed = trCoins(a, raw, tr.unit);
@@ -2585,7 +2589,7 @@ function trRender() {
   if (ready) ready.hidden = noDest;
   if (noDest) {
     const msg = $("tr-none-msg");
-    if (msg) msg.textContent = `Add your Robinhood ${a ? a.symbol : "SOL"} deposit address in Security > Allow list > Robinhood MCP.`;
+    if (msg) msg.textContent = 'Add your Robinhood MCP account (••6892) deposit address, copied from Receive in the Robinhood app.';
   }
   const v = walletView || {}, caps = v.caps || {};
   if (a) {
@@ -2594,7 +2598,11 @@ function trRender() {
     if ($("tr-reserve")) $("tr-reserve").textContent = `${reserveN} ${nat}`;
     if ($("tr-sub")) $("tr-sub").textContent = `From your ${CHAIN_INFO[a.chain].label} wallet`;
     const note = $("tr-asset-note");
-    if (note) { note.hidden = !!a.rhOk; note.textContent = a.rhOk ? "" : "Robinhood doesn't support this coin."; }
+    if (note) {
+      if (!a.rhOk) { note.hidden = false; note.textContent = "Robinhood doesn't support this coin."; }
+      else if (c.execErr) { note.hidden = false; note.textContent = c.execErr; }
+      else { note.hidden = true; note.textContent = ""; }
+    }
     for (const b of document.querySelectorAll("#tr-unit [data-unit='coin'], #tr-unit [data-unit='sol']")) b.textContent = a.symbol;
   }
   if ($("tr-usd")) $("tr-usd").textContent = c.usd ? `≈ ${usdSmall(c.usd)}` : "—";
@@ -2603,12 +2611,12 @@ function trRender() {
   if ($("tr-gas")) $("tr-gas").textContent = g ? (g.error ? "Unavailable" : `${g.nativeText} ${CHAIN_INFO[a.chain].native}${g.usd != null ? ` (~${feeUsd(g.usd)})` : ""}`) : (c.to && c.base && !c.amtErr && !c.addrErr ? "Estimating…" : "—");
   const err = $("tr-err"); const e2 = (c.addrErr === "pick" ? "Choose a Robinhood address." : "") || c.amtErr || (g && g.error) || "";
   if (err) { err.textContent = e2; err.hidden = !e2; }
-  const canAmt = !!(c.entry && !(c.entry.left > 0) && a && a.rhOk);
+  const canAmt = !!(c.entry && !(c.entry.left > 0) && a && a.rhOk && rhExecOk(a) && !c.execErr);
   if ($("tr-amt-wrap")) $("tr-amt-wrap").hidden = !(c.entries && c.entries.length);
   if ($("tr-amount")) $("tr-amount").disabled = !canAmt;
   if ($("tr-max")) $("tr-max").disabled = !canAmt;
-  if ($("tr-review")) $("tr-review").disabled = !(c.to && !c.addrErr && c.base && !c.amtErr && g && !g.error);
-  if (c.to && !c.addrErr && c.base && !c.amtErr && !g) trQueueGas(c);
+  if ($("tr-review")) $("tr-review").disabled = !(c.to && !c.addrErr && !c.execErr && c.base && !c.amtErr && g && !g.error);
+  if (c.to && !c.addrErr && !c.execErr && c.base && !c.amtErr && !g) trQueueGas(c);
 }
 const trGasKey = (c) => c.a && c.to && c.raw ? `${snKey(c.a)}>${c.to}:${c.raw}` : "";
 function trQueueGas(c) {
@@ -2666,7 +2674,7 @@ function trReview() {
   tr.step = "confirm"; trShowStep(); $("tr-msg").hidden = true;
 }
 async function trSubmit() {
-  const c = trCheck(); if (tr.busy || !c.to) return;
+  const c = trCheck(); if (tr.busy || !c.to || c.execErr || !rhExecOk(c.a)) return;
   const msg = $("tr-msg"); const show = (t, err) => { msg.textContent = t; msg.hidden = false; msg.classList.toggle("err", !!err); };
   tr.busy = true; $("tr-submit").disabled = true;
   try {

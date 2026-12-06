@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=54" />
+  <link rel="stylesheet" href="styles.css?v=55" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -448,9 +448,10 @@
         <button type="button" id="tr-close" class="trade-close" aria-label="Close transfer">×</button>
       </div>
       <div id="tr-form">
-        <p class="muted small" id="tr-back-note">Moving SOL back from Robinhood is done in the Robinhood app.</p>
+        <p class="muted small" id="tr-back-note">Moving funds back from Robinhood is done in the Robinhood app.</p>
         <div id="tr-none">
-          <p class="small wd-msg" id="tr-none-msg">Add your Robinhood SOL deposit address in Security &gt; Allow list &gt; Robinhood MCP.</p>
+          <p class="small wd-msg" id="tr-none-msg">Add your Robinhood MCP account (••6892) deposit address, copied from Receive in the Robinhood app.</p>
+          <p class="sub rh-own-note" id="tr-own-note">Only use a deposit address from your own Robinhood MCP account (••6892). Crypto sent to any other address can't be recovered.</p>
           <p><a class="small" href="security.html#robinhood">Open Robinhood MCP</a></p>
         </div>
         <div id="tr-ready" hidden>
@@ -486,6 +487,7 @@
       <div id="tr-confirm" hidden>
         <h4 class="sn-h">Review your transfer</h4>
         <dl class="sn-review" id="tr-review-list"></dl>
+        <p class="sub rh-own-note" id="tr-review-note">Only use a deposit address from your own Robinhood MCP account (••6892). Crypto sent to any other address can't be recovered.</p>
         <p class="muted small">This only creates a request. Nothing is sent until you approve it with a 2FA code here or say yes in the Grok Bot chat. The usual $25 per send and $50 per day limits apply.</p>
         <div class="cm-actions"><button type="button" class="ghost-btn" id="tr-back">Back</button><button type="button" class="send" id="tr-submit">Request transfer</button></div>
       </div>
@@ -522,7 +524,7 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status" hidden></div>
-  <script src="qrcode-generator.js?v=54"></script>
-  <script type="module" src="dashboard.js?v=54"></script>
+  <script src="qrcode-generator.js?v=55"></script>
+  <script type="module" src="dashboard.js?v=55"></script>
 </body>
 </html>

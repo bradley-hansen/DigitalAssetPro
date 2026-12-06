@@ -19,7 +19,7 @@ import {
   TOKENS, SPL_TOKEN, SPL_TOKEN_2022, b58decode, b58encode, associatedTokenAddress, solRpc, normalizeSolAddress,
   solTokenUsd, loadProtect, rollingSendUsd, holdActive, ALLOW_HOLD_MS,
   spentToday, setStatus, saveOrder, loadAllow, fromAmount, nativeUsdPx, etDate,
-  ROBINHOOD_DEST, ROBINHOOD_TRANSFER_SYMBOLS, isInstantEntry, entryUsableMs,
+  ROBINHOOD_DEST, ROBINHOOD_TRANSFER_SYMBOLS, isInstantEntry, entryUsableMs, rhTransferProblems,
 } from "./wallet.js";
 import { approvalStatus, markApprovalUsed } from "./approval-core.js";
 
@@ -346,15 +346,8 @@ export async function planSolSend(env, cfg, o, list, opts = {}) {
   const allowed = findSolAllowed(await loadAllow(env), o.to);
   if (!allowed) problems.push({ error: "recipient_not_allowlisted", to: o.to, chain: "solana" });
   else if (now < entryUsableMs(allowed)) problems.push({ error: "recipient_pending", usableAt: new Date(entryUsableMs(allowed)).toISOString(), label: allowed.label });
-  // A Robinhood (instant) address has no hold but is Transfer-only and SOL-only. Re-checked at every plan, including at execution.
-  if (allowed && isInstantEntry(allowed)) {
-    if (o.purpose !== "transfer_to_robinhood") problems.push({ error: "robinhood_entry_transfer_only", to: o.to });
-    else if (!ROBINHOOD_TRANSFER_SYMBOLS.includes(asset.symbol)) problems.push({ error: "robinhood_unsupported_asset", symbol: asset.symbol, allowed: ROBINHOOD_TRANSFER_SYMBOLS.slice() });
-  }
-  if (o.purpose === "transfer_to_robinhood") {
-    if (!ROBINHOOD_TRANSFER_SYMBOLS.includes(asset.symbol)) problems.push({ error: "robinhood_unsupported_asset", symbol: asset.symbol, allowed: ROBINHOOD_TRANSFER_SYMBOLS.slice() });
-    if (!allowed || allowed.destination !== ROBINHOOD_DEST) problems.push({ error: "not_robinhood_destination", to: o.to });
-  }
+  // Transfer-only / supported-coin / execution-chain guards. Re-checked at every plan, including at execution.
+  problems.push(...rhTransferProblems(o, allowed));
 
   // One getMultipleAccounts: wallet, recipient, and (tokens) the mint plus both programs' ATAs for sender and recipient.
   const keys = [wallet, o.to];

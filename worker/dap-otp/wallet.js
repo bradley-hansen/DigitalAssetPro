@@ -856,8 +856,20 @@ export const PROTECT_DELAYS = [6, 12, 24, 48];
 export const PROTECT_DEFAULT = { thresholdUsd: 5000, delayHours: 24 };
 export const ROBINHOOD_DEST = "robinhood";
 export const ROBINHOOD_MCP_LABEL = "Robinhood MCP (••6892)";
+// Chains the Allow list (and the Robinhood MCP section) accept. Same set as a normal Allow-list add.
+export const ALLOW_CHAINS = ["bsc", "eth", "base", "solana"];
 // Coins the Transfer-to-Robinhood shortcut may send. Keep data-driven so listed coins can be added later.
-export const ROBINHOOD_TRANSFER_SYMBOLS = ["SOL"];
+// EVM natives are listed so Transfer can show a matching address, but execution stays off (see ROBINHOOD_EXEC_CHAINS).
+export const ROBINHOOD_TRANSFER_ASSETS = [
+  { symbol: "SOL", chain: "solana" },
+  { symbol: "ETH", chain: "eth" },
+  { symbol: "BNB", chain: "bsc" },
+  { symbol: "ETH", chain: "base" },
+];
+export const ROBINHOOD_TRANSFER_SYMBOLS = [...new Set(ROBINHOOD_TRANSFER_ASSETS.map((a) => a.symbol))];
+export const ROBINHOOD_EXEC_CHAINS = ["solana"];           // EVM send execution stays disabled (send_execution_not_enabled)
+export const robinhoodSupports = (symbol, chain) => ROBINHOOD_TRANSFER_ASSETS.some((a) => a.symbol === String(symbol || "").toUpperCase() && a.chain === chain);
+export const robinhoodExecOk = (chain) => ROBINHOOD_EXEC_CHAINS.includes(chain);
 const MAX_ALLOW = 25;
 // A Robinhood MCP deposit address that was ADDED through /wallet/security/robinhood/add (owner TOTP + SMS code + emailed code) is `instant`:
 // no 48h hold, and usable only by purpose "transfer_to_robinhood". Nothing else can set `instant`: not allow/add, not allow/edit.
@@ -865,6 +877,20 @@ export const isInstantEntry = (e) => !!(e && e.instant === true && e.destination
 export const entryHoldMs = (e) => (isInstantEntry(e) ? 0 : ALLOW_HOLD_MS);
 export const entryUsableMs = (e) => Date.parse(e.addedAt) + entryHoldMs(e);
 function destField(e) { return e && e.destination === ROBINHOOD_DEST ? ROBINHOOD_DEST : null; }
+// Shared Transfer-to-Robinhood guards (plan + execution). Never enables an EVM send.
+export function rhTransferProblems(o, allowed) {
+  const problems = [];
+  if (allowed && isInstantEntry(allowed)) {
+    if (o.purpose !== "transfer_to_robinhood") problems.push({ error: "robinhood_entry_transfer_only", to: o.to });
+    else if (!robinhoodSupports(o.symbol, o.chain)) problems.push({ error: "robinhood_unsupported_asset", symbol: o.symbol, allowed: ROBINHOOD_TRANSFER_ASSETS.map((a) => a.symbol) });
+  }
+  if (o.purpose === "transfer_to_robinhood") {
+    if (!robinhoodSupports(o.symbol, o.chain)) problems.push({ error: "robinhood_unsupported_asset", symbol: o.symbol, allowed: ROBINHOOD_TRANSFER_ASSETS.map((a) => a.symbol) });
+    if (!allowed || destField(allowed) !== ROBINHOOD_DEST) problems.push({ error: "not_robinhood_destination", to: o.to });
+    if (!robinhoodExecOk(o.chain)) problems.push({ error: "send_execution_not_enabled", chain: o.chain });
+  }
+  return problems;
+}
 async function loadAllow(env) {
   try { const l = JSON.parse((await env.OTP_KV.get(ALLOW_KEY)) || "[]"); return Array.isArray(l) ? l : []; } catch { return []; }
 }
@@ -932,6 +958,25 @@ export function parseRecipient(raw) {
   if (/^0x0{40}$/i.test(c)) return { error: "invalid_address" };
   return { address: c };
 }
+// Per-chain recipient parse for Allow list / Robinhood MCP adds. Never treats an 0x address as Solana, or a Solana address as EVM.
+export function parseAllowAddress(chain, address, cfg) {
+  const ch = String(chain || "").toLowerCase();
+  if (ch === "solana") {
+    const rcp = parseSolRecipient(address, cfg && cfg.solAddress);
+    if (rcp.error) return { error: rcp.error === "wrong_network_address" ? "wrong_network_address_sol" : rcp.error };
+    return { chain: ch, address: rcp.address };
+  }
+  if (!SEND_CHAINS.includes(ch)) return { error: "invalid_chain", allowed: ALLOW_CHAINS.slice() };
+  const rcp = parseRecipient(address);
+  if (rcp.error) return rcp;
+  if (cfg && cfg.address && lc(rcp.address) === lc(cfg.address)) return { error: "recipient_is_wallet" };
+  const blocked = [CHAINS[ch].router, CHAINS[ch].wrapped, ...Object.values(TOKENS).map((x) => x.addrs && x.addrs[ch]).filter(Boolean)].map(lc);
+  if (blocked.includes(lc(rcp.address))) return { error: "recipient_is_contract" };
+  return { chain: ch, address: rcp.address };
+}
+function findOnChain(list, chain, address) {
+  return chain === "solana" ? findSolAllowed(list, address) : findAllowed(list, chain, address);
+}
 function validateSendOrder(b, cfg) {
   const symbol = String(b.symbol || "").trim().toUpperCase();
   const chain = String(b.chain || "").toLowerCase();
@@ -942,13 +987,20 @@ function validateSendOrder(b, cfg) {
   const rcp = parseRecipient(b.to);
   if (rcp.error) return { error: rcp.error };
   if (cfg.address && lc(rcp.address) === lc(cfg.address)) return { error: "recipient_is_wallet" };
-  const blocked = [CHAINS[chain].router, CHAINS[chain].wrapped, ...Object.values(TOKENS).map((t) => t.addrs && t.addrs[chain]).filter(Boolean)].map(lc);
+  const blocked = [CHAINS[chain].router, CHAINS[chain].wrapped, ...Object.values(TOKENS).map((x) => x.addrs && x.addrs[chain]).filter(Boolean)].map(lc);
   if (blocked.includes(lc(rcp.address))) return { error: "recipient_is_contract" };
   const amount = Number(b.amount);
   if (!Number.isFinite(amount) || amount <= 0 || amount > 1e16) return { error: "invalid_amount" };
   const note = b.note ? String(b.note).replace(/[\u0000-\u001f]/g, " ").slice(0, 280) : "";
-  return { order: { symbol, side: "send", kind: "send", amountType: "coins", amount, chain, to: rcp.address, note } };
+  const purpose = b.purpose ? String(b.purpose).trim() : "";
+  if (purpose && purpose !== "transfer_to_robinhood") return { error: "invalid_purpose" };
+  if (purpose === "transfer_to_robinhood" && !robinhoodSupports(symbol, chain)) return { error: "robinhood_unsupported_asset", symbol, allowed: ROBINHOOD_TRANSFER_ASSETS.filter((a) => a.chain === chain).map((a) => a.symbol) };
+  if (purpose === "transfer_to_robinhood" && !robinhoodExecOk(chain)) return { error: "send_execution_not_enabled", chain };
+  const order = { symbol, side: "send", kind: "send", amountType: "coins", amount, chain, to: rcp.address, note };
+  if (purpose) order.purpose = purpose;
+  return { order };
 }
+
 const erc20TransferIface = new Interface(["function transfer(address to, uint256 amount) returns (bool)"]);
 // Quote-free plan for a send: price, balances, a real eth_estimateGas, caps and reserve. Sends nothing.
 export async function planSend(env, cfg, o, list) {
@@ -959,6 +1011,7 @@ export async function planSend(env, cfg, o, list) {
   const allowed = findAllowed(await loadAllow(env), o.chain, o.to);
   if (!allowed) problems.push({ error: "recipient_not_allowlisted", to: o.to, chain: o.chain });
   else if (Date.now() < entryUsableMs(allowed)) problems.push({ error: "recipient_pending", usableAt: new Date(entryUsableMs(allowed)).toISOString(), label: allowed.label });
+  problems.push(...rhTransferProblems(o, allowed));
   const [nPx, tPx, nBal, tBal, gp] = await Promise.all([
     nativeUsd(ch.native), asset.native ? Promise.resolve(null) : tokenUsd(o.symbol),
     nativeBalance(o.chain, addr), asset.native ? Promise.resolve(0n) : erc20Balance(o.chain, asset.address, addr), gasPriceWei(o.chain),
@@ -1439,18 +1492,19 @@ export function createWallet({ json, rateLimit }) {
     if (act === "robinhood/add") {
       if (!auth.all) return json({ error: "totp_not_configured" }, 503, cors);
       const label = String(body.label || ROBINHOOD_MCP_LABEL).replace(/[\u0000-\u001f<>]/g, " ").trim().slice(0, 40) || ROBINHOOD_MCP_LABEL;
+      if (body.confirmOwnAccount !== true) return json({ error: "own_account_required" }, 400, cors);
       const cfg = await loadConfig(env);
-      const rcp = parseSolRecipient(body.address, cfg.solAddress);       // validates before any code is spent
-      if (rcp.error) return json({ error: rcp.error === "wrong_network_address" ? "wrong_network_address_sol" : rcp.error }, 400, cors);
+      const parsed = parseAllowAddress(body.chain, body.address, cfg);   // validates (and rejects the wrong network) before any code is spent
+      if (parsed.error) return json({ error: parsed.error, allowed: parsed.allowed }, 400, cors);
       const pre = await loadAllow(env);
-      if (findSolAllowed(pre, rcp.address)) return json({ error: "already_allowlisted" }, 409, cors);
+      if (findOnChain(pre, parsed.chain, parsed.address)) return json({ error: "already_allowlisted" }, 409, cors);
       if (pre.length >= MAX_ALLOW) return json({ error: "allowlist_full", max: MAX_ALLOW }, 409, cors);
       const both = await auth.all(a.payload, body);
       if (both.response) return both.response;
       const list = await loadAllow(env);                                  // re-read: the codes took a moment
-      if (findSolAllowed(list, rcp.address)) return json({ error: "already_allowlisted" }, 409, cors);
+      if (findOnChain(list, parsed.chain, parsed.address)) return json({ error: "already_allowlisted" }, 409, cors);
       const at = new Date().toISOString();
-      const entry = { id: "al_" + newId().slice(3), label, chain: "solana", address: rcp.address, addedAt: at, destination: ROBINHOOD_DEST, instant: true, factors: { totp: true, sms: true, email: true }, approvedAt: at };
+      const entry = { id: "al_" + newId().slice(3), label, chain: parsed.chain, address: parsed.address, addedAt: at, destination: ROBINHOOD_DEST, instant: true, factors: { totp: true, sms: true, email: true }, approvedAt: at, confirmOwnAccount: true };
       list.push(entry);
       await env.OTP_KV.put(ALLOW_KEY, JSON.stringify(list));
       return json({ ok: true, added: entry.id, ...(await securityState(env)), robinhood: await rhInfo(), ...(both.sess || {}) }, 200, cors);

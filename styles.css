@@ -759,9 +759,15 @@ body.cm-lock{overflow:hidden}
 /* Allow list: Robinhood flag + edit */
 .rh-section{scroll-margin-top:120px;margin-top:22px;padding-top:16px;border-top:1px solid var(--line)}
 .rh-title{margin:0 0 6px;font-size:1.02rem}
+.rh-lead{margin:10px 0 6px;font-size:.92rem;line-height:1.45;font-weight:600}
+.rh-own-note{margin:10px 0 8px;color:var(--muted);line-height:1.45}
+#rh-own-wrap{margin:0 0 12px}
 .rh-step{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:10px 0 4px}
 .rh-step .sub{margin:0}
 .al-badge{display:inline-block;font-size:.68rem;font-weight:700;border:1px solid rgba(56,189,248,.5);border-radius:6px;padding:1px 6px;margin-left:6px;color:var(--cyan);vertical-align:middle}
 .allow-list .al-actions{display:flex;gap:6px;flex:0 0 auto}
 .allow-list .btn-ghost,.allow-list .btn-danger{padding:7px 12px;font-size:.82rem}
 
+
+.al-check{display:flex;align-items:flex-start;gap:8px;margin:10px 0 0;font-size:.88rem;line-height:1.4;cursor:pointer}
+.al-check input{margin-top:3px;flex:0 0 auto}

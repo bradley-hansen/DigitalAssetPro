@@ -1,12 +1,12 @@
 // Security page: Google account (link / change / remove), account info,
 // and custom two-factor switches (SMS via Twilio + authenticator app) backed by the dap-otp Worker.
-import { watchUser, signOutUser } from "./auth.js?v=54";
+import { watchUser, signOutUser } from "./auth.js?v=55";
 import {
   googleInfo, canRemoveGoogle, methodsLabel, hasPassword, linkGoogle, finishLinkRedirect, unlinkGoogle,
   linkError, reauthWithPassword, reauthWithGoogle, normalizePhone,
   loadAvatar, prepareAvatarFile, putAvatar, deleteAvatar, paintAvatar, writeAvatarCache,
-} from "./account.js?v=54";
-import { mfaApi, requireSecondFactor, getStatus, mfaMessage, passkeySupported, addPasskey, passkeySecondFactor, passkeyError, deviceLabel, clearDeviceToken } from "./twofa.js?v=54";
+} from "./account.js?v=55";
+import { mfaApi, requireSecondFactor, getStatus, mfaMessage, passkeySupported, addPasskey, passkeySecondFactor, passkeyError, deviceLabel, clearDeviceToken } from "./twofa.js?v=55";
 
 const $ = (id) => document.getElementById(id);
 let user = null;
@@ -512,7 +512,7 @@ const WS_ERR = {
   sms_not_configured: "Text-message codes aren't set up on your account yet. Turn on text-message 2FA above first.", totp_not_configured: "Turn on the authenticator app above first. A Robinhood address needs an authenticator code, a text code and an email code.",
   email_not_configured: "Emailed codes aren't available for your account right now, so Robinhood addresses can't be added yet.", email_send_failed: "Couldn't send the email. Try again in a minute.", too_soon: "Wait a minute before asking for another code.",
   invalid_email_code: "That email code isn't right.", email_code_expired: "The email code expired or wasn't sent. Ask for a new one.",
-  all_codes_required: "Enter all three codes: authenticator, text message and email.", invalid_totp_code: "That authenticator code isn't right. Wait for the next one and try again.", invalid_sms_code: "That text-message code isn't right. Ask for a new one if it expired.",
+  own_account_required: "Confirm this is a deposit address from your Robinhood MCP account.", all_codes_required: "Enter all three codes: authenticator, text message and email.", invalid_totp_code: "That authenticator code isn't right. Wait for the next one and try again.", invalid_sms_code: "That text-message code isn't right. Ask for a new one if it expired.",
   too_many_attempts: "Too many wrong codes. Try again in a few minutes.",
   mfa_not_enabled: "Turn on two-factor authentication above first. These settings need a 2FA check.", rate_limited: "Too many changes. Try again later.", nothing_to_change: "Nothing to change.",
 };
@@ -603,7 +603,7 @@ function renderRh() {
   const note = $("rh-nosms");
   note.textContent = !rs.totpReady ? WS_ERR.totp_not_configured : (!rs.smsReady ? WS_ERR.sms_not_configured : (!rs.emailReady ? WS_ERR.email_not_configured : ""));
   note.hidden = !!ready || !ws;
-  for (const id of ["rh-sms", "rh-email", "rh-add", "rh-totp", "rh-sms-code", "rh-email-code", "rh-addr", "rh-label"]) $(id).disabled = !ready;
+  for (const id of ["rh-sms", "rh-email", "rh-add", "rh-totp", "rh-sms-code", "rh-email-code", "rh-addr", "rh-label", "rh-chain", "rh-own"]) $(id).disabled = !ready;
   if (ready) { $("rh-sms").textContent = rhSent ? "Text me a new code" : "Text me a code"; $("rh-email").textContent = rhEmailSent ? "Email me a new code" : "Email me a code"; }
 }
 function wsErr(id, m) { show(id, m); }
@@ -656,6 +656,16 @@ $("allow-add").addEventListener("click", async () => {
   } finally { busy = false; }
 });
 
+
+const RH_CHAINS = { solana: { label: "Solana", placeholder: "Solana address…" }, eth: { label: "Ethereum", placeholder: "0x…" }, bsc: { label: "BSC", placeholder: "0x…" }, base: { label: "Base", placeholder: "0x…" } };
+function rhSyncChain() {
+  const ch = $("rh-chain").value;
+  const spec = RH_CHAINS[ch] || RH_CHAINS.solana;
+  $("rh-addr").placeholder = spec.placeholder;
+  $("rh-addr-label").textContent = spec.label + " deposit address";
+}
+$("rh-chain").addEventListener("change", rhSyncChain);
+rhSyncChain();
 $("rh-label").value = RH_LABEL;
 $("rh-sms").addEventListener("click", async () => {
   if (busy) return;
@@ -684,17 +694,23 @@ $("rh-email").addEventListener("click", async () => {
 $("rh-add").addEventListener("click", async () => {
   if (busy) return;
   clear(); show("rh-error", "");
-  const label = $("rh-label").value.trim() || RH_LABEL, address = $("rh-addr").value.trim();
+  const label = $("rh-label").value.trim() || RH_LABEL, address = $("rh-addr").value.trim(), chain = $("rh-chain").value;
   const totpCode = $("rh-totp").value.trim(), smsCode = $("rh-sms-code").value.trim(), emailCode = $("rh-email-code").value.trim();
-  if (/^0x/i.test(address)) return show("rh-error", WS_ERR.wrong_network_address_sol);
-  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address)) return show("rh-error", WS_ERR.invalid_sol_address);
+  if (!$("rh-own").checked) return show("rh-error", WS_ERR.own_account_required);
+  if (chain === "solana") {
+    if (/^0x/i.test(address)) return show("rh-error", WS_ERR.wrong_network_address_sol);
+    if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address)) return show("rh-error", WS_ERR.invalid_sol_address);
+  } else {
+    if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address) && !/^0x/i.test(address)) return show("rh-error", WS_ERR.wrong_network_address);
+    if (!/^0x[0-9a-fA-F]{40}$/.test(address)) return show("rh-error", WS_ERR.invalid_address);
+  }
   if (!totpCode || !smsCode || !emailCode) return show("rh-error", WS_ERR.all_codes_required);
   busy = true;
   try {
-    const r = await mfaApi(user, "/wallet/security/robinhood/add", { label, address, totpCode, smsCode, emailCode });
-    if (!r.ok) { const e = r.data && r.data.error; return show("rh-error", wsMsg(e === "invalid_address" ? "invalid_sol_address" : e)); }
+    const r = await mfaApi(user, "/wallet/security/robinhood/add", { label, chain, address, totpCode, smsCode, emailCode, confirmOwnAccount: true });
+    if (!r.ok) { const e = r.data && r.data.error; return show("rh-error", wsMsg(chain === "solana" && e === "invalid_address" ? "invalid_sol_address" : e)); }
     wsApply(r.data);
-    $("rh-addr").value = ""; $("rh-totp").value = ""; $("rh-sms-code").value = ""; $("rh-email-code").value = ""; $("rh-label").value = RH_LABEL; rhSent = false; rhEmailSent = false; $("rh-sms-note").hidden = true; $("rh-email-note").hidden = true; renderRh();
+    $("rh-addr").value = ""; $("rh-totp").value = ""; $("rh-sms-code").value = ""; $("rh-email-code").value = ""; $("rh-label").value = RH_LABEL; $("rh-own").checked = false; rhSent = false; rhEmailSent = false; $("rh-sms-note").hidden = true; $("rh-email-note").hidden = true; rhSyncChain(); renderRh();
     show("sec-info", `${label} added. It's active now: use the Transfer button on the dashboard.`);
   } finally { busy = false; }
 });

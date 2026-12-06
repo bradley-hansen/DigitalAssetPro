@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=54" />
+  <link rel="stylesheet" href="styles.css?v=55" />
   <!-- Small QR code library (renders the authenticator-app QR locally, in the browser) -->
   <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
@@ -164,12 +164,17 @@
         
           <div class="rh-section" id="rh-section">
             <h3 class="rh-title">Robinhood MCP</h3>
-            <p class="sub">Your Robinhood MCP (••6892) deposit addresses, for the <b>Transfer</b> button only (Solana, SOL). Adding one needs <b>three codes</b>: your authenticator code, a text-message code, and a code we email you. Once added it works right away, with <b>no 48-hour hold</b>, but it can't be used for normal sends. Every transfer still needs your approval and the $25 and $50 limits. To change an address, remove it and add the new one.</p>
+            <p class="sub">Your Robinhood MCP (••6892) deposit addresses, for the <b>Transfer</b> button only. Add one per network (Solana, Ethereum, BSC, or Base). Adding one needs <b>three codes</b>: your authenticator code, a text-message code, and a code we email you. Once added it works right away, with <b>no 48-hour hold</b>, but it can't be used for normal sends. Every transfer still needs your approval and the $25 and $50 limits. To change an address, remove it and add the new one.</p>
             <div id="rh-nosms" class="alert info" hidden></div>
             <ul id="rh-list" class="factor-list allow-list"></ul>
             <div class="setup" id="rh-form">
-              <div class="field"><label for="rh-label">Label</label><input id="rh-label" type="text" maxlength="40" autocomplete="off" /></div>
-              <div class="field"><label for="rh-addr">Solana deposit address</label><input id="rh-addr" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Solana address…" /></div>
+              <p class="rh-lead" id="rh-lead">Add your Robinhood MCP account (••6892) deposit address, copied from Receive in the Robinhood app.</p>
+              <p class="sub rh-own-note" id="rh-own-note">Only use a deposit address from your own Robinhood MCP account (••6892). Crypto sent to any other address can't be recovered.</p>
+<div class="field"><label for="rh-label">Label</label><input id="rh-label" type="text" maxlength="40" autocomplete="off" /></div>
+              <div class="field"><label for="rh-chain">Network</label><select id="rh-chain"><option value="solana">Solana</option><option value="eth">Ethereum</option><option value="bsc">BSC</option><option value="base">Base</option></select></div>
+              <div class="field"><label for="rh-addr" id="rh-addr-label">Deposit address</label><input id="rh-addr" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Address…" /></div>
+              
+              <label class="al-check" id="rh-own-wrap"><input id="rh-own" type="checkbox" /> This is a deposit address from my Robinhood MCP account.</label>
               <div class="rh-step"><button id="rh-sms" class="btn-ghost" type="button">Text me a code</button><span id="rh-sms-note" class="sub" hidden></span></div>
               <div class="rh-step"><button id="rh-email" class="btn-ghost" type="button">Email me a code</button><span id="rh-email-note" class="sub" hidden></span></div>
               <div class="field"><label for="rh-totp">1. Authenticator app code</label><input id="rh-totp" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="6 digits" /></div>
@@ -220,6 +225,6 @@
     </main>
   </div>
 
-  <script type="module" src="security.js?v=54"></script>
+  <script type="module" src="security.js?v=55"></script>
 </body>
 </html>
