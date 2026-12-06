@@ -3,8 +3,8 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=43";
-import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi } from "./twofa.js?v=43";
+import { watchUser, signOutUser } from "./auth.js?v=44";
+import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi } from "./twofa.js?v=44";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -1488,6 +1488,7 @@ function renderWalletDetail() {
   setActBtn($("wd-sell"), routes.sell, wd.busy);
   setActBtn($("wd-swap"), routes.swap, wd.busy);
   setActBtn($("wd-send"), routes.send, wd.busy);
+  setActBtn($("wd-recv"), routes.receive, wd.busy);
   const note = $("wd-act-note"), why = actNote(routes);
   note.textContent = why; note.hidden = !why;
   wd.routes = routes;
@@ -1554,7 +1555,7 @@ function setActBtn(btn, route, busy) {
   btn.setAttribute("aria-disabled", String(btn.disabled));
 }
 function actNote(routes) {
-  const reasons = [...new Set(["buy", "sell", "swap", "send"].map((k) => routes[k]).filter((r) => r && !r.ok).map((r) => r.reason))];
+  const reasons = [...new Set(["buy", "sell", "swap", "send", "receive"].map((k) => routes[k]).filter((r) => r && !r.ok).map((r) => r.reason))];
   return [routes.info, ...reasons].filter(Boolean).join(" ");
 }
 function swapAssetList() {
@@ -1582,14 +1583,22 @@ function walletRoutes(a, chain) {
   const v = walletView || {};
   const no = (reason) => ({ ok: false, reason });
   const ready = !!(v.setup && v.setup.ready);
-  if (!ready) { const m = (v.setup && v.setup.message) || WALLET_SETUP_MSG; return { buy: no(m), sell: no(m), swap: no(m), send: no(m) }; }
   const yes = { ok: true };
+  const recvFor = (c) => {
+    if (c === "solana") return v.solAddress ? yes : no("Solana wallet not set up yet.");
+    return v.address ? yes : no("The wallet address isn't set up yet.");
+  };
+  if (!ready) {
+    const m = (v.setup && v.setup.message) || WALLET_SETUP_MSG;
+    const recvChain = a.native ? a.chain : (chain || a.tradeChain);
+    return { buy: no(m), sell: no(m), swap: no(m), send: no(m), receive: recvFor(recvChain === "solana" ? "solana" : "evm") };
+  }
   if (a.native) {
-    if (a.chain !== "bsc" && a.chain !== "eth") { const m = no(SOL_NO_ROUTE); return { buy: m, sell: m, swap: m, send: m }; }
+    if (a.chain !== "bsc" && a.chain !== "eth") { const m = no(SOL_NO_ROUTE); return { buy: m, sell: m, swap: m, send: m, receive: recvFor(a.chain) }; }
     const ci = CHAIN_INFO[a.chain];
     const partners = swapAssetList().filter((x) => !x.native && x.chain === a.chain).map((x) => x.symbol);
     const held = Number(a.qty) > 0;
-    return { buy: yes, sell: yes, swap: yes, send: held ? yes : no(`You don't hold any ${a.symbol} to send.`),
+    return { buy: yes, sell: yes, swap: yes, send: held ? yes : no(`You don't hold any ${a.symbol} to send.`), receive: recvFor(a.chain),
       info: `${a.symbol} trades as a swap with ${partners.join(" or ")} on ${ci.dex}.` };
   }
   const tc = a.tradeChain;
@@ -1602,7 +1611,7 @@ function walletRoutes(a, chain) {
   else if (!SEND_CHAIN_KEYS.includes(chain) || !net || !net.supported) send = no(`${a.symbol} can't be sent on that network from this wallet.`);
   else if (!(Number(net.qty) > 0)) send = no(`You don't hold any ${a.symbol} on ${CHAIN_INFO[chain].label}.`);
   else send = yes;
-  return { buy: trade, sell: trade, swap: trade, send };
+  return { buy: trade, sell: trade, swap: trade, send, receive: recvFor(chain || tc) };
 }
 
 /* ------------------------------ amounts, public RPC reads, address checks ------------------------------ */
@@ -2187,6 +2196,7 @@ function renderWalletRecv(v) {
     }
     if (setup) { setup.hidden = !!sol; setup.textContent = "Solana wallet not set up yet"; }
     if (copy) copy.hidden = !sol;
+    const qrBtn = $("wallet-recv-qr"); if (qrBtn) qrBtn.hidden = !sol;
     if (note) {
       note.hidden = !sol;
       if (sol) note.textContent = "Solana only. Don't send ETH, BNB, or Bitcoin here.";
@@ -2195,6 +2205,7 @@ function renderWalletRecv(v) {
     if (code) { code.hidden = false; code.textContent = shortAddr(v.address); code.title = v.address; code.dataset.full = v.address; }
     if (setup) setup.hidden = true;
     if (copy) copy.hidden = false;
+    const qrBtn = $("wallet-recv-qr"); if (qrBtn) qrBtn.hidden = !v.address;
     if (note) {
       note.hidden = false;
       note.textContent = "BNB Smart Chain and Base use the same address. Don't send Solana, TON, or Bitcoin here.";
@@ -2294,6 +2305,120 @@ async function loadTxHistory(prefix, symbol) {
   }
 }
 
+
+/* ------------------------------ receive (local QR, no third-party API) ------------------------------ */
+const RECV_NET = {
+  bsc: { name: "BNB Smart Chain", warn: "Send only BNB Smart Chain (BEP-20) assets here. Don't send Ethereum, Base, Solana, or Bitcoin to this QR." },
+  eth: { name: "Ethereum", warn: "Send only Ethereum (ERC-20) assets here. Don't send BNB Smart Chain, Base, Solana, or Bitcoin to this QR." },
+  base: { name: "Base", warn: "Send only Base assets here. Don't send Ethereum, BNB Smart Chain, Solana, or Bitcoin to this QR." },
+  solana: { name: "Solana", warn: "Send only Solana assets here. Don't send ETH, BNB, or Bitcoin to this QR." },
+  evm: { name: "BNB Smart Chain, Ethereum, and Base", warn: "This same address works on BNB Smart Chain, Ethereum, and Base. Send only those EVM assets here. Don't send Solana, TON, or Bitcoin." },
+};
+const rv = { open: false, opener: null, nets: [], chain: null, sym: null };
+function recvAddress(chain) {
+  const v = walletView || {};
+  if (chain === "solana") return v.solAddress || "";
+  return v.address || "";
+}
+function recvNetsForAsset(a) {
+  if (!a) return [];
+  if (a.native) return a.chain ? [a.chain] : [];
+  const nets = (a.networks || []).filter((n) => n.supported !== false && RECV_NET[n.chain]).map((n) => n.chain);
+  return nets.length ? nets : (a.tradeChain && RECV_NET[a.tradeChain] ? [a.tradeChain] : []);
+}
+function drawRecvQr(addr) {
+  const box = $("rv-qr");
+  box.classList.remove("err");
+  box.replaceChildren();
+  if (!addr) { box.classList.add("err"); box.textContent = "No address for this network."; return; }
+  if (typeof qrcode !== "function") { box.classList.add("err"); box.textContent = "Couldn't draw a QR code in this browser."; return; }
+  try {
+    const qr = qrcode(0, "M");
+    qr.addData(addr, "Byte"); // plain address only — no payment URI, so any wallet can scan it
+    qr.make();
+    box.innerHTML = qr.createSvgTag(6, 2);
+    const svg = box.querySelector("svg");
+    if (svg) { svg.removeAttribute("width"); svg.removeAttribute("height"); svg.setAttribute("aria-hidden", "true"); }
+  } catch (e) {
+    box.classList.add("err"); box.textContent = "Couldn't draw a QR code.";
+  }
+}
+function renderRecvSheet() {
+  const chain = rv.chain;
+  const meta = RECV_NET[chain] || { name: (chain || "").toUpperCase(), warn: "Send only assets for this network here." };
+  const addr = recvAddress(chain === "evm" ? "eth" : chain);
+  $("rv-net-name").textContent = meta.name;
+  $("rv-warn").textContent = meta.warn;
+  $("rv-warn").hidden = !meta.warn;
+  $("rv-addr").textContent = addr || "—";
+  $("rv-sub").textContent = rv.sym ? `Receive ${rv.sym} on ${meta.name}` : `Receive on ${meta.name}`;
+  $("rv-msg").hidden = true;
+  const multi = rv.nets.length > 1;
+  $("rv-net").hidden = !multi; $("rv-net-label").hidden = !multi;
+  drawRecvQr(addr);
+}
+function openReceive({ sym, chain, nets, title } = {}) {
+  const v = walletView || {};
+  rv.sym = sym || null;
+  rv.nets = (nets && nets.length ? nets : (chain ? [chain] : ["eth"])).filter((c) => RECV_NET[c]);
+  if (!rv.nets.length) rv.nets = v.address ? ["eth"] : (v.solAddress ? ["solana"] : []);
+  rv.chain = rv.nets.includes(chain) ? chain : rv.nets[0];
+  const sel = $("rv-net");
+  sel.replaceChildren();
+  for (const c of rv.nets) {
+    const o = document.createElement("option"); o.value = c; o.textContent = RECV_NET[c].name; sel.append(o);
+  }
+  sel.value = rv.chain;
+  $("rv-title").textContent = title || (sym ? "Receive " + sym : "Receive");
+  rv.opener = document.activeElement;
+  openSheet("rv");
+  rv.open = true;
+  renderRecvSheet();
+}
+function closeReceive() {
+  closeSheet("rv"); rv.open = false;
+  const o = rv.opener; if (o && o.focus) o.focus({ preventScroll: true });
+}
+function initReceive() {
+  $("rv-close").addEventListener("click", closeReceive);
+  $("rv").addEventListener("click", (e) => { if (e.target === $("rv")) closeReceive(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("rv").hidden) closeReceive(); });
+  $("rv-net").addEventListener("change", () => { rv.chain = $("rv-net").value; renderRecvSheet(); });
+  $("rv-copy").addEventListener("click", async () => {
+    const addr = recvAddress(rv.chain === "evm" ? "eth" : rv.chain);
+    const ok = addr && await copyText(addr);
+    $("rv-msg").textContent = ok ? "Address copied." : "Couldn't copy the address.";
+    $("rv-msg").hidden = false;
+    $("rv-copy").textContent = ok ? "Copied" : "Copy failed";
+    setTimeout(() => { $("rv-copy").textContent = "Copy address"; }, 1500);
+  });
+  $("wd-recv").addEventListener("click", () => {
+    if ($("wd-recv").disabled) return;
+    const a = walletAsset(wd.sym);
+    if (!a) return;
+    const nets = recvNetsForAsset(a);
+    const chain = nets.includes(wd.chain) ? wd.chain : (a.native ? a.chain : nets[0]);
+    closeWalletDetail();
+    openReceive({ sym: a.symbol, chain, nets });
+  });
+  $("cm-recv").addEventListener("click", () => {
+    if ($("cm-recv").disabled) return;
+    const a = walletAsset(cm.sym);
+    if (!a) return;
+    const nets = recvNetsForAsset(a);
+    closeChart();
+    openReceive({ sym: a.symbol, chain: a.native ? a.chain : (a.tradeChain || nets[0]), nets });
+  });
+  const home = $("wallet-recv-qr");
+  if (home) home.addEventListener("click", () => {
+    const chain = walletChain === "evm" ? "evm" : walletChain;
+    if (chain === "solana" && !(walletView && walletView.solAddress)) return;
+    if (chain !== "solana" && !(walletView && walletView.address)) return;
+    const nets = chain === "evm" ? ["evm"] : [chain];
+    openReceive({ chain: nets[0], nets });
+  });
+}
+
 function initWallet() {
   const tabs = $("acct-tabs");
   if (!tabs) return;
@@ -2357,6 +2482,7 @@ function initWallet() {
   $("wd-swap").addEventListener("click", () => { const a = walletAsset(wd.sym); if (!a || !wd.routes || !wd.routes.swap.ok) return; closeWalletDetail(); openSwap(a.symbol, "sell"); });
   $("wd-send").addEventListener("click", () => { const a = walletAsset(wd.sym); if (!a || !wd.routes || !wd.routes.send.ok) return; const ch = a.native ? a.chain : wd.chain; closeWalletDetail(); openSend(a.symbol, ch); });
   initSwapSend();
+  initReceive();
   $("wd-orders").addEventListener("click", async (e) => {
     const b = e.target.closest("button[data-wcancel]");
     if (!b) return;
@@ -3618,15 +3744,16 @@ function cmRenderActions() {
   const sym = cm.sym; let routes;
   if (cm.wallet) {
     const a = walletAsset(sym);
-    routes = a ? walletRoutes(a, a.native ? a.chain : a.tradeChain) : (() => { const n = { ok: false, reason: `${sym} isn't in the hot wallet.` }; return { buy: n, sell: n, swap: n, send: n }; })();
+    routes = a ? walletRoutes(a, a.native ? a.chain : a.tradeChain) : (() => { const n = { ok: false, reason: `${sym} isn't in the hot wallet.` }; return { buy: n, sell: n, swap: n, send: n, receive: n }; })();
   } else {
     const h = lastHoldings.get(sym);
     const swapWhy = cm.asset === "crypto" ? "Swaps run from the hot wallet on a DEX. Open this coin from the Wallet account." : "Swaps are for crypto in the Wallet account.";
     routes = { buy: { ok: true }, sell: h ? { ok: true } : { ok: false, reason: `You don't hold any ${sym} in Robinhood.` },
-      swap: { ok: false, reason: swapWhy }, send: { ok: false, reason: "Sending out of Robinhood isn't available here. Use the Wallet account to send." } };
+      swap: { ok: false, reason: swapWhy }, send: { ok: false, reason: "Sending out of Robinhood isn't available here. Use the Wallet account to send." },
+      receive: { ok: false, reason: "Receive is for the Wallet account. Robinhood deposits aren't shown as a QR here." } };
   }
   cm.routes = routes;
-  setActBtn($("cm-buy"), routes.buy); setActBtn($("cm-sell"), routes.sell); setActBtn($("cm-swap"), routes.swap); setActBtn($("cm-send"), routes.send);
+  setActBtn($("cm-buy"), routes.buy); setActBtn($("cm-sell"), routes.sell); setActBtn($("cm-swap"), routes.swap); setActBtn($("cm-send"), routes.send); setActBtn($("cm-recv"), routes.receive);
   const note = $("cm-act-note"), why = actNote(routes); note.textContent = why; note.hidden = !why;
 }
 

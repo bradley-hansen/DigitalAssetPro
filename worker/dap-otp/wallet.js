@@ -44,7 +44,7 @@ export const CHAINS = {
     // Uniswap V2 Router02 (https://docs.uniswap.org/contracts/v2/reference/smart-contracts/v2-deployments); WETH() = WETH9
     router: "0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D", wrapped: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
     txType: 2, explorer: "https://etherscan.io/tx/", gasUnits: { buy: 170000, approve: 55000, sell: 190000 } },
-  base: { id: 8453, label: "BASE", native: "ETH", rpcs: ["https://mainnet.base.org", "https://base-rpc.publicnode.com", "https://1rpc.io/base"], readOnly: true },
+  base: { id: 8453, label: "BASE", native: "ETH", rpcs: ["https://base-rpc.publicnode.com", "https://base.drpc.org", "https://mainnet.base.org", "https://1rpc.io/base"], readOnly: true },
 };
 
 // Contract addresses: official BabyDoge directory (babydoge.com/transparency) and CoinGecko detail_platforms.
@@ -238,11 +238,70 @@ async function solNativeBalance(owner) {
   return Number(lamports) / 1e9;
 }
 
-async function solTokenBalance(owner, mint, decimals) {
-  const r = await solRpc("getTokenAccountsByOwner", [owner, { mint }, { encoding: "jsonParsed", commitment: "confirmed" }]);
-  const list = (r && r.value) || [];
-  let raw = 0n;
-  let dec = decimals;
+
+// Base58 + PDA for Associated Token Accounts. Used when an RPC rejects getTokenAccountsByOwner
+// ("indexed requests require a personal token") so a wallet with no token account still reads as 0.
+const B58_ALPH = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const SPL_TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const SPL_TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+const ATA_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+export function b58decode(s) {
+  const out = [];
+  for (const c of String(s)) {
+    let v = B58_ALPH.indexOf(c);
+    if (v < 0) throw new Error("b58");
+    for (let i = 0; i < out.length; i++) { const x = out[i] * 58 + v; out[i] = x & 0xff; v = x >> 8; }
+    while (v > 0) { out.push(v & 0xff); v >>= 8; }
+  }
+  let z = 0; for (const c of String(s)) { if (c === "1") z++; else break; }
+  return new Uint8Array([...new Array(z).fill(0), ...out.reverse()]);
+}
+export function b58encode(bytes) {
+  const out = [];
+  for (const b of bytes) {
+    let v = b;
+    for (let i = 0; i < out.length; i++) { const x = out[i] * 256 + v; out[i] = x % 58; v = (x / 58) | 0; }
+    while (v > 0) { out.push(v % 58); v = (v / 58) | 0; }
+  }
+  let z = 0; for (const b of bytes) { if (b === 0) z++; else break; }
+  return "1".repeat(z) + out.reverse().map((i) => B58_ALPH[i]).join("");
+}
+const ED25519_P = (1n << 255n) - 19n;
+const ED25519_D = 0x52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3n;
+function modPow(a, e, m) { let r = 1n, b = ((a % m) + m) % m, x = e; while (x > 0n) { if (x & 1n) r = (r * b) % m; b = (b * b) % m; x >>= 1n; } return r; }
+function ed25519IsOnCurve(bytes) {
+  let y = 0n; for (let i = 0; i < 32; i++) y |= BigInt(bytes[i]) << (8n * BigInt(i));
+  const sign = (y >> 255n) & 1n;
+  y &= (1n << 255n) - 1n;
+  if (y >= ED25519_P) return false;
+  const y2 = (y * y) % ED25519_P;
+  const u = (y2 - 1n + ED25519_P) % ED25519_P;
+  const v = (ED25519_D * y2 + 1n) % ED25519_P;
+  const invV = modPow(v, ED25519_P - 2n, ED25519_P);
+  const x2 = (u * invV) % ED25519_P;
+  let x = modPow(x2, (ED25519_P + 3n) / 8n, ED25519_P);
+  if ((x * x) % ED25519_P !== x2) x = (x * modPow(2n, (ED25519_P - 1n) / 4n, ED25519_P)) % ED25519_P;
+  if ((x * x) % ED25519_P !== x2) return false;
+  if (x === 0n && sign === 1n) return false;
+  return true;
+}
+async function sha256Parts(parts) {
+  let n = 0; for (const p of parts) n += p.length;
+  const buf = new Uint8Array(n); let o = 0; for (const p of parts) { buf.set(p, o); o += p.length; }
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", buf));
+}
+export async function associatedTokenAddress(owner, mint, tokenProgram) {
+  const seeds = [b58decode(owner), b58decode(tokenProgram), b58decode(mint)];
+  const program = b58decode(ATA_PROGRAM);
+  const pdaMarker = new TextEncoder().encode("ProgramDerivedAddress");
+  for (let bump = 255; bump >= 0; bump--) {
+    const h = await sha256Parts([...seeds, Uint8Array.of(bump), program, pdaMarker]);
+    if (!ed25519IsOnCurve(h)) return b58encode(h);
+  }
+  throw new Error("ata_pda");
+}
+function sumSplAccounts(list, decimals) {
+  let raw = 0n, dec = decimals;
   for (const acc of list) {
     const ta = acc && acc.account && acc.account.data && acc.account.data.parsed && acc.account.data.parsed.info && acc.account.data.parsed.info.tokenAmount;
     if (!ta) continue;
@@ -250,6 +309,28 @@ async function solTokenBalance(owner, mint, decimals) {
     raw += BigInt(String(ta.amount || "0"));
   }
   return toUnits(raw, dec);
+}
+async function solAtaAmount(owner, mint, tokenProgram) {
+  const ata = await associatedTokenAddress(owner, mint, tokenProgram);
+  const r = await solRpc("getAccountInfo", [ata, { encoding: "jsonParsed", commitment: "confirmed" }]);
+  const val = r && r.value;
+  if (!val) return { raw: 0n, dec: null };
+  const ta = val.data && (val.data.parsed && val.data.parsed.info && val.data.parsed.info.tokenAmount);
+  if (ta) return { raw: BigInt(String(ta.amount || "0")), dec: Number.isFinite(Number(ta.decimals)) ? Number(ta.decimals) : null };
+  return { raw: 0n, dec: null };
+}
+
+async function solTokenBalance(owner, mint, decimals) {
+  // Empty token accounts are qty 0, not an error. Some public RPCs (PublicNode) refuse
+  // getTokenAccountsByOwner as an "indexed" method; fall back to getAccountInfo on the ATAs.
+  try {
+    const r = await solRpc("getTokenAccountsByOwner", [owner, { mint }, { encoding: "jsonParsed", commitment: "confirmed" }]);
+    return sumSplAccounts((r && r.value) || [], decimals);
+  } catch {
+    const parts = await Promise.all([SPL_TOKEN, SPL_TOKEN_2022].map((prog) => solAtaAmount(owner, mint, prog)));
+    const dec = parts.find((x) => x.dec != null)?.dec ?? decimals;
+    return toUnits(parts.reduce((s, x) => s + x.raw, 0n), dec);
+  }
 }
 
 async function solTokenUsd(sym) {
@@ -259,7 +340,7 @@ async function solTokenUsd(sym) {
   return memoize("px:" + sym, 30000, async () => {
     if (t.gtPool) {
       try {
-        const r = await fetch("https://api.geckoterminal.com/api/v2/networks/solana/pools/" + t.gtPool, { headers: { Accept: "application/json" } });
+        const r = await fetch("https://api.geckoterminal.com/api/v2/networks/solana/pools/" + t.gtPool, { headers: { Accept: "application/json", "User-Agent": "dap-otp-wallet/1.0" } });
         const d = r.ok ? Number((((await r.json()).data || {}).attributes || {}).base_token_price_usd) : NaN;
         if (d > 0) return d;
       } catch { /* next */ }
@@ -274,7 +355,7 @@ async function solTokenUsd(sym) {
       }
     } catch { /* next */ }
     try {
-      const r = await fetch("https://api.geckoterminal.com/api/v2/networks/solana/tokens/" + mint, { headers: { Accept: "application/json" } });
+      const r = await fetch("https://api.geckoterminal.com/api/v2/networks/solana/tokens/" + mint, { headers: { Accept: "application/json", "User-Agent": "dap-otp-wallet/1.0" } });
       const d = r.ok ? Number((((await r.json()).data || {}).attributes || {}).price_usd) : NaN;
       if (d > 0) return d;
     } catch { /* next */ }
@@ -481,6 +562,24 @@ export function snapshotGood(live, prev) {
   return snap;
 }
 
+
+// Read-only network rows (BABYDOGE on Solana/Base, a Solana mint with no token account): a failed
+// read of a balance that has never been non-zero should be qty 0, not a dashboard error. Last-good
+// still wins when we previously stored a real (including zero) or non-zero amount.
+export function quietDisplayErrors(errors, data, last) {
+  return (errors || []).filter((e) => {
+    const m = /^(solana|base):([A-Z0-9]+)$/.exec(e);
+    if (!m) return true;
+    const chain = m[1], sym = m[2];
+    const t = (data.tokens || []).find((x) => x.symbol === sym);
+    const net = t && (t.networks || []).find((n) => n.chain === chain);
+    const lg = last && last.tokens && last.tokens[sym] && last.tokens[sym].networks && last.tokens[sym].networks[chain];
+    if (lg && Number(lg.qty) > 0) return true;          // had a real balance we couldn't refresh
+    if (net && net.qty != null && Number(net.qty) > 0) return true;
+    return false;
+  });
+}
+
 /* ------------------------------ balances ------------------------------ */
 export async function walletView(env) {
   const cfg = await loadConfig(env);
@@ -549,13 +648,14 @@ export async function walletView(env) {
   }
   let data = { address: getAddress(addr), solAddress: solAddr || null, asOf: new Date().toISOString(), totalUsd: null, natives, tokens, errors };
   applyLastGood(data, last);
+  data.errors = quietDisplayErrors(errors, data, last);
   const parts = [...data.natives.map((n) => n.value), ...data.tokens.map((x) => x.value)];
   data.totalUsd = parts.every((v) => v == null) ? null : round(parts.reduce((s, v) => s + (Number(v) || 0), 0), 2);
   const snap = snapshotGood(data, last);
   if (JSON.stringify(snap.natives) !== JSON.stringify((last && last.natives) || {}) || JSON.stringify(snap.tokens) !== JSON.stringify((last && last.tokens) || {})) {
     await saveLastGood(env, addr, snap);
   }
-  if (!data.stale && !errors.length) memo.set(memKey, { at: Date.now(), v: data });
+  if (!data.stale && !data.errors.length) memo.set(memKey, { at: Date.now(), v: data });
   return { ...base, ...data };
 }
 

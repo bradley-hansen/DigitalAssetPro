@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=43" />
+  <link rel="stylesheet" href="styles.css?v=44" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -71,6 +71,7 @@
                   </select>
                 </label>
                 <button type="button" id="wallet-recv-copy">Copy</button>
+                <button type="button" id="wallet-recv-qr" class="recv-mini">Receive</button>
               </div>
               <p class="muted small" id="wallet-recv-note">BNB Smart Chain and Base use the same address. Don't send Solana, TON, or Bitcoin here.</p>
             </div>
@@ -252,6 +253,7 @@
         <button type="button" class="sell" id="cm-sell">Sell</button>
         <button type="button" class="swap" id="cm-swap">Swap</button>
         <button type="button" class="send" id="cm-send">Send</button>
+        <button type="button" class="recv" id="cm-recv">Receive</button>
       </div>
       <p class="muted small cm-act-note" id="cm-act-note" hidden></p>
       <div class="cm-pos cm-tx" id="cm-tx">
@@ -285,6 +287,7 @@
           <button type="button" class="sell" id="wd-sell">Sell</button>
           <button type="button" class="swap" id="wd-swap">Swap</button>
           <button type="button" class="send" id="wd-send">Send</button>
+          <button type="button" class="recv" id="wd-recv">Receive</button>
         </div>
         <p class="muted small cm-act-note" id="wd-act-note" hidden></p>
         <p class="small wd-msg" id="wd-msg" role="status" hidden></p>
@@ -390,7 +393,27 @@
     </div>
   </div>
 
+
+  <div class="cm-backdrop" id="rv" hidden>
+    <div class="cm-dialog" role="dialog" aria-modal="true" aria-labelledby="rv-title">
+      <div class="cm-head">
+        <div class="sym"><span class="ico" aria-hidden="true">↓</span><div><b id="rv-title">Receive</b><small id="rv-sub">Scan this address</small></div></div>
+        <button type="button" id="rv-close" class="trade-close" aria-label="Close receive">×</button>
+      </div>
+      <label class="wd-amt" for="rv-net" id="rv-net-label">Network</label>
+      <select id="rv-net" class="sw-sel"></select>
+      <p class="rv-net-name" id="rv-net-name"></p>
+      <p class="small wd-msg err" id="rv-warn"></p>
+      <div class="rv-qr" id="rv-qr" role="img" aria-label="Address QR code"></div>
+      <p class="muted small" id="rv-qr-note">This QR is drawn on this page. The address is not sent to any QR service.</p>
+      <label class="wd-amt">Address</label>
+      <p class="rv-addr" id="rv-addr"></p>
+      <div class="cm-actions"><button type="button" class="recv" id="rv-copy">Copy address</button></div>
+      <p class="small wd-msg" id="rv-msg" role="status" hidden></p>
+    </div>
+  </div>
   <div class="toast" id="toast" role="status" hidden></div>
-  <script type="module" src="dashboard.js?v=43"></script>
+  <script src="qrcode-generator.js?v=44"></script>
+  <script type="module" src="dashboard.js?v=44"></script>
 </body>
 </html>
