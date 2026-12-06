@@ -18,6 +18,7 @@
 // A failed webhook does not fail the approval (best effort, waitUntil).
 // Execution re-checks everything server-side: wallet execute (confirm:"approved_on_website") re-plans with $25/trade, $50/day, gas reserve,
 // allowlist + 48h hold and the transfer-protection hold; verify for Robinhood orders re-checks buying power.
+// Solana sends (chain "solana", SOL / USDAILY) are executable; EVM sends stay request-only (send_execution_not_enabled).
 import { approvalStatus, orderHash, markApprovalUsed, APPROVAL_TTL_MS } from "./approval-core.js";
 import { loadList as loadRh, saveList as saveRh, buyingPowerFromSnap, maxBuyUsd, postSignedWebhook } from "./orders.js";
 import { loadList as loadWal, saveList as saveWal, planTrade, planSend, loadConfig, holdActive } from "./wallet.js";
@@ -130,7 +131,7 @@ export function createApprovals({ json, rateLimit }) {
         const st = await approvalStatus(venue, o, now);
         if (!st.valid) { if (st.reason === "changed") blocked.push({ venue, id: o.id, reason: "approval_changed" }); continue; }
         const row = { ...summary(venue, o), hash: o.approval.hash, approvedAt: o.approval.approvedAt, expiresAt: o.approval.expiresAt, method: "2fa", executable: true };
-        if (venue === "wallet" && o.side === "send") { blocked.push({ ...row, executable: false, reason: "send_execution_not_enabled" }); continue; }
+        if (venue === "wallet" && o.side === "send" && o.chain !== "solana") { blocked.push({ ...row, executable: false, reason: "send_execution_not_enabled" }); continue; }
         if (venue === "wallet" && holdActive(o, now)) { blocked.push({ ...row, executable: false, reason: "transfer_hold_active", until: o.hold.until }); continue; }
         items.push(row);
       }
@@ -146,7 +147,7 @@ export function createApprovals({ json, rateLimit }) {
     const out = { venue, id, valid: st.valid, reason: st.valid ? null : st.reason, order: summary(venue, o), hash: o.approval ? o.approval.hash : null, expiresAt: o.approval ? o.approval.expiresAt : null };
     if (!st.valid) return json({ ...out, ok: false }, 200, cors);
     const pc = await precheck(env, venue, o);
-    if (venue === "wallet" && o.side === "send") return json({ ...out, ok: false, error: "send_execution_not_enabled" }, 200, cors);
+    if (venue === "wallet" && o.side === "send" && o.chain !== "solana") return json({ ...out, ok: false, error: "send_execution_not_enabled" }, 200, cors);
     return json({ ...out, ok: !pc.error, ...(pc.error ? pc : {}) }, 200, cors);
   }
 

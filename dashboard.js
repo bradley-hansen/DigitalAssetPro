@@ -3,10 +3,10 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=51";
-import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi } from "./twofa.js?v=51";
-import { initCoinbase } from "./coinbase-pay.js?v=51";
-import { loadAvatar } from "./account.js?v=51";
+import { watchUser, signOutUser } from "./auth.js?v=52";
+import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi } from "./twofa.js?v=52";
+import { initCoinbase } from "./coinbase-pay.js?v=52";
+import { loadAvatar } from "./account.js?v=52";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -1714,7 +1714,21 @@ const WALLET_ERR = {
   wrong_network_address: "That's not an EVM address (for example a Solana address).", bad_checksum: "The address checksum doesn't match.", invalid_address: "That isn't a valid address.",
   recipient_is_wallet: "That's this wallet's own address.", recipient_is_contract: "That's a token or router contract, not a wallet.", gas_estimate_failed: "Couldn't estimate the network fee, so the transfer may fail.",
   invalid_chain: "That network isn't supported for sending.", invalid_symbol: "That asset can't be sent here.", insufficient_native: "Not enough gas coin (amount + network fee + gas reserve).",
+  sol_send_not_set_up: "Solana sends aren't switched on yet.", recipient_off_curve: "That address is a program account, not a wallet.", recipient_not_wallet: "That address is a program or token account, not a wallet.",
+  insufficient_sol_reserve: "Not enough SOL: 0.005 SOL must stay in the wallet after the network fee (and any token-account rent).", below_rent_minimum: "A brand-new Solana address needs at least about 0.00089 SOL.",
+  too_many_decimals: "Too many decimal places for this coin.", recipient_token_account_invalid: "The recipient's token account looks wrong. Double-check the address.", recipient_token_account_frozen: "The recipient's token account is frozen.",
+  sol_accounts_unavailable: "Couldn't read Solana right now. Try again.",
 };
+function solProblemText(p) {
+  if (!p) return "";
+  if (p.error === "recipient_pending" && p.usableAt) return `Pending, usable in ${fmtLeft(Date.parse(p.usableAt) - nowMs())}: ${p.label || "this address"} was added less than 48 hours ago.`;
+  if (p.error === "insufficient_sol_reserve" && p.need != null) return `Not enough SOL: this needs ${p.need} SOL (${p.note}) and the wallet has ${p.have} SOL.`;
+  if (p.error === "insufficient_token" && p.have != null) return `You only have ${fmtCoins(p.have)} ${p.symbol || ""} on Solana.`;
+  if (p.error === "exceeds_trade_cap" && p.max) return `Over the ${money(p.max)} per-transaction limit.`;
+  if (p.error === "exceeds_daily_cap" && p.remainingTodayUsd != null) return `Over today's limit: ${money(p.remainingTodayUsd)} left.`;
+  if (p.error === "wrong_network_address") return "That's an 0x (EVM) address. Solana needs a Solana address.";
+  return WALLET_ERR[p.error] || `Can't send (${p.error}).`;
+}
 async function submitWalletOrder(side) {
   const a = walletAsset(wd.sym);
   if (!a || wd.busy) return;
@@ -1753,8 +1767,19 @@ const CHAIN_INFO = {
     rpcs: ["https://ethereum-rpc.publicnode.com", "https://1rpc.io/eth", "https://cloudflare-eth.com", "https://eth.drpc.org"] },
   base: { label: "Base", native: "ETH", dex: null, wrapped: null, reserveKey: "ETH", explorer: "https://basescan.org/tx/",
     rpcs: ["https://mainnet.base.org", "https://base-rpc.publicnode.com", "https://1rpc.io/base"] },
+  // Solana sends are signed by the Worker (fees/rent come from POST /wallet/sol-quote); there is no Solana trade route.
+  solana: { label: "Solana", native: "SOL", dex: null, wrapped: null, reserveKey: "SOL", explorer: "https://solscan.io/tx/", rpcs: [] },
 };
-const SOL_NO_ROUTE = "Solana trading and sending aren't available yet: the Solana wallet is read-only.";
+const SOL_NO_ROUTE = "Solana trading isn't available: there's no Solana swap route.";
+const SOL_RESERVE = 0.005;      // SOL the server always keeps for fees (enforced server-side too)
+function solSendRoute(sym, qty) {
+  const v = walletView || {}, ss = v.solSend || {};
+  if (!v.solAddress) return { ok: false, reason: "Solana wallet not set up yet." };
+  if (!ss.ready) return { ok: false, reason: ss.message || "Solana sends aren't switched on yet." };
+  if (!(Number(qty) > 0)) return { ok: false, reason: `You don't hold any ${sym} on Solana.` };
+  if (sym === "SOL" && Number(qty) <= SOL_RESERVE) return { ok: false, reason: `Your SOL is the ${SOL_RESERVE} SOL kept for network fees.` };
+  return { ok: true };
+}
 const SEND_CHAIN_KEYS = ["bsc", "eth", "base"];
 
 function setActBtn(btn, route, busy) {
@@ -1786,6 +1811,13 @@ function sendAssetList() {
     if (!SEND_CHAIN_KEYS.includes(net.chain) || !net.supported || !net.address || !(Number(net.qty) > 0)) continue;
     out.push({ symbol: t.symbol, chain: net.chain, native: false, address: net.address, decimals: t.decimals, qty: net.qty, priceUsd: t.priceUsd });
   }
+  if (v.solAddress && v.solSend && v.solSend.ready) {
+    for (const n of v.natives || []) if (n.chain === "solana" && Number(n.qty) > SOL_RESERVE) out.push({ symbol: n.symbol, chain: "solana", native: true, address: null, decimals: 9, qty: n.qty, priceUsd: n.priceUsd });
+    for (const t of v.tokens || []) for (const net of t.networks || []) {
+      if (net.chain !== "solana" || t.tradeChain !== "solana" || !net.address || !(Number(net.qty) > 0)) continue;
+      out.push({ symbol: t.symbol, chain: "solana", native: false, address: net.address, decimals: t.decimals, qty: net.qty, priceUsd: t.priceUsd });
+    }
+  }
   return out;
 }
 function walletRoutes(a, chain) {
@@ -1797,10 +1829,12 @@ function walletRoutes(a, chain) {
     if (c === "solana") return v.solAddress ? yes : no("Solana wallet not set up yet.");
     return v.address ? yes : no("The wallet address isn't set up yet.");
   };
+  if (a.native && a.chain === "solana") { const m = no(SOL_NO_ROUTE); return { buy: m, sell: m, swap: m, send: solSendRoute(a.symbol, a.qty), receive: recvFor("solana") }; }
   if (!ready) {
     const m = (v.setup && v.setup.message) || WALLET_SETUP_MSG;
     const recvChain = a.native ? a.chain : (chain || a.tradeChain);
-    return { buy: no(m), sell: no(m), swap: no(m), send: no(m), receive: recvFor(recvChain === "solana" ? "solana" : "evm") };
+    const solNet = !a.native && recvChain === "solana" ? (a.networks || []).find((n) => n.chain === "solana") : null;
+    return { buy: no(m), sell: no(m), swap: no(m), send: solNet && a.tradeChain === "solana" ? solSendRoute(a.symbol, solNet.qty) : no(m), receive: recvFor(recvChain === "solana" ? "solana" : "evm") };
   }
   if (a.native) {
     if (a.chain !== "bsc" && a.chain !== "eth") { const m = no(SOL_NO_ROUTE); return { buy: m, sell: m, swap: m, send: m, receive: recvFor(a.chain) }; }
@@ -1813,10 +1847,10 @@ function walletRoutes(a, chain) {
   const tc = a.tradeChain;
   const trade = tc === "bsc" || tc === "eth"
     ? (chain === tc || !chain ? yes : no(`No trade route on ${CHAIN_INFO[chain] ? CHAIN_INFO[chain].label : chain}: ${a.symbol} trades on ${CHAIN_INFO[tc].label}.`))
-    : no(`No trade route: ${a.symbol} is on Solana, and the Solana wallet is read-only.`);
+    : no(`No trade route: ${a.symbol} is on Solana, and there's no Solana swap route.`);
   let send;
   const net = (a.networks || []).find((n) => n.chain === chain);
-  if (chain === "solana") send = no(SOL_NO_ROUTE);
+  if (chain === "solana") send = tc === "solana" && net ? solSendRoute(a.symbol, net.qty) : no(`${a.symbol} can't be sent on Solana from this wallet.`);
   else if (!SEND_CHAIN_KEYS.includes(chain) || !net || !net.supported) send = no(`${a.symbol} can't be sent on that network from this wallet.`);
   else if (!(Number(net.qty) > 0)) send = no(`You don't hold any ${a.symbol} on ${CHAIN_INFO[chain].label}.`);
   else send = yes;
@@ -1912,6 +1946,17 @@ function checkEvmRecipient(raw, chain) {
   if (mixed && cs !== a) return { error: "The address checksum doesn't match. Check it for typos." };
   return { address: cs };
 }
+// Solana recipient: base58 public key (32 bytes), never an 0x address. The server re-checks on-curve, programs and the mint.
+const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+function b58len(s) { const out = []; for (const c of s) { let v = B58.indexOf(c); if (v < 0) return -1; for (let i = 0; i < out.length; i++) { const x = out[i] * 58 + v; out[i] = x & 0xff; v = x >> 8; } while (v > 0) { out.push(v & 0xff); v >>= 8; } } let z = 0; for (const c of s) { if (c === "1") z++; else break; } return out.length + z; }
+function checkSolRecipient(raw) {
+  const a = String(raw || "").trim();
+  if (!a) return {};
+  if (/^0x[0-9a-fA-F]{40}$/.test(a)) return { error: "That's an 0x (EVM) address. Solana needs a Solana address." };
+  if (/^(bc1|tb1)/i.test(a)) return { error: "That looks like a Bitcoin address. Solana needs a Solana address." };
+  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(a) || b58len(a) !== 32) return { error: "That isn't a valid Solana address." };
+  return { address: a };
+}
 const fmtLeft = (ms) => {
   const m = Math.max(0, Math.ceil(ms / 60000)); const h = Math.floor(m / 60);
   return h >= 1 ? `${h}h ${m % 60}m` : `${m % 60}m`;
@@ -1924,6 +1969,7 @@ function allowEntries(chain) {
 }
 
 const feeUsd = (n) => (Number(n) < 0.01 ? "$" + Number(n).toFixed(4) : money(Number(n)));
+const usdSmall = (n) => (Number(n) > 0 && Number(n) < 1 ? "$" + Number(n).toFixed(4).replace(/0+$/, "").replace(/\.$/, "") : money(Number(n)));
 
 /* ------------------------------ order list (buy / sell / swap / send) ------------------------------ */
 function orderTitle(o) {
@@ -1956,8 +2002,15 @@ function fillOrderList(ul, orders) {
     if (held) bits.push(`over your ${money(o.hold.thresholdUsd)} daily threshold; can't be approved until ${formatEt(o.hold.until).replace(/^Updated /, "")}`);
     const swap = (o.txs || []).find((t) => t.kind === "swap");
     if (swap) bits.push("tx " + shortAddr(swap.hash));
-    if (o.message) bits.push(o.message);
-    li.append(main, right, el("div", "o-meta", bits.join(" · ")));
+    const sent = (o.txs || []).find((t) => t.kind === "send" && t.hash);
+    if (o.message && !(sent && o.status === "confirmed")) bits.push(o.message);
+    const meta = el("div", "o-meta", bits.join(" · "));
+    if (sent) {
+      const a = document.createElement("a"); a.href = sent.explorer || ((CHAIN_INFO[o.chain] || {}).explorer || "") + sent.hash; a.target = "_blank"; a.rel = "noopener";
+      a.className = "addr-text"; a.textContent = `Signature ${shortAddr(sent.hash)} · Solscan ↗`;
+      meta.append(document.createTextNode(bits.length ? " · " : ""), a);
+    }
+    li.append(main, right, meta);
     ul.append(li);
   }
 }
@@ -2173,7 +2226,19 @@ function snCheck() {
   const r = { a };
   if (!a) return { ...r, addrErr: "Nothing to send on this network." };
   const toRaw = $("sn-to").value.trim();
-  if (toRaw) {
+  if (toRaw && a.chain === "solana") {
+    const c = checkSolRecipient(toRaw);
+    if (c.error) r.addrErr = c.error;
+    else if (c.address === v.solAddress) r.addrErr = "That's this wallet's own address.";
+    else if (((v.tokens || []).some((t) => (t.networks || []).some((n) => n.chain === "solana" && n.address === c.address)))) r.addrErr = "That's a token mint, not a wallet. Sending there would lose the funds.";
+    else {
+      r.to = c.address;
+      const ent = allowEntries("solana").find((e) => e.address === c.address);      // base58 is case-sensitive: exact match
+      if (!ent) r.addrErr = "not_allowlisted";
+      else if (ent.left > 0) { r.addrErr = "pending"; r.left = ent.left; r.entry = ent; }
+      else r.entry = ent;
+    }
+  } else if (toRaw) {
     const c = checkEvmRecipient(toRaw, a.chain);
     if (c.error) r.addrErr = c.error;
     else if (lcs(c.address) === lcs(v.address)) r.addrErr = "That's this wallet's own address.";
@@ -2193,14 +2258,15 @@ function snCheck() {
     else {
       r.base = base; r.raw = raw;
       const bal = parseUnitsStr(String(Number(a.qty).toFixed(Math.min(a.decimals, 18))), a.decimals) || 0n;
-      const nat = CHAIN_INFO[a.chain].native, reserveN = Number((caps.gasReserve || {})[nat]) || 0;
-      const keep = parseUnitsStr(reserveN.toFixed(8), 18) || 0n;
-      if (a.native && base > bal - keep) r.amtErr = `Keep ${reserveN} ${nat} for gas. Max is ${bal > keep ? formatUnitsStr(bal - keep, 18, 6) : "0"} ${nat} before the network fee.`;
+      const nat = CHAIN_INFO[a.chain].native, reserveN = a.chain === "solana" ? SOL_RESERVE : (Number((caps.gasReserve || {})[nat]) || 0);
+      const nd = a.chain === "solana" ? 9 : 18;
+      const keep = parseUnitsStr(reserveN.toFixed(8), nd) || 0n;
+      if (a.native && base > bal - keep) r.amtErr = `Keep ${reserveN} ${nat} for ${a.chain === "solana" ? "network fees" : "gas"}. Max is ${bal > keep ? formatUnitsStr(bal - keep, nd, 6) : "0"} ${nat} before the network fee.`;
       else if (!a.native && base > bal) r.amtErr = `You only have ${fmtCoins(a.qty)} ${a.symbol} on ${CHAIN_INFO[a.chain].label}.`;
       else {
         r.usd = Number(raw) * Number(a.priceUsd);
         if (!(r.usd > 0)) r.amtErr = "No price for that asset right now. Try again.";
-        else if (r.usd < 1) r.amtErr = `Minimum is $1 (this is about ${money(r.usd)}).`;
+        else if (r.usd < 1 && a.chain !== "solana") r.amtErr = `Minimum is $1 (this is about ${money(r.usd)}).`;
         else if (r.usd > Number(caps.maxTradeUsd || 25) + 0.005) r.amtErr = `Over the ${money(caps.maxTradeUsd || 25)} per-transaction limit (this is about ${money(r.usd)}).`;
         else if (caps.remainingTodayUsd != null && r.usd > Number(caps.remainingTodayUsd) + 0.005) r.amtErr = `Over today's limit: ${money(caps.remainingTodayUsd)} left of ${money(caps.maxDailyUsd || 50)}.`;
       }
@@ -2225,15 +2291,18 @@ function snRender() {
   if (m === "pending") m = `Pending, usable in ${fmtLeft(c.left)}: ${c.entry.label} was added less than 48 hours ago.`;
   toMsg.textContent = m; toMsg.hidden = !m;
   if (a) {
-    const nat = CHAIN_INFO[a.chain].native, reserveN = Number((caps.gasReserve || {})[nat]) || 0;
+    const nat = CHAIN_INFO[a.chain].native, reserveN = a.chain === "solana" ? SOL_RESERVE : (Number((caps.gasReserve || {})[nat]) || 0);
     $("sn-bal").textContent = `Balance: ${fmtCoins(a.qty)} ${a.symbol} on ${CHAIN_INFO[a.chain].label}`;
     $("sn-reserve").textContent = `${reserveN} ${nat}`;
     $("sn-sub").textContent = `From your hot wallet · ${CHAIN_INFO[a.chain].label}`;
+    $("sn-to").placeholder = a.chain === "solana" ? "Solana address…" : "0x…";
   }
-  $("sn-usd").textContent = c.usd ? `≈ ${money(c.usd)}` : "—";
+  $("sn-usd").textContent = c.usd ? `≈ ${usdSmall(c.usd)}` : "—";
   $("sn-caps").textContent = `${money(caps.maxTradeUsd || 25)} per tx · ${money(caps.remainingTodayUsd ?? caps.maxDailyUsd ?? 50)} left today`;
   const g = sn.gas && sn.gas.key === snGasKey(c) ? sn.gas : null;
   $("sn-gas").textContent = g ? (g.error ? "Unavailable" : `${g.nativeText} ${CHAIN_INFO[a.chain].native}${g.usd != null ? ` (~${feeUsd(g.usd)})` : ""}`) : (c.to && c.base && !c.amtErr && !c.addrErr ? "Estimating…" : "—");
+  const rentRow = $("sn-rent-row");
+  if (rentRow) { const has = !!(g && !g.error && g.rent > 0); rentRow.hidden = !has; if (has) $("sn-rent").textContent = `${g.rent} SOL (~${feeUsd(g.rentUsd)}), one time`; }
   const err = $("sn-err"); const e2 = c.amtErr || (g && g.error) || "";
   err.textContent = e2; err.hidden = !e2;
   $("sn-review").disabled = !(c.to && !c.addrErr && c.base && !c.amtErr && g && !g.error);
@@ -2244,6 +2313,21 @@ function snQueueGas(c) {
   clearTimeout(sn.timer);
   const key = snGasKey(c), mine = ++sn.seq;
   sn.timer = setTimeout(async () => {
+    if (c.a.chain === "solana") {
+      // The Worker plans the exact transaction it would sign: fee, token-account rent, reserve, allow list, caps.
+      try {
+        const r = await fetch(API + "/wallet/sol-quote", { method: "POST", headers: { ...(await authHeaders()), "Content-Type": "application/json" }, body: JSON.stringify({ symbol: c.a.symbol, to: c.to, amount: c.raw }) });
+        const d = await r.json().catch(() => ({}));
+        if (mine !== sn.seq || !sn.open) return;
+        const p = (d.problems && d.problems[0]) || (d.error ? d : null);
+        const ge = d.gasEstimate || {};
+        if (!r.ok && !d.gasEstimate) sn.gas = { key, error: WALLET_ERR[d.error] || "Couldn't get a network fee estimate. Try again." };
+        else sn.gas = { key, nativeText: String(ge.native ?? "—"), usd: ge.usd, rent: Number(ge.ataRent) || 0, rentUsd: Number(ge.ataRentUsd) || 0, usdEstimate: d.usdEstimate,
+          error: p ? solProblemText(p) : null };
+      } catch { if (mine !== sn.seq || !sn.open) return; sn.gas = { key, error: "Couldn't reach the server for a fee estimate. Try again." }; }
+      snRender();
+      return;
+    }
     try {
       const a = c.a, from = walletView.address;
       const tx = a.native ? { from, to: c.to, value: "0x" + c.base.toString(16) }
@@ -2266,7 +2350,10 @@ async function snMax() {
   const nat = CHAIN_INFO[a.chain].native, reserveN = Number((caps.gasReserve || {})[nat]) || 0;
   const bal = parseUnitsStr(String(Number(a.qty).toFixed(Math.min(a.decimals, 18))), a.decimals) || 0n;
   let max = bal;
-  if (a.native) {
+  if (a.native && a.chain === "solana") {
+    const keep = parseUnitsStr(SOL_RESERVE.toFixed(9), 9) + 20000n;          // reserve + a generous network fee
+    max = bal > keep ? bal - keep : 0n;
+  } else if (a.native) {
     let feeWei = 0n;
     try {
       const gu = await publicRpc(a.chain, "eth_estimateGas", [{ from: walletView.address, to: c.to || "0x000000000000000000000000000000000000dEaD", value: "0x1" }]);
@@ -2291,16 +2378,20 @@ function snReview() {
   const a = c.a, v = walletView || {};
   const list = $("sn-review-list"); list.replaceChildren();
   const row = (k, val, cls) => { const d = el("div"); d.append(el("dt", null, k), el("dd", cls || null, val)); list.append(d); };
+  const sol = a.chain === "solana";
   row("Asset", `${a.symbol}${a.native ? " (native)" : ""}`);
   row("Network", CHAIN_INFO[a.chain].label);
-  row("From", v.address, "addr");
+  row("From", sol ? v.solAddress : v.address, "addr");
   row("To", `${c.entry.label}\n${c.to}`, "addr");
-  row("Amount", `${c.raw} ${a.symbol} (≈ ${money(c.usd)})`);
+  row("Amount", `${c.raw} ${a.symbol}`);
+  row("USD value", `≈ ${usdSmall(c.usd)}`);
   row("Est. network fee", `${g.nativeText} ${CHAIN_INFO[a.chain].native}${g.usd != null ? ` (~${feeUsd(g.usd)})` : ""}`);
+  if (sol && g.rent > 0) row("Token account rent", `${g.rent} SOL (~${feeUsd(g.rentUsd)}), one time. The recipient has no ${a.symbol} account yet, so this send creates it.`);
+  if (sol) row("SOL kept for fees", `${SOL_RESERVE} SOL always stays in the wallet`);
   const prot = v.protect || {}; const rolling = Number(prot.rollingSendUsd || 0) + c.usd;
   if (prot.thresholdUsd != null && rolling > Number(prot.thresholdUsd)) row("Hold", `Over your ${money(prot.thresholdUsd)} daily threshold: this send will be on hold for ${prot.delayHours}h before it can be approved.`);
   row("Next", "Waits for your approval: 2FA code on the website, or yes in chat");
-  list.querySelectorAll("dd.addr").forEach((x) => { x.style.whiteSpace = "pre-wrap"; });
+  list.querySelectorAll("dd.addr").forEach((x) => { x.style.whiteSpace = "pre-wrap"; x.classList.add("addr-text"); });
   sn.step = "confirm"; snShowStep(); $("sn-msg").hidden = true;
 }
 async function snSubmit() {
@@ -2315,6 +2406,7 @@ async function snSubmit() {
       const p = (d.problems && d.problems[0]) || d;
       let t = WALLET_ERR[d.error] || `Couldn't create the request (${d.error || r.status}).`;
       if (d.error === "recipient_pending" && p.usableAt) t = `Pending, usable in ${fmtLeft(Date.parse(p.usableAt) - nowMs())}.`;
+      else if (c.a.chain === "solana") t = solProblemText(p);
       if (d.error === "exceeds_trade_cap" && (d.max || p.max)) t += ` Max ${money(d.max || p.max)}.`;
       sn.step = "form"; snShowStep(); show(t, true);
     } else {
@@ -2368,6 +2460,13 @@ async function loadWalletOrders() {
     if (!r.ok) return;
     const d = await r.json();
     walletOrders = Array.isArray(d.orders) ? d.orders : [];
+    // A Solana send that was still confirming: ask the Worker to settle it (re-checks the same signature; never re-signs).
+    const pend = walletOrders.filter((o) => o.side === "send" && o.chain === "solana" && o.status === "submitted").slice(0, 2);
+    if (pend.length && !loadWalletOrders.settling) {
+      loadWalletOrders.settling = true;
+      Promise.all(pend.map(async (o) => { try { await fetch(API + "/wallet/orders/" + encodeURIComponent(o.id) + "/check", { method: "POST", headers: await authHeaders() }); } catch { /* next load */ } }))
+        .finally(() => { setTimeout(() => { loadWalletOrders.settling = false; }, 15000); });
+    }
     renderWalletOrders();
     if (sw.open) renderSwapOrders();
     if (sn.open) renderSendOrders();
@@ -3311,6 +3410,10 @@ function apRows(venue, o) {
     rows.push(["Est. USD", o.usdEstimate != null ? "≈ " + money(Number(o.usdEstimate)) : "—"]);
     rows.push(["Network", (CHAIN_INFO[o.chain] || {}).label || (o.chain || "").toUpperCase()]);
     if (o.side === "send") rows.push(["Recipient", o.to, "addr"]);
+    if (o.side === "send" && o.chain === "solana" && o.gasEstimate) {
+      rows.push(["Est. network fee", `${o.gasEstimate.native} SOL${o.gasEstimate.usd != null ? ` (~${feeUsd(o.gasEstimate.usd)})` : ""}`]);
+      if (o.gasEstimate.ataRent > 0) rows.push(["Token account rent", `${o.gasEstimate.ataRent} SOL (~${feeUsd(o.gasEstimate.ataRentUsd)}), one time`]);
+    }
   }
   if (o.note) rows.push(["Note", o.note]);
   return rows;

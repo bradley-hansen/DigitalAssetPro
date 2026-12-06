@@ -641,7 +641,8 @@ body.cm-lock{overflow:hidden}
 .sn-review div{display:grid;grid-template-columns:96px 1fr;gap:8px;align-items:start;padding:8px 0;border-bottom:1px solid var(--line)}
 .sn-review dt{color:var(--muted);font-size:.74rem}
 .sn-review dd{margin:0;font-weight:600;font-size:.88rem;overflow-wrap:anywhere}
-.sn-review dd.addr{word-break:break-all;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.82rem;letter-spacing:0}
+.sn-review dd.addr{word-break:break-all;font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-variant-ligatures:none;font-size:.9rem;letter-spacing:.03em}
+#sn-rent-row[hidden]{display:none}
 #sn .cm-actions{margin-top:10px}
 #sn-review:disabled,#sn-submit:disabled{opacity:.38;cursor:not-allowed}
 .sn-allow{display:flex;flex-direction:column;gap:6px;margin:0 0 8px}

@@ -10,7 +10,7 @@ export function approvalFields(venue, o) {
     return { venue, id: o.id, source: o.source || null, assetClass: o.assetClass, side: o.side, symbol: o.symbol, amountType: o.amountType, amount: num(o.amount),
       orderType: o.orderType || "market", limitPrice: num(o.limitPrice), timeInForce: o.timeInForce || null };
   }
-  return { venue: "wallet", id: o.id, source: o.source || null, side: o.side, kind: o.kind || null, symbol: o.symbol, chain: o.chain || null, to: o.to ? String(o.to).toLowerCase() : null,
+  return { venue: "wallet", id: o.id, source: o.source || null, side: o.side, kind: o.kind || null, symbol: o.symbol, chain: o.chain || null, to: o.to ? (o.chain === "solana" ? String(o.to) : String(o.to).toLowerCase()) : null,   // base58 is case-sensitive
     amountType: o.amountType, amount: num(o.amount) };
 }
 export async function orderHash(venue, o) {

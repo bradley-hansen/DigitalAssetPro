@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=51" />
+  <link rel="stylesheet" href="styles.css?v=52" />
   <!-- Small QR code library (renders the authenticator-app QR locally, in the browser) -->
   <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
@@ -156,7 +156,7 @@
           <ul id="allow-list" class="factor-list allow-list"></ul>
           <div class="setup" id="allow-form">
             <div class="field"><label for="allow-label">Label</label><input id="allow-label" type="text" maxlength="40" placeholder="Ledger, Coinbase, …" autocomplete="off" /></div>
-            <div class="field"><label for="allow-chain">Network</label><select id="allow-chain"><option value="bsc">BSC</option><option value="eth">Ethereum</option><option value="base">Base</option></select></div>
+            <div class="field"><label for="allow-chain">Network</label><select id="allow-chain"><option value="bsc">BSC</option><option value="eth">Ethereum</option><option value="base">Base</option><option value="solana">Solana</option></select></div>
             <div class="field"><label for="allow-addr">Full address</label><input id="allow-addr" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="0x…" /></div>
             <div id="allow-error" class="alert error" role="alert" hidden></div>
             <div class="sec-actions"><button id="allow-add" class="btn-primary" type="button">Add to Allow list</button></div>
@@ -202,6 +202,6 @@
     </main>
   </div>
 
-  <script type="module" src="security.js?v=51"></script>
+  <script type="module" src="security.js?v=52"></script>
 </body>
 </html>

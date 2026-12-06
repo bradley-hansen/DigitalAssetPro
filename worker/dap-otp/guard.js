@@ -11,6 +11,7 @@
 //   cool       {kind: ts}                      "Run now" cooldown
 //   idem       {key: {runId, at}}              per-click idempotency keys
 //   auto       {day: runId}                    one automatic run per ET day
+//   sends      {orderId: {day, usd, state, at}} Solana sends: one claim per order ever (never re-sent), atomic $/day cap
 // Spend counts pending + spent entries; entries are released (spend freed) when the order is
 // declined / rejected / failed / canceled / canceled_by_user.
 const DAY_MS = 86400000;
@@ -34,6 +35,8 @@ export class GeminiGuard {
     for (const k of Object.keys(s.orderIdem)) if (!s.ledger.some((e) => e.orderKey === k)) delete s.orderIdem[k];
     for (const e of s.ledger) if (e.state === "pending" && !e.orderId && now - e.at > 600000) e.state = "released"; // orphaned reservation
     if (s.lock && s.lock.until <= now) s.lock = null;
+    s.sends = s.sends || {};
+    for (const k of Object.keys(s.sends)) if (now - s.sends[k].at > 45 * DAY_MS) delete s.sends[k];
     const out = this.op(s, b, now);
     await this.state.storage.put("s", s);
     return Response.json(out);
@@ -100,6 +103,26 @@ export class GeminiGuard {
         else if (SPENT.includes(st)) e.state = "spent";
         else if (RELEASED.includes(st)) e.state = "released";
         return { ok: true, tracked: true, state: e.state };
+      }
+      case "sendClaim": {
+        // Check-and-reserve in one step: a second claim for the same order (a retry or a race) always fails.
+        const key = String(b.key || "");
+        if (!key) return { ok: false, error: "bad_key" };
+        if (s.sends[key]) return { ok: false, error: "already_claimed", state: s.sends[key].state };
+        const usd = r2(Number(b.usd));
+        if (!Number.isFinite(usd) || usd <= 0) return { ok: false, error: "invalid_amount" };
+        if (usd > Number(b.perSendCap) + 0.005) return { ok: false, error: "over_per_send_cap", cap: Number(b.perSendCap) };
+        const mine = r2(Object.values(s.sends).filter((e) => e.day === b.day && e.state !== "released").reduce((a, e) => a + e.usd, 0));
+        const spent = r2(mine + Math.max(0, Number(b.otherSpent) || 0));
+        if (spent + usd > Number(b.dailyCap) + 0.005) return { ok: false, error: "over_daily_cap", remaining: Math.max(0, r2(Number(b.dailyCap) - spent)), spentToday: spent };
+        s.sends[key] = { day: b.day, usd, state: "claimed", at: now };
+        return { ok: true, spentToday: r2(spent + usd) };
+      }
+      case "sendRelease": {
+        // Frees the day-cap amount for a send that provably didn't move funds. The claim itself stays (never re-sent).
+        const e = s.sends[String(b.key || "")];
+        if (e) e.state = "released";
+        return { ok: !!e };
       }
       case "summary": {
         return { ok: true, spentToday: this.spent(s, b.day), pendingBuys: this.pendingBuys(s), locked: !!s.lock, lockRunId: s.lock ? s.lock.runId : null, entriesToday: s.ledger.filter((e) => e.day === b.day).length, autoRunId: (s.auto && s.auto[b.day]) || null };

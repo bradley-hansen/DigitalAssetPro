@@ -1,12 +1,12 @@
 // Security page: Google account (link / change / remove), account info,
 // and custom two-factor switches (SMS via Twilio + authenticator app) backed by the dap-otp Worker.
-import { watchUser, signOutUser } from "./auth.js?v=51";
+import { watchUser, signOutUser } from "./auth.js?v=52";
 import {
   googleInfo, canRemoveGoogle, methodsLabel, hasPassword, linkGoogle, finishLinkRedirect, unlinkGoogle,
   linkError, reauthWithPassword, reauthWithGoogle, normalizePhone,
   loadAvatar, prepareAvatarFile, putAvatar, deleteAvatar, paintAvatar, writeAvatarCache,
-} from "./account.js?v=51";
-import { mfaApi, requireSecondFactor, getStatus, mfaMessage, passkeySupported, addPasskey, passkeySecondFactor, passkeyError, deviceLabel, clearDeviceToken } from "./twofa.js?v=51";
+} from "./account.js?v=52";
+import { mfaApi, requireSecondFactor, getStatus, mfaMessage, passkeySupported, addPasskey, passkeySecondFactor, passkeyError, deviceLabel, clearDeviceToken } from "./twofa.js?v=52";
 
 const $ = (id) => document.getElementById(id);
 let user = null;
@@ -502,10 +502,12 @@ $("device-forget-all").addEventListener("click", async () => {
 // Server-side rules live in the dap-otp Worker (KV). This is only the editor. Changes need a fresh 2FA check (withFresh).
 let ws = null, wsTimer = 0, wsSkew = 0;
 const WS_ERR = {
-  label_required: "Give the address a label.", invalid_chain: "Pick BSC, Ethereum, or Base.", invalid_address: "That isn't a valid address (0x followed by 40 hex characters).",
+  label_required: "Give the address a label.", invalid_chain: "Pick BSC, Ethereum, Base, or Solana.", invalid_address: "That isn't a valid address (0x followed by 40 hex characters).",
   wrong_network_address: "That looks like a Solana or other non-EVM address. Use an 0x address.", bad_checksum: "The address checksum doesn't match. Check it for typos.",
   recipient_is_wallet: "That's your hot wallet's own address.", recipient_is_contract: "That's a token or router contract, not a wallet.", already_allowlisted: "That address is already on the list for this network.",
   allowlist_full: "The Allow list is full (25 addresses). Remove one first.", invalid_threshold: "Enter a threshold between $1 and $1,000,000.", invalid_delay: "Pick 6, 12, 24, or 48 hours.",
+  wrong_network_address_sol: "That's an 0x (EVM) address. Pick BSC, Ethereum, or Base for it, or paste a Solana address.", invalid_sol_address: "That isn't a valid Solana address.",
+  recipient_off_curve: "That Solana address is a program account, not a wallet.",
   mfa_not_enabled: "Turn on two-factor authentication above first. These settings need a 2FA check.", rate_limited: "Too many changes. Try again later.", nothing_to_change: "Nothing to change.",
 };
 const wsMsg = (e) => WS_ERR[e] || mfaMessage(e) || `Something went wrong (${e || "error"}).`;
@@ -535,7 +537,8 @@ function setWsTab(which) {
 }
 $("tab-allow").addEventListener("click", () => setWsTab("allow"));
 $("tab-protect").addEventListener("click", () => setWsTab("protect"));
-const CHAIN_NAME = { bsc: "BSC", eth: "Ethereum", base: "Base" };
+const CHAIN_NAME = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana" };
+$("allow-chain").addEventListener("change", () => { $("allow-addr").placeholder = $("allow-chain").value === "solana" ? "Solana address…" : "0x…"; });
 function renderAllow() {
   if (!ws) return;
   const ul = $("allow-list"); ul.replaceChildren();
@@ -572,13 +575,18 @@ $("allow-add").addEventListener("click", async () => {
   clear(); wsErr("allow-error", "");
   const label = $("allow-label").value.trim(), chain = $("allow-chain").value, address = $("allow-addr").value.trim();
   if (!label) return wsErr("allow-error", WS_ERR.label_required);
-  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address) && !/^0x/i.test(address)) return wsErr("allow-error", WS_ERR.wrong_network_address);
-  if (!/^0x[0-9a-fA-F]{40}$/.test(address)) return wsErr("allow-error", WS_ERR.invalid_address);
+  if (chain === "solana") {
+    if (/^0x/i.test(address)) return wsErr("allow-error", WS_ERR.wrong_network_address_sol);
+    if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address)) return wsErr("allow-error", WS_ERR.invalid_sol_address);
+  } else {
+    if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address) && !/^0x/i.test(address)) return wsErr("allow-error", WS_ERR.wrong_network_address);
+    if (!/^0x[0-9a-fA-F]{40}$/.test(address)) return wsErr("allow-error", WS_ERR.invalid_address);
+  }
   busy = true;
   try {
     const r = await withFresh("/wallet/security/allow/add", { label, chain, address });
     if (!r) return;
-    if (!r.ok) return wsErr("allow-error", wsMsg(r.data && r.data.error));
+    if (!r.ok) { const e = r.data && r.data.error; return wsErr("allow-error", wsMsg(chain === "solana" && e === "invalid_address" ? "invalid_sol_address" : e)); }
     wsApply(r.data);
     $("allow-label").value = ""; $("allow-addr").value = "";
     show("sec-info", `${label} added. It can receive sends after the 48-hour hold.`);

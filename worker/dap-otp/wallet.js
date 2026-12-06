@@ -16,14 +16,19 @@
 //   POST /wallet/watchlist          {symbol, starred} or {symbols:[...]} — owner session, no extra 2FA
 //   GET  /wallet/orders             recent wallet orders
 //   POST /wallet/orders             {symbol: BABYDOGE|SHIB|PEPE, side: buy|sell, amountType: dollars|coins, amount, kind?: "swap"}
-//                                   Send REQUEST (never executed by this Worker yet): {symbol: BNB|ETH|BABYDOGE|SHIB|PEPE, side: "send", chain: bsc|eth|base,
-//                                   to: 0x…, amountType: "coins", amount}. execute() answers 501 send_execution_not_enabled; assertAllowed has no transfer shape.
+//                                   Send REQUEST: {symbol: BNB|ETH|BABYDOGE|SHIB|PEPE, side: "send", chain: bsc|eth|base, to: 0x…, amountType: "coins", amount}.
+//                                   EVM sends stay request-only: execute() answers 501 send_execution_not_enabled; assertAllowed has no transfer shape.
+//                                   Solana sends {symbol: SOL|USDAILY, side: "send", chain: "solana", to: base58, amount} ARE executable, with every
+//                                   guard re-checked at execution (see solsend.js; key = SOLANA_WALLET_PK or SOL_WALLET_PK secret).
+//   GET  /wallet/sol-key-check      (also /bot/…) {secretName, present, parsed, derivedAddress, matchesConfig, canSign}; never the key
+//   POST /wallet/sol-quote          {symbol, to, amount} review numbers for a Solana send (fee, token-account rent, USD). Creates nothing.
+//   POST /wallet/orders/:id/check   settle a submitted Solana send (re-broadcasts the same signed tx; never re-signs)
 //   POST /wallet/orders/:id/cancel  only while awaiting_approval
 // Bot (Bearer DAP_SYNC_TOKEN):
 //   GET  /bot/wallet                same as GET /wallet
 //   POST /bot/wallet/config         {address?, solAddress?, maxTradeUsd?, maxDailyUsd?, slippagePct?, gasReserveBnb?, gasReserveEth?, costBasisUsd?}
 //                                   solAddress is a Solana base58 pubkey (read-only balances). Never an 0x EVM address.
-//                                   Do not put a Solana secret here; a future HOT_WALLET_SOL_PK secret follows the EVM pattern.
+//                                   Never put a Solana secret here; the signing key is only the Cloudflare secret SOLANA_WALLET_PK (or SOL_WALLET_PK).
 //   GET  /bot/wallet/orders?status=
 //   POST /bot/wallet/orders         same body as the dashboard (source "bot", no webhook)
 //   GET  /bot/wallet/precheck?orderId=   fresh quote + cap/balance/gas checks, sends nothing
@@ -33,6 +38,7 @@
 import { Transaction, Interface, getAddress, computeAddress, SigningKey, secp256k1 } from "./ethers-lite.js";
 import { postSignedWebhook } from "./orders.js";
 import { approvalStatus, markApprovalUsed } from "./approval-core.js";
+import { validateSolSendOrder, planSolSend, executeSolSend, checkSolSend, solSendSetup, solSendQuote, parseSolRecipient, findSolAllowed, solKeyCheck } from "./solsend.js";
 
 // Small precompute window: keeps the first signature in a fresh isolate to a few ms of CPU.
 try { secp256k1.ProjectivePoint.BASE._setWindowSize(2); } catch { /* keep default */ }
@@ -607,6 +613,9 @@ function setupState(env, cfg) {
   return st;
 }
 
+// Shared with solsend.js (Solana sends).
+export { spentToday, setStatus, saveOrder, loadAllow, fromAmount, etDate, nativeUsd as nativeUsdPx };
+
 /* ------------------------------ last-known-good balances ------------------------------ */
 // When every public RPC for one asset flakes, serve the last successful read from KV (flagged
 // stale) instead of null/0, so the dashboard row never blinks out.
@@ -717,7 +726,8 @@ export async function walletView(env) {
   const caps = { maxTradeUsd: cfg.maxTradeUsd, maxDailyUsd: cfg.maxDailyUsd, spentTodayUsd: spent, remainingTodayUsd: round(Math.max(0, cfg.maxDailyUsd - spent), 2),
     slippagePct: cfg.slippagePct, gasReserve: { BNB: cfg.gasReserveBnb, ETH: cfg.gasReserveEth } };
   const sec = await securityState(env);
-  const base = { setup, caps, routers: { bsc: CHAINS.bsc.router, eth: CHAINS.eth.router }, allowlist: sec.allowlist, allowHoldHours: sec.allowHoldHours, protect: sec.protect, serverNow: sec.now };
+  const solSend = await solSendSetup(env, cfg);
+  const base = { setup, solSend, caps: { ...caps, solReserve: 0.005 }, routers: { bsc: CHAINS.bsc.router, eth: CHAINS.eth.router }, allowlist: sec.allowlist, allowHoldHours: sec.allowHoldHours, protect: sec.protect, serverNow: sec.now };
   if (!cfg.address) return { ...base, address: null, solAddress: normalizeSolAddress(cfg.solAddress), totalUsd: null, natives: [], tokens: [] };
   const addr = cfg.address;
   const solAddr = normalizeSolAddress(cfg.solAddress);
@@ -915,6 +925,7 @@ export function parseRecipient(raw) {
 function validateSendOrder(b, cfg) {
   const symbol = String(b.symbol || "").trim().toUpperCase();
   const chain = String(b.chain || "").toLowerCase();
+  if (chain === "solana") return validateSolSendOrder(b, cfg);
   if (!SEND_CHAINS.includes(chain)) return { error: "invalid_chain", allowed: SEND_CHAINS };
   const asset = sendAsset(symbol, chain);
   if (!asset) return { error: "invalid_symbol" };
@@ -931,6 +942,7 @@ function validateSendOrder(b, cfg) {
 const erc20TransferIface = new Interface(["function transfer(address to, uint256 amount) returns (bool)"]);
 // Quote-free plan for a send: price, balances, a real eth_estimateGas, caps and reserve. Sends nothing.
 export async function planSend(env, cfg, o, list) {
+  if (o.chain === "solana") return planSolSend(env, cfg, o, list);
   const ch = CHAINS[o.chain], addr = cfg.address;
   const asset = sendAsset(o.symbol, o.chain);
   const problems = [];
@@ -1198,8 +1210,9 @@ async function advance(env, cfg, o) {
 export function createWallet({ json, rateLimit }) {
   async function create(env, body, source, ctx, cors) {
     const cfg = await loadConfig(env);
-    const setup = setupState(env, cfg);
-    if (!setup.ready) return json({ error: "wallet_not_set_up", setup }, 409, cors);
+    const solSend = body && String(body.side || "").toLowerCase() === "send" && String(body.chain || "").toLowerCase() === "solana";
+    const setup = solSend ? await solSendSetup(env, cfg) : setupState(env, cfg);
+    if (!setup.ready) return json({ error: solSend ? "sol_send_not_set_up" : "wallet_not_set_up", setup }, 409, cors);
     const v = validateWalletOrder(body, cfg);
     if (v.error) return json(v, 400, cors);
     const list = await loadList(env);
@@ -1239,11 +1252,11 @@ export function createWallet({ json, rateLimit }) {
 
   async function precheck(env, id, cors) {
     const cfg = await loadConfig(env);
-    const setup = setupState(env, cfg);
-    if (!setup.ready) return json({ error: "wallet_not_set_up", setup }, 409, cors);
     const list = await loadList(env);
     const o = list.find((x) => x.id === id);
     if (!o) return json({ error: "not_found" }, 404, cors);
+    const setup = o.side === "send" && o.chain === "solana" ? await solSendSetup(env, cfg) : setupState(env, cfg);
+    if (!setup.ready) return json({ error: "wallet_not_set_up", setup }, 409, cors);
     const pr = o.side === "send" ? await planSend(env, cfg, o, list) : await planTrade(env, cfg, o, list);
     return json({ ok: pr.ok, order: o, problems: pr.problems, quote: pr.plan.quote, gasEstimate: pr.plan.gasEstimate, usdEstimate: pr.plan.usdEstimate, balances: pr.plan.balances, caps: { maxTradeUsd: cfg.maxTradeUsd, maxDailyUsd: cfg.maxDailyUsd, spentTodayUsd: spentToday(list) } }, 200, cors);
   }
@@ -1255,13 +1268,22 @@ export function createWallet({ json, rateLimit }) {
     const viaWeb = body.confirm === "approved_on_website";
     if (body.confirm !== "approved_in_chat" && !viaWeb) return json({ error: "confirm_required", hint: "send confirm:\"approved_in_chat\" only after Bradley said yes in chat, or confirm:\"approved_on_website\" for a valid website approval" }, 400, cors);
     const cfg = await loadConfig(env);
-    const setup = setupState(env, cfg);
-    if (!setup.ready) return json({ error: "wallet_not_set_up", setup }, 409, cors);
     const list = await loadList(env);
     const o = list.find((x) => x.id === id);
-    if (!o) return json({ error: "not_found" }, 404, cors);
+    if (!o) return setupState(env, cfg).ready ? json({ error: "not_found" }, 404, cors) : json({ error: "wallet_not_set_up", setup: setupState(env, cfg) }, 409, cors);
+    if (o.side === "send" && o.chain === "solana") {
+      // Solana sends: every guard (approval, caps, allowlist + 48h, protection hold, SOL reserve, key match, single execution) in solsend.js.
+      const lockKey = "wallet:exec:" + id;
+      if (await env.OTP_KV.get(lockKey)) return json({ error: "in_progress", order: o }, 409, cors);
+      await env.OTP_KV.put(lockKey, "1", { expirationTtl: 90 });
+      try { const [res, st] = await executeSolSend(env, cfg, o, list, viaWeb); return json(res, st, cors); }
+      catch (e) { return json({ error: "execute_failed", message: String((e && e.message) || e).slice(0, 160), order: o }, 502, cors); }
+      finally { await env.OTP_KV.delete(lockKey); }
+    }
+    const setup = setupState(env, cfg);
+    if (!setup.ready) return json({ error: "wallet_not_set_up", setup }, 409, cors);
     if (o.side === "send" && holdActive(o)) return json({ error: "transfer_hold_active", until: o.hold.until, order: o }, 423, cors);
-    if (o.side === "send") return json({ error: "send_execution_not_enabled", hint: "Send requests are request-only: this Worker has no transfer signing path yet.", order: o }, 501, cors);
+    if (o.side === "send") return json({ error: "send_execution_not_enabled", hint: "EVM send requests are request-only: this Worker has no EVM transfer signing path.", order: o }, 501, cors);
     if (o.status === "confirmed" || o.status === "failed") return json({ ok: o.status === "confirmed", idempotent: true, order: o }, 200, cors);
     const lockKey = "wallet:exec:" + id;
     if (ACTIVE.includes(o.status)) {
@@ -1308,6 +1330,7 @@ export function createWallet({ json, rateLimit }) {
     const list = await loadList(env);
     const o = list.find((x) => x.id === id);
     if (!o) return json({ error: "not_found" }, 404, cors);
+    if (o.side === "send" && o.chain === "solana") return json({ ok: true, order: await checkSolSend(env, o) }, 200, cors);
     if (!ACTIVE.includes(o.status) || !cfg.address) return json({ ok: true, order: o }, 200, cors);
     const wallet = getAddress(cfg.address);
     for (const rec of o.txs || []) {
@@ -1405,7 +1428,19 @@ export function createWallet({ json, rateLimit }) {
       const label = String(body.label || "").replace(/[\u0000-\u001f<>]/g, " ").trim().slice(0, 40);
       if (!label) return json({ error: "label_required" }, 400, cors);
       const chain = String(body.chain || "").toLowerCase();
-      if (!SEND_CHAINS.includes(chain)) return json({ error: "invalid_chain", allowed: SEND_CHAINS }, 400, cors);
+      if (chain === "solana") {
+        const cfg = await loadConfig(env);
+        const rcp = parseSolRecipient(body.address, cfg.solAddress);
+        if (rcp.error) return json({ error: rcp.error === "wrong_network_address" ? "wrong_network_address_sol" : rcp.error }, 400, cors);
+        const list = await loadAllow(env);
+        if (findSolAllowed(list, rcp.address)) return json({ error: "already_allowlisted" }, 409, cors);
+        if (list.length >= MAX_ALLOW) return json({ error: "allowlist_full", max: MAX_ALLOW }, 409, cors);
+        const entry = { id: "al_" + newId().slice(3), label, chain, address: rcp.address, addedAt: new Date(now).toISOString() };
+        list.push(entry);
+        await env.OTP_KV.put(ALLOW_KEY, JSON.stringify(list));
+        return reply({ added: entry.id });
+      }
+      if (!SEND_CHAINS.includes(chain)) return json({ error: "invalid_chain", allowed: [...SEND_CHAINS, "solana"] }, 400, cors);
       const rcp = parseRecipient(body.address);
       if (rcp.error) return json({ error: rcp.error }, 400, cors);
       const cfg = await loadConfig(env);
@@ -1529,6 +1564,23 @@ export function createWallet({ json, rateLimit }) {
       return solDiag(env, cors, (url.searchParams.get("urls") || "").split(",").filter((u) => /^https:\/\//.test(u)).slice(0, 4));
     }
     if (path === "/bot/wallet/security" || path.startsWith("/wallet/security/")) return security(request, url, env, cors, auth);
+    if ((path === "/wallet/sol-key-check" || path === "/bot/wallet/sol-key-check") && request.method === "GET") {
+      // Read-only: public key derived from the Solana secret + whether it matches solAddress and can sign a test message.
+      if (path.startsWith("/bot/")) { if (!(await auth.bot(request))) return json({ error: "unauthorized" }, 401, cors); }
+      else { const a = await auth.user(request); if (a.response) return a.response; }
+      return json(await solKeyCheck(env, await loadConfig(env)), 200, cors);
+    }
+    if ((path === "/wallet/sol-quote" || path === "/bot/wallet/sol-quote") && request.method === "POST") {
+      if (path.startsWith("/bot/")) { if (!(await auth.bot(request))) return json({ error: "unauthorized" }, 401, cors); }
+      else {
+        const a = await auth.user(request);
+        if (a.response) return a.response;
+        if (!(await rateLimit(env, "wallet-solq:" + a.payload.sub, 120, 3600))) return json({ error: "rate_limited" }, 429, cors);
+      }
+      let b = {}; try { b = await request.json(); } catch { b = {}; }
+      const [res, st] = await solSendQuote(env, await loadConfig(env), b, await loadList(env));
+      return json(res, st, cors);
+    }
     const m = /^\/(bot\/)?wallet(?:\/(orders|config|precheck|execute)(?:\/([A-Za-z0-9_]{4,64})\/(cancel|status|check))?)?\/?$/.exec(path);
     if (!m) return json({ error: "not_found" }, 404, cors);
     const isBot = !!m[1], sub = m[2] || "", id = m[3], action = m[4];
@@ -1554,6 +1606,11 @@ export function createWallet({ json, rateLimit }) {
       return create(env, await read(), "dashboard", ctx, cors);
     }
     if (sub === "orders" && id && action === "cancel" && request.method === "POST") return setOrderStatus(env, id, { status: "canceled_by_user" }, cors, ["canceled_by_user"]);
+    if (sub === "orders" && id && action === "check" && request.method === "POST") {
+      const l = await loadList(env); const x = l.find((y) => y.id === id);
+      if (!x || x.side !== "send" || x.chain !== "solana") return json({ error: "not_found" }, 404, cors);
+      return check(env, id, cors);
+    }
     return json({ error: "not_found" }, 404, cors);
   }
 
