@@ -3,8 +3,8 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=46";
-import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi } from "./twofa.js?v=46";
+import { watchUser, signOutUser } from "./auth.js?v=47";
+import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi } from "./twofa.js?v=47";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -664,6 +664,7 @@ function showNotSynced(msg) {
   $("balance-updated").textContent = "";
   $("holdings").hidden = true;
   $("holdings").innerHTML = "";
+  setWalletListChrome(false);
 }
 
 async function fetchBalanceJson() {
@@ -708,6 +709,7 @@ function applyBalanceData(data, updatedText, opts) {
   $("balance-status").classList.remove("err");
   $("balance-updated").textContent = updatedText != null ? updatedText : (data.asOf ? formatEt(data.asOf) : "");
   updateMaxHint();
+  setWalletListChrome(false);
   const list = $("holdings");
   list.replaceChildren();
   const holdings = Array.isArray(data.holdings) ? data.holdings : [];
@@ -1147,6 +1149,13 @@ const WALLET_ORDER_ROW = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "USDA
 const WALLET_CHAIN_KEY = "dap.walletChain";
 const WALLET_CHAIN_OPTS = ["evm", "bsc", "eth", "base", "solana"];
 let walletChain = "evm";
+const WALLET_LIST_TAB_KEY = "dap.walletListTab";
+const WALLET_STARS_KEY = "dap.walletWatchlist";
+let walletListTab = "holdings";
+let walletStars = [];
+let walletQuotes = {};
+let walletQuotesInflight = null;
+const WALLET_GECKO = { BNB: "binancecoin", ETH: "ethereum", SOL: "solana", BABYDOGE: "baby-doge-coin", SHIB: "shiba-inu", PEPE: "pepe" };
 const WALLET_SETUP_MSG = "Your hot wallet isn't set up yet. Run the setup script on your PC, add HOT_WALLET_PK in Cloudflare, then send Grok Bot your wallet's public 0x address.";
 const NET_EXPLORER_TX = { bsc: "https://bscscan.com/address/", eth: "https://etherscan.io/address/", base: "https://basescan.org/address/" };
 const wd = { open: false, sym: null, chain: null, busy: false };
@@ -1189,6 +1198,7 @@ function showWalletLoading() {
   $("avail-label").textContent = "Available BNB";
   $("available").textContent = "—";
   $("holdings").hidden = true; $("holdings").replaceChildren();
+  setWalletListChrome(false);
   $("balance-updated").textContent = "";
   const recv = $("wallet-recv"); if (recv) recv.hidden = true;
 }
@@ -1334,6 +1344,177 @@ function walletAssets(v) {
   return out.sort((a, b) => WALLET_ORDER_ROW.indexOf(a.symbol) - WALLET_ORDER_ROW.indexOf(b.symbol));
 }
 
+
+function setWalletListChrome(show) {
+  const tabs = $("wallet-list-tabs");
+  const empty = $("watchlist-empty");
+  if (tabs) tabs.hidden = !show;
+  if (!show && empty) empty.hidden = true;
+}
+function syncWalletListTabs() {
+  document.querySelectorAll("#wallet-list-tabs button[data-wlist]").forEach((b) => {
+    const on = b.dataset.wlist === walletListTab;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-selected", String(on));
+  });
+}
+function setWalletListTab(tab, { save = true } = {}) {
+  walletListTab = tab === "watchlist" ? "watchlist" : "holdings";
+  if (save) { try { localStorage.setItem(WALLET_LIST_TAB_KEY, walletListTab); } catch { /* private mode */ } }
+  syncWalletListTabs();
+  if (acctMode === "wallet" && walletView) renderWalletBalance(walletView);
+}
+function isStarred(sym) { return walletStars.includes(String(sym || "").toUpperCase()); }
+function readLocalStars() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(WALLET_STARS_KEY) || "[]");
+    return Array.isArray(raw) ? raw.map((s) => String(s).toUpperCase()).filter((s) => WALLET_ORDER_ROW.includes(s)) : [];
+  } catch { return []; }
+}
+function writeLocalStars(syms) {
+  try { localStorage.setItem(WALLET_STARS_KEY, JSON.stringify(syms)); } catch { /* private mode */ }
+}
+function syncStarButton(btn, sym) {
+  if (!btn) return;
+  const s = String(sym || "").toUpperCase();
+  if (!s || !WALLET_ORDER_ROW.includes(s)) { btn.hidden = true; return; }
+  btn.hidden = false;
+  btn.dataset.sym = s;
+  const on = isStarred(s);
+  btn.setAttribute("aria-pressed", String(on));
+  btn.setAttribute("aria-label", on ? "Remove from Watchlist" : "Add to Watchlist");
+  btn.title = on ? "Remove from Watchlist" : "Add to Watchlist";
+}
+function syncStarButtons() {
+  if (wd.open) syncStarButton($("wd-star"), wd.sym);
+  const cmEl = $("cm");
+  if (cmEl && !cmEl.hidden) syncStarButton($("cm-star"), walletAsset(cm.sym) ? cm.sym : null);
+}
+async function loadWalletStars() {
+  walletStars = readLocalStars();
+  syncStarButtons();
+  try {
+    const r = await fetch(API + "/wallet/watchlist?t=" + Date.now(), { headers: await authHeaders(), cache: "no-store" });
+    const d = await r.json().catch(() => ({}));
+    if (r.ok && Array.isArray(d.symbols)) {
+      walletStars = d.symbols.map((s) => String(s).toUpperCase()).filter((s) => WALLET_ORDER_ROW.includes(s));
+      writeLocalStars(walletStars);
+    }
+  } catch { /* keep the local cache */ }
+  syncStarButtons();
+  if (acctMode === "wallet" && walletView) renderWalletBalance(walletView);
+}
+async function toggleWalletStar(sym) {
+  sym = String(sym || "").toUpperCase();
+  if (!WALLET_ORDER_ROW.includes(sym)) return;
+  const starred = !isStarred(sym);
+  walletStars = walletStars.filter((s) => s !== sym);
+  if (starred) walletStars.push(sym);
+  writeLocalStars(walletStars);
+  syncStarButtons();
+  if (acctMode === "wallet" && walletView) renderWalletBalance(walletView);
+  try {
+    const r = await fetch(API + "/wallet/watchlist", { method: "POST", headers: { ...(await authHeaders()), "Content-Type": "application/json" }, body: JSON.stringify({ symbol: sym, starred }) });
+    const d = await r.json().catch(() => ({}));
+    if (r.ok && Array.isArray(d.symbols)) {
+      walletStars = d.symbols.map((s) => String(s).toUpperCase()).filter((s) => WALLET_ORDER_ROW.includes(s));
+      writeLocalStars(walletStars);
+    }
+  } catch { /* local cache already updated */ }
+  syncStarButtons();
+  if (acctMode === "wallet" && walletView) renderWalletBalance(walletView);
+}
+async function loadWalletQuotes() {
+  if (walletQuotesInflight) return walletQuotesInflight;
+  const run = (async () => {
+    const next = { ...walletQuotes };
+    const ids = Object.values(WALLET_GECKO).join(",");
+    try {
+      const data = await getJson(`${CG_API}/simple/price?ids=${encodeURIComponent(ids)}&vs_currencies=usd&include_24hr_change=true`);
+      for (const [sym, id] of Object.entries(WALLET_GECKO)) {
+        const d = data && data[id];
+        const price = d && Number(d.usd);
+        const chg = d && Number(d.usd_24h_change);
+        if (Number.isFinite(price) && price > 0) next[sym] = { price, chg: Number.isFinite(chg) ? chg : null };
+      }
+    } catch { /* keep whatever we already have */ }
+    const usd = (walletView && walletAssets(walletView).find((a) => a.symbol === "USDAILY")) || {};
+    const mint = ((usd.networks || []).find((n) => n.chain === "solana" && n.address) || {}).address || "CvbjdTr2JncrzyQG9i6wcFmwWRQZmjkZX6Tap6Mpmoon";
+    try {
+      const data = await getJson("https://api.dexscreener.com/latest/dex/tokens/" + encodeURIComponent(mint));
+      const pairs = (data && data.pairs) || [];
+      const best = pairs.filter((x) => Number(x.priceUsd) > 0).sort((a, b) => Number(b.liquidity && b.liquidity.usd || 0) - Number(a.liquidity && a.liquidity.usd || 0))[0];
+      const price = best && Number(best.priceUsd);
+      const chg = best && best.priceChange && Number(best.priceChange.h24);
+      if (Number.isFinite(price) && price > 0) next.USDAILY = { price, chg: Number.isFinite(chg) ? chg : null };
+    } catch { /* USDAILY change is optional */ }
+    next.at = Date.now();
+    walletQuotes = next;
+    if (acctMode === "wallet" && walletListTab === "watchlist" && walletView) renderWalletBalance(walletView);
+  })();
+  walletQuotesInflight = run.finally(() => { walletQuotesInflight = null; });
+  return walletQuotesInflight;
+}
+function walletWatchRow(a) {
+  const qtyN = a.qty;
+  const valN = a.value != null ? a.value : (qtyN != null && a.priceUsd != null ? Math.round(Number(qtyN) * Number(a.priceUsd) * 100) / 100 : null);
+  const held = qtyN != null && Number(qtyN) > 0;
+  const qte = walletQuotes[a.symbol];
+  const priceN = (a.priceUsd != null && Number.isFinite(Number(a.priceUsd))) ? Number(a.priceUsd) : (qte && Number.isFinite(qte.price) ? qte.price : null);
+  const chg = qte && Number.isFinite(qte.chg) ? qte.chg : null;
+  const li = document.createElement("li");
+  li.className = "has-chart"; li.tabIndex = 0; li.setAttribute("role", "button"); li.setAttribute("aria-label", `${a.symbol} wallet detail`);
+  li.dataset.wallet = a.symbol;
+  const left = document.createElement("span");
+  const sym = document.createElement("span"); sym.className = "sym";
+  const tick = document.createElement("span"); tick.className = "ticker"; tick.textContent = a.symbol; tick.dataset.walletChart = a.symbol;
+  tick.setAttribute("role", "link"); tick.setAttribute("aria-label", `${a.symbol} price chart`);
+  sym.append(tick);
+  left.append(sym);
+  if (held) {
+    const qty = document.createElement("span"); qty.className = "qty"; qty.textContent = ` ${coinQty(qtyN, a.native)} coins`;
+    left.append(qty);
+  }
+  const badges = document.createElement("div"); badges.className = "chain-badges";
+  for (const c of badgeChainsFor(a)) {
+    const b = document.createElement("span"); b.className = "chain-badge"; b.textContent = CHAIN_BADGE[c] || c;
+    badges.append(b);
+  }
+  if (badges.childNodes.length) left.append(badges);
+  const right = document.createElement("span"); right.className = "r";
+  const px = document.createElement("span"); px.className = "px"; px.textContent = priceN != null ? moneyCrypto(priceN) : "—";
+  right.append(px);
+  if (chg != null) {
+    const up = chg >= 0;
+    const c2 = document.createElement("span"); c2.className = "chg " + (up ? "up" : "down");
+    c2.textContent = `${up ? "▲" : "▼"} ${Math.abs(chg).toFixed(1)}%`;
+    right.append(c2);
+  }
+  if (held && valN != null) {
+    const val = document.createElement("span"); val.className = "val"; val.textContent = moneySmall(valN);
+    right.append(val);
+  }
+  li.append(left, right);
+  return li;
+}
+function renderWalletWatchlist(list, v) {
+  const empty = $("watchlist-empty");
+  const assets = walletAssets(v);
+  const rows = walletStars
+    .slice()
+    .sort((a, b) => WALLET_ORDER_ROW.indexOf(a) - WALLET_ORDER_ROW.indexOf(b))
+    .map((sym) => assets.find((a) => a.symbol === sym) || { symbol: sym, native: ["BNB", "ETH", "SOL"].includes(sym), qty: null, value: null, priceUsd: null, networks: [] });
+  if (!rows.length) {
+    list.hidden = true;
+    if (empty) empty.hidden = false;
+    return;
+  }
+  if (empty) empty.hidden = true;
+  for (const a of rows) list.appendChild(walletWatchRow(a));
+  list.hidden = false;
+  if (!walletQuotes.at || Date.now() - walletQuotes.at > 60 * 1000) loadWalletQuotes();
+}
+
 function renderWalletBalance(v) {
   $("balance-source").textContent = "Wallet account";
   $("avail-label").textContent = "Available BNB";
@@ -1346,6 +1527,7 @@ function renderWalletBalance(v) {
     status.textContent = WALLET_SETUP_MSG;
     $("available").textContent = "—";
     list.hidden = true;
+    setWalletListChrome(false);
     $("balance-updated").textContent = "";
     renderWalletRecv(null);
     return;
@@ -1355,6 +1537,16 @@ function renderWalletBalance(v) {
   status.textContent = v.setup && v.setup.ready ? "Wallet account" : "Wallet account · " + ((v.setup && v.setup.message) || "trading not set up yet");
   const bnb = (v.natives || []).find((n) => n.symbol === "BNB");
   $("available").textContent = bnb && bnb.qty != null ? `${coinQty(bnb.qty, true)} BNB` + (bnb.value != null ? ` (${money(bnb.value)})` : "") : "—";
+  setWalletListChrome(true);
+  syncWalletListTabs();
+  const empty = $("watchlist-empty"); if (empty) empty.hidden = true;
+  if (walletListTab === "watchlist") {
+    renderWalletWatchlist(list, v);
+    const staleW = v.stale || (v.natives || []).some((n) => n.stale || n.priceStale) || (v.tokens || []).some((n) => n.stale || n.priceStale);
+    const noteW = staleW ? " · last good balances" : (v.errors && v.errors.length ? " · some networks didn't answer" : "");
+    $("balance-updated").textContent = v.asOf ? formatEt(v.asOf) + noteW : (noteW ? noteW.slice(3) : "");
+    return;
+  }
   const shown = walletAssets(v).filter((a) => assetOnWalletChain(a, walletChain));
   for (const a of shown) {
     const qtyN = assetQtyOnChain(a, walletChain);
@@ -1431,6 +1623,7 @@ function contractRow(label, address, explorerName, explorerUrl) {
 function renderWalletDetail() {
   const a = walletAsset(wd.sym);
   if (!a) return;
+  syncStarButton($("wd-star"), a.symbol);
   const v = walletView;
   $("wd-ico").textContent = a.symbol.slice(0, 2);
   $("wd-title").textContent = a.native ? `${a.name || a.symbol} (${a.symbol})` : (a.title || a.symbol + " Wallet");
@@ -2432,6 +2625,17 @@ function initWallet() {
     const ch = localStorage.getItem(WALLET_CHAIN_KEY);
     if (WALLET_CHAIN_OPTS.includes(ch)) walletChain = ch;
   } catch { /* ignore */ }
+  try {
+    const tab = localStorage.getItem(WALLET_LIST_TAB_KEY);
+    if (tab === "watchlist" || tab === "holdings") walletListTab = tab;
+  } catch { /* ignore */ }
+  walletStars = readLocalStars();
+  syncWalletListTabs();
+  const listTabs = $("wallet-list-tabs");
+  if (listTabs) listTabs.addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-wlist]");
+    if (b && b.dataset.wlist !== walletListTab) setWalletListTab(b.dataset.wlist);
+  });
   const netSel = $("wallet-recv-net");
   if (netSel) {
     netSel.value = walletChain;
@@ -2460,6 +2664,8 @@ function initWallet() {
   list.addEventListener("keydown", (e) => { if ((e.key === "Enter" || e.key === " ") && e.target.closest("li[data-wallet]")) { e.preventDefault(); onRow(e); } });
   const m = $("wd");
   $("wd-close").addEventListener("click", closeWalletDetail);
+  const wdStar = $("wd-star");
+  if (wdStar) wdStar.addEventListener("click", (e) => { e.stopPropagation(); if (wdStar.dataset.sym) toggleWalletStar(wdStar.dataset.sym); });
   m.addEventListener("click", (e) => { if (e.target === m) closeWalletDetail(); });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape" && wd.open) closeWalletDetail(); });
   $("wd-chips").addEventListener("click", (e) => { const b = e.target.closest("button[data-net]"); if (b) { wd.chain = b.dataset.net; renderWalletDetail(); } });
@@ -2486,6 +2692,7 @@ function initWallet() {
   $("wd-send").addEventListener("click", () => { const a = walletAsset(wd.sym); if (!a || !wd.routes || !wd.routes.send.ok) return; const ch = a.native ? a.chain : wd.chain; closeWalletDetail(); openSend(a.symbol, ch); });
   initSwapSend();
   initReceive();
+  loadWalletStars();
   $("wd-orders").addEventListener("click", async (e) => {
     const b = e.target.closest("button[data-wcancel]");
     if (!b) return;
@@ -3775,6 +3982,7 @@ function openChart(sym, asset, opts = {}) {
   $("cm-sell").dataset.sym = sym; $("cm-sell").dataset.asset = asset;
   cm.wallet = !!opts.wallet;
   $("cm-buy").dataset.wallet = cm.wallet ? "1" : ""; $("cm-sell").dataset.wallet = cm.wallet ? "1" : "";
+  syncStarButton($("cm-star"), walletAsset(sym) ? sym : null);
   cmRenderPosition();
   cmRenderContracts();
   if (cm.wallet) $("cm-pos").hidden = true;
@@ -3798,6 +4006,8 @@ function initChartModal() {
   const m = $("cm");
   if (!m) return;
   $("cm-close").addEventListener("click", closeChart);
+  const cmStar = $("cm-star");
+  if (cmStar) cmStar.addEventListener("click", (e) => { e.stopPropagation(); if (cmStar.dataset.sym) toggleWalletStar(cmStar.dataset.sym); });
   m.addEventListener("click", (e) => { if (e.target === m) closeChart(); });
   const caList = $("cm-ca-list");
   if (caList) caList.addEventListener("click", async (e) => {

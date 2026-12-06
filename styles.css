@@ -669,3 +669,25 @@ body.cm-lock{overflow:hidden}
 #rv-warn{margin:0 0 8px}
 #rv-qr-note{margin:8px 0 10px;text-align:center}
 #wallet-recv-qr[hidden]{display:none}
+
+/* ---------- wallet watchlist (v47) ---------- */
+.cm-head-actions{display:flex;align-items:center;gap:4px;flex:none}
+.star-btn{
+  width:36px;height:36px;padding:0;border:0;background:transparent;color:var(--muted);
+  display:inline-flex;align-items:center;justify-content:center;border-radius:8px;
+}
+.star-btn svg{width:22px;height:22px;display:block}
+.star-btn:hover,.star-btn:focus-visible{color:var(--amber);outline:none}
+.star-btn[aria-pressed="true"]{color:var(--amber)}
+.star-btn[aria-pressed="true"] svg path{fill:currentColor}
+.wallet-list-tabs{margin:12px 0 0;max-width:100%}
+.wallet-list-tabs + .holdings{margin-top:6px}
+.wallet-wl-empty{margin:8px 0 0;padding:14px 2px 4px;border-top:1px solid var(--line);font-size:.85rem;line-height:1.45}
+.holdings .r{text-align:right;display:flex;flex-direction:column;align-items:flex-end;gap:1px;flex:none}
+.holdings .r .px{font-weight:600}
+.holdings .r .chg{font-size:.75rem;font-weight:600}
+.holdings .r .val{font-size:.75rem;color:var(--muted);font-weight:500}
+@media (max-width:640px){
+  .wallet-list-tabs button{min-height:40px;padding:10px 0}
+  .star-btn{width:40px;height:40px}
+}
