@@ -46,6 +46,106 @@ export function canonSymbol(s) {
   return x;
 }
 
+
+const RH_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DAP_RH_WINDOW_MS = 10 * 60 * 1000;
+
+export function normalizeStatus(raw, { filledHint = false } = {}) {
+  const s = String(raw || "").replace(/[\u0000-\u001f]/g, " ").trim().toLowerCase();
+  if (/^cancel/.test(s) || s === "cancelled") return "canceled";
+  if (/reject/.test(s)) return "rejected";
+  if (/fail/.test(s)) return "failed";
+  if (/expir/.test(s)) return "expired";
+  if (/declin/.test(s)) return "declined";
+  if (/partial/.test(s)) return "partially_filled";
+  if (/^(filled|complete|completed|executed|confirmed)$/.test(s)) return s === "confirmed" ? "confirmed" : "filled";
+  if (/^(pending|queued|submitted|open|new|awaiting_approval|approved)$/.test(s)) return s === "awaiting_approval" ? "pending" : s;
+  if (!s) return filledHint ? "filled" : "unknown";
+  return s.slice(0, 40);
+}
+
+function rhIdFromRaw(raw) {
+  const direct = raw && (raw.robinhoodOrderId != null ? raw.robinhoodOrderId : (raw.orderId != null ? raw.orderId : null));
+  if (direct != null && String(direct).trim()) return String(direct).slice(0, 80);
+  const id = raw && raw.id != null ? String(raw.id) : "";
+  if (RH_ID_RE.test(id)) return id;
+  return null;
+}
+
+export function rhOrderId(t) {
+  if (!t) return null;
+  if (t.robinhoodOrderId) return String(t.robinhoodOrderId);
+  if (t.source === "snapshot" && t.id && RH_ID_RE.test(String(t.id))) return String(t.id);
+  return null;
+}
+
+function qtyClose(a, b) {
+  if (a == null || b == null) return false;
+  const x = Number(a), y = Number(b);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+  const d = Math.abs(x - y);
+  return d <= 0.01 || d / Math.max(Math.abs(x), Math.abs(y), 1) < 1e-6;
+}
+
+function dapReachedRh(t) {
+  if (!t || t.source !== "dap_order") return false;
+  if (rhOrderId(t)) return true;
+  const s = String(t.status || "").toLowerCase();
+  if (/^(pending|declined|canceled|cancelled|rejected|failed|expired|unknown)$/.test(s)) return false;
+  return /^(filled|partially_filled|submitted|executed|confirmed|approved)/.test(s);
+}
+
+function preferRhFill(rh, dap) {
+  return {
+    ...dap,
+    ...rh,
+    id: rh.id || rhOrderId(rh) || dap.id,
+    qty: rh.qty != null ? rh.qty : dap.qty,
+    price: rh.price != null ? rh.price : dap.price,
+    value: rh.value != null ? rh.value : dap.value,
+    at: rh.at || dap.at,
+    status: rh.status || dap.status,
+    source: "snapshot",
+    venue: "robinhood",
+    robinhoodOrderId: rhOrderId(rh) || rhOrderId(dap),
+    dapOrderId: dap.id || null,
+  };
+}
+
+export function collapseDapAndRh(rows) {
+  const snaps = [], daps = [], others = [];
+  for (const t of rows) {
+    if (!t) continue;
+    if (t.source === "snapshot") snaps.push(t);
+    else if (t.source === "dap_order") daps.push(t);
+    else others.push(t);
+  }
+  const used = new Set();
+  const out = [];
+  for (const rh of snaps) {
+    const rid = rhOrderId(rh);
+    let partner = rid ? daps.find((d) => !used.has(d.id) && rhOrderId(d) === rid) : null;
+    if (!partner) {
+      const rhAt = Date.parse(rh.at);
+      partner = daps.find((d) => {
+        if (used.has(d.id) || !dapReachedRh(d)) return false;
+        if (canonSymbol(d.symbol) !== canonSymbol(rh.symbol) || d.type !== rh.type) return false;
+        if (!qtyClose(d.qty, rh.qty)) return false;
+        const dt = Math.abs(Date.parse(d.at) - rhAt);
+        return Number.isFinite(dt) && dt <= DAP_RH_WINDOW_MS;
+      });
+    }
+    if (partner) {
+      used.add(partner.id);
+      out.push(preferRhFill(rh, partner));
+    } else {
+      out.push(rid && !rh.robinhoodOrderId ? { ...rh, robinhoodOrderId: rid } : rh);
+    }
+  }
+  for (const d of daps) if (!used.has(d.id)) out.push(d);
+  return [...out, ...others];
+}
+
 export function normalizeRhTx(raw) {
   if (!raw || typeof raw !== "object") return null;
   const symbol = String(raw.symbol || "").trim().toUpperCase().slice(0, 16);
@@ -64,8 +164,9 @@ export function normalizeRhTx(raw) {
   const price = FINITE(raw.price != null ? raw.price : (raw.avgPrice != null ? raw.avgPrice : raw.averagePrice));
   let value = FINITE(raw.value != null ? raw.value : (raw.usd != null ? raw.usd : raw.amountUsd));
   if (value == null && qty != null && price != null) value = round(qty * price, 2);
-  const status = String(raw.status || "filled").replace(/[\u0000-\u001f]/g, " ").slice(0, 40) || "filled";
-  const rhId = raw.robinhoodOrderId != null ? String(raw.robinhoodOrderId).slice(0, 80) : null;
+  const filledHint = qty != null && qty > 0 && (raw.filledAt || raw.executedAt || /fill/i.test(String(raw.status || "")));
+  const status = normalizeStatus(raw.status, { filledHint });
+  const rhId = rhIdFromRaw(raw);
   const id = String(raw.id || rhId || `rh:${symbol}:${at.toISOString()}:${type}:${qty}`).slice(0, 96);
   return { id, symbol, type, at: at.toISOString(), qty, price, value, status, venue: "robinhood", source: "snapshot", robinhoodOrderId: rhId };
 }
@@ -100,7 +201,7 @@ function mapDapOrder(o) {
   else if (qty != null && price != null) value = round(qty * price, 2);
   return {
     id: "dap:" + o.id, symbol: String(o.symbol).toUpperCase(), type, at, qty, price, value,
-    status: o.status || "unknown", venue: "robinhood", source: "dap_order", robinhoodOrderId: o.robinhoodOrderId || null,
+    status: normalizeStatus(o.status), venue: "robinhood", source: "dap_order", robinhoodOrderId: o.robinhoodOrderId || null,
   };
 }
 
@@ -316,7 +417,7 @@ export function mergeActivity(rows) {
     byId.set(t.id, t);
     if (t.txHash) byHash.set(lc(t.txHash) + ":" + t.symbol, t);
   }
-  return [...byId.values()].sort((a, b) => (b.at < a.at ? -1 : b.at > a.at ? 1 : 0));
+  return collapseDapAndRh([...byId.values()]).sort((a, b) => (b.at < a.at ? -1 : b.at > a.at ? 1 : 0));
 }
 
 export async function buildActivity(env, symbol) {
