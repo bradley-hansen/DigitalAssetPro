@@ -30,6 +30,7 @@ const DEX_TOKENS = {
   BABYDOGE: { network: "bsc", address: "0xc748673057861a797275cd8a068abb95a902e8de", pool: "0xc736ca3d9b1e90af4230bd8f9626528b3d4e0ee0" },
   SHIB: { network: "eth", address: "0x95ad61b0a150d79219dcf64e1e6cc01f0b64c4ce" },
   PEPE: { network: "eth", address: "0x6982508145454ce325ddbe47a25d4ec3d2311933" },
+  USDAILY: { network: "solana", address: "CvbjdTr2JncrzyQG9i6wcFmwWRQZmjkZX6Tap6Mpmoon", pool: "en1WUCiM7UMmvuqEKdBybUGyNHAt4u8DkSuJ3RYK3zC" },
 };
 const YH_PLAN = { "1d": ["1d", "5m"], "7d": ["5d", "30m"], "1m": ["1mo", "1h"], "1y": ["1y", "1d"], all: ["max", "1wk"] };
 const TTL_SEC = { "1d": 60, "7d": 300, "1m": 900, "1y": 3600, all: 3600 };
@@ -270,7 +271,20 @@ async function geckoTerminalSeries(env, symbol, range) {
     if (i + 1 < maxPages) await new Promise((ok) => setTimeout(ok, 120));
   }
   let pts = cleanPoints(all.sort((a, b) => a[0] - b[0]));
-  if (plan.span) pts = pts.filter((p) => p[0] >= nowSec - plan.span - 3600);
+  if (plan.span) {
+    const cut = nowSec - plan.span - 3600;
+    const inRange = pts.filter((p) => p[0] >= cut);
+    if (inRange.length) pts = inRange;
+    else if (pts.length) {
+      const px = pts[pts.length - 1][1];
+      pts = [[nowSec - plan.span, px], [nowSec, px]];
+    }
+  }
+  // Brand-new or quiet pools may have only one candle; pad a flat second point so the chart can render.
+  if (pts.length === 1) {
+    const t0 = pts[0][0], px = pts[0][1];
+    pts = t0 < nowSec ? [[t0, px], [nowSec, px]] : [[t0 - 3600, px], [t0, px]];
+  }
   if (pts.length < 2) throw new Unsupported("no_gt_candles");
   return downsample(pts);
 }
@@ -278,8 +292,14 @@ async function geckoTerminalSeries(env, symbol, range) {
 async function geckoTerminalPrice(env, symbol) {
   const tok = dexToken(symbol);
   if (!tok) throw new Unsupported("no_dex_token");
-  const d = await getJson(`${GT}/networks/${encodeURIComponent(tok.network)}/tokens/${tok.address}`);
-  const p = Number(d && d.data && d.data.attributes && d.data.attributes.price_usd);
+  try {
+    const d = await getJson(`${GT}/networks/${encodeURIComponent(tok.network)}/tokens/${tok.address}`);
+    const p = Number(d && d.data && d.data.attributes && d.data.attributes.price_usd);
+    if (p > 0) return p;
+  } catch { /* some tokens (USDAILY) have no token-level price; use the pool. */ }
+  const info = await geckoTerminalPool(env, symbol);
+  const d = await getJson(`${GT}/networks/${encodeURIComponent(info.network)}/pools/${info.pool}`);
+  const p = Number(d && d.data && d.data.attributes && d.data.attributes.base_token_price_usd);
   if (!(p > 0)) throw new Unsupported("no_gt_price");
   return p;
 }

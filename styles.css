@@ -331,6 +331,8 @@ button{font:inherit;cursor:pointer}
 .holdings li{display:flex;justify-content:space-between;gap:10px;padding:8px 0;font-size:.85rem;border-bottom:1px solid var(--line)}
 .holdings .sym{font-weight:600}
 .holdings .qty{color:var(--muted);font-weight:400;margin-left:6px}
+.holdings .chain-badges{display:flex;flex-wrap:wrap;gap:4px;margin-top:3px}
+.holdings .chain-badge{font-size:.65rem;font-weight:600;letter-spacing:.02em;color:var(--cyan);border:1px solid var(--line);border-radius:999px;padding:1px 6px;line-height:1.3}
 .holdings .na{color:var(--muted);font-weight:400}
 .muted{color:var(--muted);font-size:.8rem;margin-top:8px}
 #balance-status.err{color:var(--amber)}
@@ -559,7 +561,11 @@ body.cm-lock{overflow:hidden}
 .wallet-recv[hidden]{display:none}
 .wallet-recv-row{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
 .wallet-recv code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.78rem;color:var(--text);word-break:break-all;flex:1;min-width:0;line-height:1.35}
-.wallet-recv-net{flex:none;font-size:.78rem;font-weight:600;color:var(--cyan);border:1px solid var(--line);border-radius:999px;padding:2px 8px;line-height:1.3}
+.wallet-recv-net-wrap{flex:none;min-width:0}
+.wallet-recv-net{display:block;max-width:100%;font:inherit;font-size:.78rem;font-weight:600;color:var(--cyan);border:1px solid var(--line);border-radius:999px;padding:3px 8px;line-height:1.3;background:var(--bg2);cursor:pointer}
+.wallet-recv-net:focus{outline:2px solid var(--cyan);outline-offset:2px}
+.wallet-recv-setup{flex:1;min-width:0;margin:0;font-size:.84rem}
+.wallet-recv-setup[hidden],#wallet-recv-addr[hidden],#wallet-recv-copy[hidden]{display:none}
 .wallet-recv button{flex:none;border:1px solid var(--line);background:var(--bg2);color:var(--cyan);border-radius:7px;padding:4px 8px;font-size:.74rem;font-weight:600;cursor:pointer}
 .wallet-recv button:hover{border-color:rgba(56,189,248,.55);background:rgba(56,189,248,.08)}
 .wallet-recv p{margin:6px 0 0;font-size:.74rem;line-height:1.35}
@@ -577,3 +583,5 @@ body.cm-lock{overflow:hidden}
 .tx-list .tx-foot{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .tx-list a{color:var(--cyan);font-size:.74rem;font-weight:600;text-decoration:none}
 .tx-list a:hover{text-decoration:underline}
+
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}

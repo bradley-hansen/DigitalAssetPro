@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=37" />
+  <link rel="stylesheet" href="styles.css?v=38" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -59,7 +59,17 @@
             <div id="wallet-recv" class="wallet-recv" hidden>
               <div class="wallet-recv-row">
                 <code id="wallet-recv-addr"></code>
-                <span class="wallet-recv-net">Ethereum</span>
+                <p class="wallet-recv-setup muted small" id="wallet-recv-setup" hidden>Solana wallet not set up yet</p>
+                <label class="wallet-recv-net-wrap">
+                  <span class="sr-only">Wallet network</span>
+                  <select id="wallet-recv-net" class="wallet-recv-net" aria-label="Wallet network">
+                    <option value="evm">All EVM (Multi-Chain)</option>
+                    <option value="bsc">BNB Smart Chain</option>
+                    <option value="eth">Ethereum</option>
+                    <option value="base">Base</option>
+                    <option value="solana">Solana</option>
+                  </select>
+                </label>
                 <button type="button" id="wallet-recv-copy">Copy</button>
               </div>
               <p class="muted small" id="wallet-recv-note">BNB Smart Chain and Base use the same address. Don't send Solana, TON, or Bitcoin here.</p>
@@ -286,6 +296,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" hidden></div>
-  <script type="module" src="dashboard.js?v=37"></script>
+  <script type="module" src="dashboard.js?v=38"></script>
 </body>
 </html>

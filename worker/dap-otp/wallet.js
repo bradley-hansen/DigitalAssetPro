@@ -17,7 +17,9 @@
 //   POST /wallet/orders/:id/cancel  only while awaiting_approval
 // Bot (Bearer DAP_SYNC_TOKEN):
 //   GET  /bot/wallet                same as GET /wallet
-//   POST /bot/wallet/config         {address?, maxTradeUsd?, maxDailyUsd?, slippagePct?, gasReserveBnb?, gasReserveEth?, costBasisUsd?}
+//   POST /bot/wallet/config         {address?, solAddress?, maxTradeUsd?, maxDailyUsd?, slippagePct?, gasReserveBnb?, gasReserveEth?, costBasisUsd?}
+//                                   solAddress is a Solana base58 pubkey (read-only balances). Never an 0x EVM address.
+//                                   Do not put a Solana secret here; a future HOT_WALLET_SOL_PK secret follows the EVM pattern.
 //   GET  /bot/wallet/orders?status=
 //   POST /bot/wallet/orders         same body as the dashboard (source "bot", no webhook)
 //   GET  /bot/wallet/precheck?orderId=   fresh quote + cap/balance/gas checks, sends nothing
@@ -53,11 +55,15 @@ export const TOKENS = {
     addrs: { eth: "0x95aD61b0a150d79219dCF64E1E6Cc01f0B64C4cE" }, networks: [["eth", "ETH (ERC-20)"]] },
   PEPE: { name: "Pepe", title: "Pepe Wallet", decimals: 18, trade: "eth", gecko: "pepe",
     addrs: { eth: "0x6982508145454Ce325dDbE47a25d4ec3d2311933" }, networks: [["eth", "ETH (ERC-20)"]] },
+  USDAILY: { name: "$USDAILY", title: "$USDAILY", decimals: 6, trade: "solana", gecko: null,
+    solana: "CvbjdTr2JncrzyQG9i6wcFmwWRQZmjkZX6Tap6Mpmoon",
+    gtPool: "en1WUCiM7UMmvuqEKdBybUGyNHAt4u8DkSuJ3RYK3zC",
+    addrs: {}, networks: [["solana", "SOLANA (SPL)"]] },
 };
-const NATIVE_GECKO = { BNB: "binancecoin", ETH: "ethereum" };
+const NATIVE_GECKO = { BNB: "binancecoin", ETH: "ethereum", SOL: "solana" };
 export const TOKEN_EXPLORERS = { bsc: ["BscScan", "https://bscscan.com/token/"], eth: ["Etherscan", "https://etherscan.io/token/"], base: ["BaseScan", "https://basescan.org/token/"], solana: ["Solscan", "https://solscan.io/token/"], ton: ["Tonviewer", "https://tonviewer.com/"] };
 
-export const DEFAULT_CONFIG = { address: null, maxTradeUsd: 25, maxDailyUsd: 50, slippagePct: 3, gasReserveBnb: 0.002, gasReserveEth: 0.002, costBasisUsd: {} };
+export const DEFAULT_CONFIG = { address: null, solAddress: null, maxTradeUsd: 25, maxDailyUsd: 50, slippagePct: 3, gasReserveBnb: 0.002, gasReserveEth: 0.002, costBasisUsd: {} };
 const HARD = { maxTradeUsd: 100, maxDailyUsd: 250, slippagePct: 15 };   // config ceilings
 const CFG_KEY = "wallet:config", LIST_KEY = "wallet:orders", POS_KEY = "wallet:positions";
 const ACTIVE = ["executing", "approving", "submitted"];
@@ -194,6 +200,91 @@ async function erc20Balance(chainKey, token, owner) {
   return BigInt(out && out !== "0x" ? out : 0);
 }
 async function nativeBalance(chainKey, owner) { return BigInt(await rpc(chainKey, "eth_getBalance", [owner, "latest"])); }
+
+const SOL_RPCS = [
+  "https://api.mainnet-beta.solana.com",
+  "https://solana-rpc.publicnode.com",
+  "https://solana.drpc.org",
+  "https://1rpc.io/solana",
+];
+
+// Solana pubkeys are base58 (no 0, O, I, l). Never accept an EVM 0x address here.
+export function normalizeSolAddress(s) {
+  const a = String(s || "").trim();
+  if (!a || /^0x/i.test(a)) return null;
+  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(a)) return null;
+  return a;
+}
+
+async function solRpc(method, params) {
+  const i = rpcRotate.solana = ((rpcRotate.solana || 0) + 1) % SOL_RPCS.length;
+  const urls = SOL_RPCS.slice(i).concat(SOL_RPCS.slice(0, i));
+  const batch = Math.min(3, urls.length);
+  let attempt = await firstOk(urls.slice(0, batch), method, params);
+  if (attempt.ok) return attempt.value;
+  await sleep(200);
+  attempt = await firstOk(urls, method, params);
+  if (attempt.ok) return attempt.value;
+  throw attempt.err || new Error("rpc_failed");
+}
+
+async function solNativeBalance(owner) {
+  const r = await solRpc("getBalance", [owner, { commitment: "confirmed" }]);
+  const lamports = typeof r === "number" ? r : (r && r.value);
+  if (lamports == null || !Number.isFinite(Number(lamports))) throw new Error("sol_balance");
+  return Number(lamports) / 1e9;
+}
+
+async function solTokenBalance(owner, mint, decimals) {
+  const r = await solRpc("getTokenAccountsByOwner", [owner, { mint }, { encoding: "jsonParsed", commitment: "confirmed" }]);
+  const list = (r && r.value) || [];
+  let raw = 0n;
+  let dec = decimals;
+  for (const acc of list) {
+    const ta = acc && acc.account && acc.account.data && acc.account.data.parsed && acc.account.data.parsed.info && acc.account.data.parsed.info.tokenAmount;
+    if (!ta) continue;
+    if (Number.isFinite(Number(ta.decimals))) dec = Number(ta.decimals);
+    raw += BigInt(String(ta.amount || "0"));
+  }
+  return toUnits(raw, dec);
+}
+
+async function solTokenUsd(sym) {
+  const t = TOKENS[sym];
+  const mint = t && t.solana;
+  if (!mint) throw new Error("price_unavailable");
+  return memoize("px:" + sym, 30000, async () => {
+    try {
+      const r = await fetch("https://api.dexscreener.com/latest/dex/tokens/" + mint, { headers: { Accept: "application/json", "User-Agent": "dap-otp-wallet/1.0" } });
+      if (r.ok) {
+        const pairs = (((await r.json()).pairs) || []).filter((x) => Number(x.priceUsd) > 0)
+          .sort((a, b) => Number((b.liquidity && b.liquidity.usd) || 0) - Number((a.liquidity && a.liquidity.usd) || 0));
+        const d = Number(pairs[0] && pairs[0].priceUsd);
+        if (d > 0) return d;
+      }
+    } catch { /* next */ }
+    try {
+      const r = await fetch("https://api.geckoterminal.com/api/v2/networks/solana/tokens/" + mint, { headers: { Accept: "application/json" } });
+      const d = r.ok ? Number((((await r.json()).data || {}).attributes || {}).price_usd) : NaN;
+      if (d > 0) return d;
+    } catch { /* next */ }
+    if (t.gtPool) {
+      try {
+        const r = await fetch("https://api.geckoterminal.com/api/v2/networks/solana/pools/" + t.gtPool, { headers: { Accept: "application/json" } });
+        const d = r.ok ? Number((((await r.json()).data || {}).attributes || {}).base_token_price_usd) : NaN;
+        if (d > 0) return d;
+      } catch { /* next */ }
+    }
+    try {
+      const r = await fetch("https://lite-api.jup.ag/price/v2?ids=" + encodeURIComponent(mint), { headers: { Accept: "application/json" } });
+      const d = r.ok ? await r.json() : null;
+      const p = Number(d && d.data && d.data[mint] && (d.data[mint].price || d.data[mint].usdPrice));
+      if (p > 0) return p;
+    } catch { /* next */ }
+    throw new Error("price_unavailable");
+  });
+}
+
 async function amountsOut(chainKey, amountIn, path) {
   const out = await call(chainKey, CHAINS[chainKey].router, routerIface.encodeFunctionData("getAmountsOut", [amountIn, path]));
   const [amounts] = routerIface.decodeFunctionResult("getAmountsOut", out);
@@ -225,7 +316,10 @@ async function nativeUsd(sym) {
 }
 // Token USD price from the router itself (1,000,000 tokens -> wrapped native) times the native USD price.
 async function tokenUsd(sym) {
-  const t = TOKENS[sym], ch = CHAINS[t.trade];
+  const t = TOKENS[sym];
+  if (!t) throw new Error("price_unavailable");
+  if (t.trade === "solana" || (t.solana && !t.addrs)) return solTokenUsd(sym);
+  const ch = CHAINS[t.trade];
   return memoize("px:" + sym, 30000, async () => {
     const n = await nativeUsd(ch.native);
     try {
@@ -393,9 +487,10 @@ export async function walletView(env) {
   const caps = { maxTradeUsd: cfg.maxTradeUsd, maxDailyUsd: cfg.maxDailyUsd, spentTodayUsd: spent, remainingTodayUsd: round(Math.max(0, cfg.maxDailyUsd - spent), 2),
     slippagePct: cfg.slippagePct, gasReserve: { BNB: cfg.gasReserveBnb, ETH: cfg.gasReserveEth } };
   const base = { setup, caps, routers: { bsc: CHAINS.bsc.router, eth: CHAINS.eth.router } };
-  if (!cfg.address) return { ...base, address: null, totalUsd: null, natives: [], tokens: [] };
+  if (!cfg.address) return { ...base, address: null, solAddress: normalizeSolAddress(cfg.solAddress), totalUsd: null, natives: [], tokens: [] };
   const addr = cfg.address;
-  const memKey = "view:" + lc(addr) + ":" + spent;
+  const solAddr = normalizeSolAddress(cfg.solAddress);
+  const memKey = "view:" + lc(addr) + ":" + (solAddr || "") + ":" + spent;
   const hit = memo.get(memKey);
   if (hit && Date.now() - hit.at < 8000 && hit.v && !hit.v.stale && !(hit.v.errors && hit.v.errors.length)) return { ...base, ...hit.v };
   const errors = [];
@@ -412,10 +507,24 @@ export async function walletView(env) {
     { symbol: "BNB", name: "BNB", chain: "bsc", network: "BSC", contract: null, note: "Native coin, no contract", qty: bnbW == null ? null : toUnits(bnbW, 18), priceUsd: bnbPx },
     { symbol: "ETH", name: "Ether", chain: "eth", network: "ETH", contract: null, note: "Native coin, no contract", qty: ethW == null ? null : toUnits(ethW, 18), priceUsd: ethPx },
   ].map((n) => ({ ...n, value: n.qty != null && n.priceUsd ? round(n.qty * n.priceUsd, 2) : null }));
+  if (solAddr) {
+    const [solW, solPx] = await Promise.all([
+      safe("solana", () => solNativeBalance(solAddr)),
+      safe("price:SOL", () => nativeUsd("SOL")),
+    ]);
+    natives.push({ symbol: "SOL", name: "Solana", chain: "solana", network: "SOL", contract: null, note: "Native coin, no contract",
+      qty: solW, priceUsd: solPx, value: solW != null && solPx ? round(solW * solPx, 2) : null });
+  }
   const tokens = [];
   for (const [sym, t] of Object.entries(TOKENS)) {
     const nets = await Promise.all(t.networks.map(async ([chain, label]) => {
-      if (chain === "solana") return { chain, label, address: t.solana, explorerName: TOKEN_EXPLORERS.solana[0], explorerUrl: TOKEN_EXPLORERS.solana[1] + t.solana, qty: 0, value: 0, supported: false, tradable: false, note: "Solana isn't supported by this EVM wallet" };
+      if (chain === "solana") {
+        const ca = t.solana;
+        const baseNet = { chain, label, address: ca, explorerName: TOKEN_EXPLORERS.solana[0], explorerUrl: TOKEN_EXPLORERS.solana[1] + ca, supported: true, tradable: false };
+        if (!solAddr) return { ...baseNet, qty: null, value: null, note: "Solana wallet not set up yet" };
+        const qty = await safe("solana:" + sym, () => solTokenBalance(solAddr, ca, t.decimals));
+        return { ...baseNet, qty, value: qty != null && tokPx[sym] ? round(qty * tokPx[sym], 2) : null };
+      }
       if (chain === "ton") return { chain, label, address: t.ton, explorerName: TOKEN_EXPLORERS.ton[0], explorerUrl: TOKEN_EXPLORERS.ton[1] + t.ton, qty: 0, value: 0, supported: false, tradable: false, note: "TON isn't supported by this EVM wallet" };
       const w = await safe(chain + ":" + sym, () => erc20Balance(chain, t.addrs[chain], addr));
       const qty = w == null ? null : toUnits(w, t.decimals);
@@ -434,7 +543,7 @@ export async function walletView(env) {
     else if (pos && pos.coins > 0 && pos.costUsd > 0 && tradeQty > 0 && tradeQty <= pos.coins * 1.02 && tradeQty >= pos.coins * 0.98) costBasis = round(pos.costUsd * tradeQty / pos.coins, 2);
     tokens.push({ symbol: sym, name: t.name, title: t.title, decimals: t.decimals, tradeChain: t.trade, priceUsd: tokPx[sym], qty, value, costBasis, assetClass: "crypto", networks: nets });
   }
-  let data = { address: getAddress(addr), asOf: new Date().toISOString(), totalUsd: null, natives, tokens, errors };
+  let data = { address: getAddress(addr), solAddress: solAddr || null, asOf: new Date().toISOString(), totalUsd: null, natives, tokens, errors };
   applyLastGood(data, last);
   const parts = [...data.natives.map((n) => n.value), ...data.tokens.map((x) => x.value)];
   data.totalUsd = parts.every((v) => v == null) ? null : round(parts.reduce((s, v) => s + (Number(v) || 0), 0), 2);
@@ -450,7 +559,8 @@ export async function walletView(env) {
 export function validateWalletOrder(b, cfg) {
   if (!b || typeof b !== "object") return { error: "bad_body" };
   const symbol = String(b.symbol || "").trim().toUpperCase();
-  if (!TOKENS[symbol]) return { error: "invalid_symbol", allowed: Object.keys(TOKENS) };
+  const allowed = Object.keys(TOKENS).filter((s) => TOKENS[s].trade && CHAINS[TOKENS[s].trade] && !CHAINS[TOKENS[s].trade].readOnly);
+  if (!allowed.includes(symbol)) return { error: "invalid_symbol", allowed };
   const side = String(b.side || "").toLowerCase();
   if (side !== "buy" && side !== "sell") return { error: "invalid_side" };
   let amountType = String(b.amountType || "dollars").toLowerCase();
@@ -826,6 +936,15 @@ export function createWallet({ json, rateLimit }) {
         try { a = getAddress(String(b.address).trim()); } catch { return json({ error: "invalid_address" }, 400, cors); }
         if (/^0x0{40}$/i.test(a)) return json({ error: "invalid_address" }, 400, cors);
         cfg.address = a;
+      }
+    }
+    if (b.solAddress !== undefined || b.solanaAddress !== undefined) {
+      const raw = b.solAddress !== undefined ? b.solAddress : b.solanaAddress;
+      if (raw === null || raw === "") cfg.solAddress = null;
+      else {
+        const a = normalizeSolAddress(raw);
+        if (!a) return json({ error: "invalid_sol_address" }, 400, cors);
+        cfg.solAddress = a;
       }
     }
     const num = (k, lo, hi) => {

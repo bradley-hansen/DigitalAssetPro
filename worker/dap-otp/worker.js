@@ -46,7 +46,7 @@
 // Recommendations: POST /bot/recs (Bearer DAP_SYNC_TOKEN) stores the value engine's JSON;
 //   GET /recs (owner + 2FA, same gate as /orders) returns it.
 // Order queue (approval-based, KV only): see orders.js for /orders, /bot/orders, and GET /bot/webhook-secret.
-// Hot wallet (BSC BABYDOGE, Ethereum SHIB/PEPE; secret HOT_WALLET_PK, address in KV): see wallet.js for /wallet and /bot/wallet/*.
+// Hot wallet (BSC BABYDOGE, Ethereum SHIB/PEPE, read-only Solana via solAddress; secret HOT_WALLET_PK, address in KV): see wallet.js for /wallet and /bot/wallet/*.
 
 import { createMfa } from "./mfa.js";
 import { createOrders, pickupWebhookSecret, notifyBalanceRefresh } from "./orders.js";
