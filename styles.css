@@ -691,3 +691,20 @@ body.cm-lock{overflow:hidden}
   .wallet-list-tabs button{min-height:40px;padding:10px 0}
   .star-btn{width:40px;height:40px}
 }
+
+/* ---------- Coinbase Deposit + Buy & Sell (v48) ---------- */
+.cb-row{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:0 0 10px}
+.cb-btn{border:1px solid #2a7aa3;background:#18506e;color:#fff;border-radius:9px;padding:10px 8px;font-weight:600;font-size:.88rem}
+.cb-btn:hover{filter:brightness(1.12)}
+.cb-btn:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
+.cb-hint{margin:-4px 0 10px;text-align:center}
+.cb-tabs{margin:12px 0 6px}
+.cb-tabs button:disabled{opacity:.45;cursor:not-allowed}
+.cb-sell-note{margin:0 0 6px;line-height:1.45}
+#cb .sw-in{margin-bottom:2px}
+#cb .wd-amt{margin-top:12px}
+.cb-to{margin:12px 0 4px;color:var(--text);overflow-wrap:anywhere}
+#cb-how{margin:4px 0 0;line-height:1.45}
+#cb .cm-actions{margin-top:12px}
+#cb-go:disabled{opacity:.38;cursor:not-allowed}
+#cb-banner{margin:12px 0 0}

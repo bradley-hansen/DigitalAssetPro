@@ -4,6 +4,7 @@
 #   DAP_SYNC_TOKEN, DAP_MFA_KEY (custom 2FA encryption + session signing),
 #   optional DAP_ORDER_WEBHOOK_URL, DAP_ORDER_WEBHOOK_SECRET (order-created notification)
 #   HOT_WALLET_PK (hot wallet private key; added by Bradley in the Cloudflare dashboard, never in the repo or chat)
+#   CDP_API_KEY_ID, CDP_API_KEY_SECRET (Coinbase Developer Platform Secret API key for /coinbase/*; added by Bradley, never in the repo or chat)
 #   GEMINI_API_KEY (Google Gemini key for /ai/*; server-side secret only, never in the repo or the browser)
 # Vars also include DAP_OWNER_EMAILS (comma-separated emails and/or UIDs).
 name = "dap-otp"

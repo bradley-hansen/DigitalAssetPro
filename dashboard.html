@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=47" />
+  <link rel="stylesheet" href="styles.css?v=48" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -89,6 +89,11 @@
             </div>
           </div>
           <div class="pm">
+            <div class="cb-row" id="cb-row" role="group" aria-label="Coinbase">
+              <button type="button" id="cb-deposit" class="cb-btn">Deposit</button>
+              <button type="button" id="cb-buysell" class="cb-btn">Buy &amp; Sell</button>
+            </div>
+            <p class="cb-hint muted small" id="cb-hint" hidden>Coinbase not connected yet</p>
             <h3>✦ AI Portfolio Manager</h3>
             <div class="chat" id="chat" aria-live="polite"></div>
             <form class="ask" id="ask-form">
@@ -427,8 +432,33 @@
       <p class="small wd-msg" id="rv-msg" role="status" hidden></p>
     </div>
   </div>
+  <div class="cm-backdrop" id="cb" hidden>
+    <div class="cm-dialog" role="dialog" aria-modal="true" aria-labelledby="cb-title">
+      <div class="cm-head">
+        <div class="sym"><span class="ico" aria-hidden="true">$</span><div><b id="cb-title">Deposit</b><small id="cb-sub"></small></div></div>
+        <button type="button" id="cb-close" class="trade-close" aria-label="Close Coinbase">×</button>
+      </div>
+      <p class="small wd-msg err" id="cb-banner" role="status" hidden></p>
+      <div class="seg cb-tabs" id="cb-tabs" role="group" aria-label="Buy or sell" hidden>
+        <button type="button" class="on" aria-pressed="true">Buy</button>
+        <button type="button" disabled aria-disabled="true">Sell</button>
+      </div>
+      <p class="muted small cb-sell-note" id="cb-sell-note" hidden>Sell isn't available yet. Coinbase's cash-out needs this dashboard to send your crypto to a Coinbase address, and sending from the dashboard isn't switched on. For now, send the coins to your Coinbase account yourself and sell there.</p>
+      <label class="wd-amt" for="cb-opt">Asset and network</label>
+      <select id="cb-opt" class="sw-sel"></select>
+      <p class="muted small" id="cb-opt-note" hidden></p>
+      <div id="cb-amt-wrap" hidden>
+        <label class="wd-amt" for="cb-amt">Amount in USD (optional)</label>
+        <input id="cb-amt" class="sw-in" type="number" inputmode="decimal" min="1" max="10000" step="any" placeholder="25" />
+      </div>
+      <p class="small cb-to" id="cb-to"></p>
+      <p class="muted small" id="cb-how"></p>
+      <div class="cm-actions"><button type="button" class="swap" id="cb-go" disabled>Continue to Coinbase</button></div>
+      <p class="small wd-msg" id="cb-msg" role="status" hidden></p>
+    </div>
+  </div>
   <div class="toast" id="toast" role="status" hidden></div>
-  <script src="qrcode-generator.js?v=47"></script>
-  <script type="module" src="dashboard.js?v=47"></script>
+  <script src="qrcode-generator.js?v=48"></script>
+  <script type="module" src="dashboard.js?v=48"></script>
 </body>
 </html>

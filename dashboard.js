@@ -3,8 +3,9 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=47";
-import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi } from "./twofa.js?v=47";
+import { watchUser, signOutUser } from "./auth.js?v=48";
+import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi } from "./twofa.js?v=48";
+import { initCoinbase } from "./coinbase-pay.js?v=48";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -2692,6 +2693,7 @@ function initWallet() {
   $("wd-send").addEventListener("click", () => { const a = walletAsset(wd.sym); if (!a || !wd.routes || !wd.routes.send.ok) return; const ch = a.native ? a.chain : wd.chain; closeWalletDetail(); openSend(a.symbol, ch); });
   initSwapSend();
   initReceive();
+  initCoinbase({ API, authHeaders, openSheet, closeSheet });
   loadWalletStars();
   $("wd-orders").addEventListener("click", async (e) => {
     const b = e.target.closest("button[data-wcancel]");
