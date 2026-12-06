@@ -1,8 +1,9 @@
 // Price history for the dashboard coin/stock chart. Proxies PUBLIC market data only (no keys, no account data).
 //   GET /chart?symbol=STRK&range=1d|7d|1m|1y|all[&asset=crypto|stock][&product=STRK]
 // Auth (done in worker.js): signed-in owner (Firebase ID token + 2FA gate) or the bot Bearer sync token.
-// Crypto: Coinbase Exchange candles (USD pair), then Kraken OHLC, then CoinGecko market_chart (each is tried when the one before
-// fails or throttles our shared Cloudflare IP).  Stocks: Yahoo chart API.
+// Crypto: Coinbase Exchange candles (USD pair), then Kraken OHLC, then GeckoTerminal / DexScreener (for coins those
+// exchanges do not list, including sub-penny tokens such as BABYDOGE), then CoinGecko market_chart. Each is tried when
+// the one before fails or throttles our shared Cloudflare IP.  Stocks: Yahoo chart API.
 // Responses are cached (per isolate and in KV) so repeated taps do not hit the upstream APIs.
 // Returns {symbol, asset, range, source, points:[[unixSeconds, price], ...], fetchedAt}.
 
@@ -10,6 +11,8 @@ const CB = "https://api.exchange.coinbase.com";
 const KR = "https://api.kraken.com/0/public/OHLC";
 const KR_TICKER = "https://api.kraken.com/0/public/Ticker";
 const CG = "https://api.coingecko.com/api/v3";
+const GT = "https://api.geckoterminal.com/api/v2";
+const DS = "https://api.dexscreener.com/latest/dex";
 const YH = "https://query1.finance.yahoo.com/v8/finance/chart";
 const UA = "dap-otp-chart/1.0 (+https://digitalassetpro.io)";
 
@@ -19,7 +22,15 @@ const CB_PLAN = { "1d": { gran: 300, span: 86400 }, "7d": { gran: 3600, span: 7 
 // Kraken OHLC: {interval minutes, span seconds (null = everything Kraken has)}; returns at most the newest 720 candles.
 const KR_PLAN = { "1d": { iv: 5, span: 86400 }, "7d": { iv: 60, span: 7 * 86400 }, "1m": { iv: 240, span: 30 * 86400 }, "1y": { iv: 1440, span: 365 * 86400 }, all: { iv: 10080, span: null } };
 const KR_ALIAS = { BTC: "XBT", DOGE: "XDG" };
-const CG_DAYS = { "1d": "1", "7d": "7", "1m": "30", "1y": "365", all: "max" };
+const CG_DAYS = { "1d": "1", "7d": "7", "1m": "30", "1y": "365", all: "365" };  // public CoinGecko caps history at 365 days (days=max returns 401)
+// GeckoTerminal OHLCV: {timeframe, aggregate, span seconds (null = paginate history)}.
+const GT_PLAN = { "1d": { tf: "minute", agg: 15, span: 86400 }, "7d": { tf: "hour", agg: 1, span: 7 * 86400 }, "1m": { tf: "hour", agg: 4, span: 30 * 86400 }, "1y": { tf: "day", agg: 1, span: 365 * 86400 }, all: { tf: "day", agg: 1, span: null } };
+// Coins Coinbase/Kraken often lack. Pool is the highest-liquidity USD-quoted venue (optional; looked up if omitted).
+const DEX_TOKENS = {
+  BABYDOGE: { network: "bsc", address: "0xc748673057861a797275cd8a068abb95a902e8de", pool: "0xc736ca3d9b1e90af4230bd8f9626528b3d4e0ee0" },
+  SHIB: { network: "eth", address: "0x95ad61b0a150d79219dcf64e1e6cc01f0b64c4ce" },
+  PEPE: { network: "eth", address: "0x6982508145454ce325ddbe47a25d4ec3d2311933" },
+};
 const YH_PLAN = { "1d": ["1d", "5m"], "7d": ["5d", "30m"], "1m": ["1mo", "1h"], "1y": ["1y", "1d"], all: ["max", "1wk"] };
 const TTL_SEC = { "1d": 60, "7d": 300, "1m": 900, "1y": 3600, all: 3600 };
 const MAX_POINTS = 900;
@@ -34,10 +45,10 @@ class Unsupported extends Error {}
 
 async function getJson(url, init) {
   let r;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     r = await fetch(url, { ...init, headers: { Accept: "application/json", "User-Agent": UA, ...((init && init.headers) || {}) } });
-    // Shared Cloudflare egress IPs get throttled / bounced now and then: one short retry on 429 and 5xx.
-    if (attempt === 0 && (r.status === 429 || r.status >= 500)) { await new Promise((ok) => setTimeout(ok, 350)); continue; }
+    // Shared Cloudflare egress IPs get throttled / bounced now and then: a couple of backoff retries on 429 and 5xx.
+    if (attempt < 2 && (r.status === 429 || r.status >= 500)) { await new Promise((ok) => setTimeout(ok, (r.status === 429 ? 800 : 350) * (attempt + 1))); continue; }
     break;
   }
   if (r.status === 404) throw new Unsupported("not_found");
@@ -143,17 +154,26 @@ async function yahooSeries(symbol, range) {
   return downsample(pts);
 }
 
-export async function loadSeries(env, { symbol, asset, range, product }) {
-  if (asset === "stock") return { source: "yahoo", points: await yahooSeries(symbol, range) };
-  const prod = product || symbol;
+function cryptoSources(env, symbol, product, kind, range) {
+  const dexFirst = !!dexToken(symbol);
+  const dex = kind === "series"
+    ? [["geckoterminal", () => geckoTerminalSeries(env, symbol, range)]]
+    : [["geckoterminal", () => geckoTerminalPrice(env, symbol)], ["dexscreener", () => dexScreenerPrice(env, symbol)]];
+  const cg = kind === "series"
+    ? [["coingecko", () => geckoSeries(env, symbol, range)]]
+    : [["coingecko", () => geckoPrice(env, symbol)]];
+  const exch = kind === "series"
+    ? [["coinbase", () => coinbaseCandles(product, range)], ["kraken", () => krakenSeries(symbol, range)]]
+    : [["coinbase", () => coinbasePrice(product)], ["kraken", () => krakenPrice(symbol)]];
+  // Known DEX-only coins (BABYDOGE, SHIB, PEPE, …): skip Coinbase/Kraken 404s and try GeckoTerminal before
+  // CoinGecko, whose shared-IP rate limit is what used to blank the chart.
+  return dexFirst ? [...dex, ...cg] : [...exch, ...dex, ...cg];
+}
+
+async function firstSource(sources) {
   const errs = [];
-  const sources = [
-    ["coinbase", () => coinbaseCandles(prod, range)],
-    ["kraken", () => krakenSeries(symbol, range)],
-    ["coingecko", () => geckoSeries(env, symbol, range)],
-  ];
   for (const [name, run] of sources) {
-    try { return { source: name, points: await run() }; }
+    try { return { source: name, value: await run() }; }
     catch (e) { errs.push([name, e instanceof Unsupported ? "unsupported" : String(e && e.message || e)]); }
   }
   // Nobody has the coin: unsupported. Any source failing for another reason (blocked, rate limited, down): upstream trouble.
@@ -161,22 +181,17 @@ export async function loadSeries(env, { symbol, asset, range, product }) {
   throw new Error("upstream " + errs.map(([n, m]) => `${n}=${m}`).join(" "));
 }
 
+export async function loadSeries(env, { symbol, asset, range, product }) {
+  if (asset === "stock") return { source: "yahoo", points: await yahooSeries(symbol, range) };
+  const s = await firstSource(cryptoSources(env, symbol, product || symbol, "series", range));
+  return { source: s.source, points: s.value };
+}
+
 
 export async function loadQuote(env, { symbol, asset, product }) {
   if (asset === "stock") return { source: "yahoo", price: await yahooPrice(symbol) };
-  const prod = product || symbol;
-  const errs = [];
-  const sources = [
-    ["coinbase", () => coinbasePrice(prod)],
-    ["kraken", () => krakenPrice(symbol)],
-    ["coingecko", () => geckoPrice(env, symbol)],
-  ];
-  for (const [name, run] of sources) {
-    try { return { source: name, price: await run() }; }
-    catch (e) { errs.push([name, e instanceof Unsupported ? "unsupported" : String(e && e.message || e)]); }
-  }
-  if (errs.every(([, m]) => m === "unsupported")) throw new Unsupported("no_source");
-  throw new Error("upstream " + errs.map(([n, m]) => `${n}=${m}`).join(" "));
+  const s = await firstSource(cryptoSources(env, symbol, product || symbol, "quote"));
+  return { source: s.source, price: s.value };
 }
 
 async function coinbasePrice(product) {
@@ -202,9 +217,81 @@ async function krakenPrice(symbol) {
 async function geckoPrice(env, symbol) {
   const id = await geckoId(env, symbol);
   if (!id) throw new Unsupported("no_gecko_id");
-  const d = await getJson(`${CG}/simple/price?ids=${encodeURIComponent(id)}&vs_currencies=usd`);
+  // precision=18 keeps sub-penny coins (BABYDOGE ~1e-10) from rounding to 0.
+  const d = await getJson(`${CG}/simple/price?ids=${encodeURIComponent(id)}&vs_currencies=usd&precision=18`);
   const p = Number(d && d[id] && d[id].usd);
   if (!(p > 0)) throw new Unsupported("no_gecko_price");
+  return p;
+}
+
+function dexToken(symbol) {
+  return DEX_TOKENS[symbol] || null;
+}
+
+async function geckoTerminalPool(env, symbol) {
+  const tok = dexToken(symbol);
+  if (!tok) throw new Unsupported("no_dex_token");
+  if (tok.pool) return { network: tok.network, pool: tok.pool };
+  const key = "chart:gtpool:" + symbol;
+  const cached = await env.OTP_KV.get(key);
+  if (cached) { try { return JSON.parse(cached); } catch { /* refetch */ } }
+  const d = await getJson(`${GT}/networks/${encodeURIComponent(tok.network)}/tokens/${tok.address}/pools?page=1`);
+  const pool = d && d.data && d.data[0] && d.data[0].attributes && d.data[0].attributes.address;
+  if (!pool) throw new Unsupported("no_gt_pool");
+  const info = { network: tok.network, pool: String(pool) };
+  try { await env.OTP_KV.put(key, JSON.stringify(info), { expirationTtl: 7 * 86400 }); } catch { /* best effort */ }
+  return info;
+}
+
+async function geckoTerminalSeries(env, symbol, range) {
+  const info = await geckoTerminalPool(env, symbol);
+  const plan = GT_PLAN[range];
+  const nowSec = Math.floor(Date.now() / 1000);
+  const all = [];
+  let before = nowSec + 60;
+  const maxPages = plan.span ? 4 : 8;
+  for (let i = 0; i < maxPages; i++) {
+    const qs = new URLSearchParams({ aggregate: String(plan.agg), limit: "1000", currency: "usd", before_timestamp: String(before) });
+    let d;
+    try {
+      d = await getJson(`${GT}/networks/${encodeURIComponent(info.network)}/pools/${info.pool}/ohlcv/${plan.tf}?${qs}`);
+    } catch (e) {
+      // A later page getting throttled should not blank the chart if we already have candles.
+      if (all.length) break;
+      throw e;
+    }
+    const rows = (d && d.data && d.data.attributes && d.data.attributes.ohlcv_list) || [];
+    if (!rows.length) break;
+    for (const c of rows) all.push([Number(c[0]), Number(c[4])]);
+    const oldest = Number(rows[rows.length - 1][0]);
+    if (!Number.isFinite(oldest) || oldest >= before) break;
+    if (plan.span && oldest <= nowSec - plan.span) break;
+    before = oldest;
+    if (i + 1 < maxPages) await new Promise((ok) => setTimeout(ok, 120));
+  }
+  let pts = cleanPoints(all.sort((a, b) => a[0] - b[0]));
+  if (plan.span) pts = pts.filter((p) => p[0] >= nowSec - plan.span - 3600);
+  if (pts.length < 2) throw new Unsupported("no_gt_candles");
+  return downsample(pts);
+}
+
+async function geckoTerminalPrice(env, symbol) {
+  const tok = dexToken(symbol);
+  if (!tok) throw new Unsupported("no_dex_token");
+  const d = await getJson(`${GT}/networks/${encodeURIComponent(tok.network)}/tokens/${tok.address}`);
+  const p = Number(d && d.data && d.data.attributes && d.data.attributes.price_usd);
+  if (!(p > 0)) throw new Unsupported("no_gt_price");
+  return p;
+}
+
+async function dexScreenerPrice(env, symbol) {
+  const tok = dexToken(symbol);
+  if (!tok) throw new Unsupported("no_dex_token");
+  const d = await getJson(`${DS}/tokens/${tok.address}`);
+  const pairs = ((d && d.pairs) || []).filter((p) => Number(p.priceUsd) > 0)
+    .sort((a, b) => Number((b.liquidity && b.liquidity.usd) || 0) - Number((a.liquidity && a.liquidity.usd) || 0));
+  const p = Number(pairs[0] && pairs[0].priceUsd);
+  if (!(p > 0)) throw new Unsupported("no_dex_price");
   return p;
 }
 

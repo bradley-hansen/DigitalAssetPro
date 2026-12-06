@@ -35,7 +35,7 @@ export const CHAINS = {
     // PancakeSwap V2 Router (https://developer.pancakeswap.finance/contracts/v2/addresses); WETH() = WBNB
     router: "0x10ED43C718714eb63d5aA57B78B54704E256024E", wrapped: "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c",
     txType: 0, explorer: "https://bscscan.com/tx/", gasUnits: { buy: 220000, approve: 60000, sell: 230000 } },
-  eth: { id: 1, label: "ETH", native: "ETH", rpcs: ["https://ethereum-rpc.publicnode.com", "https://eth.llamarpc.com", "https://cloudflare-eth.com"],
+  eth: { id: 1, label: "ETH", native: "ETH", rpcs: ["https://ethereum-rpc.publicnode.com", "https://1rpc.io/eth", "https://eth.llamarpc.com", "https://cloudflare-eth.com"],
     // Uniswap V2 Router02 (https://docs.uniswap.org/contracts/v2/reference/smart-contracts/v2-deployments); WETH() = WETH9
     router: "0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D", wrapped: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
     txType: 2, explorer: "https://etherscan.io/tx/", gasUnits: { buy: 170000, approve: 55000, sell: 190000 } },
@@ -47,14 +47,15 @@ export const TOKENS = {
   BABYDOGE: { name: "Baby Doge", title: "Baby Doge Wallet", decimals: 9, trade: "bsc", gecko: "baby-doge-coin",
     addrs: { bsc: "0xc748673057861a797275CD8A068AbB95A902e8de", eth: "0xAC57De9C1A09FeC648E93EB98875B212DB0d460B", base: "0x58ecEF26335Af7b04A998105a6603B0Dc475aF33" },
     solana: "7dUKUopcNWW6CcU4eRxCHh1uiMh32zDrmGf6ufqhxann",
-    networks: [["bsc", "BSC (BEP-20)"], ["eth", "ETH (ERC-20)"], ["base", "BASE"], ["solana", "SOLANA (SPL)"]] },
+    ton: "EQCWDj49HFInSwSk49eAo476E1YBywLoFuSZ6OO3x7jmP2jn",
+    networks: [["bsc", "BSC (BEP-20)"], ["eth", "ETH (ERC-20)"], ["base", "BASE"], ["solana", "SOLANA (SPL)"], ["ton", "TON"]] },
   SHIB: { name: "Shiba Inu", title: "Shiba Inu Wallet", decimals: 18, trade: "eth", gecko: "shiba-inu",
     addrs: { eth: "0x95aD61b0a150d79219dCF64E1E6Cc01f0B64C4cE" }, networks: [["eth", "ETH (ERC-20)"]] },
   PEPE: { name: "Pepe", title: "Pepe Wallet", decimals: 18, trade: "eth", gecko: "pepe",
     addrs: { eth: "0x6982508145454Ce325dDbE47a25d4ec3d2311933" }, networks: [["eth", "ETH (ERC-20)"]] },
 };
 const NATIVE_GECKO = { BNB: "binancecoin", ETH: "ethereum" };
-export const TOKEN_EXPLORERS = { bsc: ["BscScan", "https://bscscan.com/token/"], eth: ["Etherscan", "https://etherscan.io/token/"], base: ["BaseScan", "https://basescan.org/token/"], solana: ["Solscan", "https://solscan.io/token/"] };
+export const TOKEN_EXPLORERS = { bsc: ["BscScan", "https://bscscan.com/token/"], eth: ["Etherscan", "https://etherscan.io/token/"], base: ["BaseScan", "https://basescan.org/token/"], solana: ["Solscan", "https://solscan.io/token/"], ton: ["Tonviewer", "https://tonviewer.com/"] };
 
 export const DEFAULT_CONFIG = { address: null, maxTradeUsd: 25, maxDailyUsd: 50, slippagePct: 3, gasReserveBnb: 0.002, gasReserveEth: 0.002, costBasisUsd: {} };
 const HARD = { maxTradeUsd: 100, maxDailyUsd: 250, slippagePct: 15 };   // config ceilings
@@ -119,9 +120,14 @@ export async function rpc(chainKey, method, params) {
       if (!r.ok) { lastErr = new Error("rpc_http_" + r.status); continue; }
       const d = await r.json();
       if (d.error) {
-        const e = new Error("rpc_error: " + String(d.error.message || "").slice(0, 160)); e.rpc = true;
-        // Node-level errors (reverts, nonce, insufficient funds) are the same on every RPC: do not retry those.
-        if (method === "eth_sendRawTransaction" || method === "eth_estimateGas" || method === "eth_call") throw e;
+        const msg = String(d.error.message || "");
+        const e = new Error("rpc_error: " + msg.slice(0, 160)); e.rpc = true;
+        // Reverts / nonce / insufficient funds are the same on every node. Transient "Internal error"
+        // replies (cloudflare-eth, a flaky public RPC) should try the next URL — this is what used to
+        // surface as eth:BABYDOGE balance errors when the first working node wasn't reached.
+        const fatal = method === "eth_sendRawTransaction"
+          || ((method === "eth_estimateGas" || method === "eth_call") && /revert|execution reverted|insufficient funds|nonce too (low|high)|replacement transaction/i.test(msg));
+        if (fatal) throw e;
         lastErr = e; continue;
       }
       return d.result;
@@ -175,7 +181,22 @@ async function tokenUsd(sym) {
       const p = toUnits(out, 18) / 1e6 * n;
       if (p > 0) return p;
     } catch { /* fallback */ }
-    const r = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${t.gecko}&vs_currencies=usd`, { headers: { Accept: "application/json" } });
+    try {
+      const r = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${t.addrs[t.trade]}`, { headers: { Accept: "application/json" } });
+      if (r.ok) {
+        const pairs = (((await r.json()).pairs) || []).filter((x) => Number(x.priceUsd) > 0)
+          .sort((a, b) => Number((b.liquidity && b.liquidity.usd) || 0) - Number((a.liquidity && a.liquidity.usd) || 0));
+        const d = Number(pairs[0] && pairs[0].priceUsd);
+        if (d > 0) return d;
+      }
+    } catch { /* next */ }
+    try {
+      const net = t.trade === "bsc" ? "bsc" : "eth";
+      const r = await fetch(`https://api.geckoterminal.com/api/v2/networks/${net}/tokens/${t.addrs[t.trade]}`, { headers: { Accept: "application/json" } });
+      const d = r.ok ? Number((((await r.json()).data || {}).attributes || {}).price_usd) : NaN;
+      if (d > 0) return d;
+    } catch { /* next */ }
+    const r = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${t.gecko}&vs_currencies=usd&precision=18`, { headers: { Accept: "application/json" } });
     const p = r.ok ? Number(((await r.json())[t.gecko] || {}).usd) : NaN;
     if (!(p > 0)) throw new Error("price_unavailable");
     return p;
@@ -256,6 +277,7 @@ export async function walletView(env) {
     for (const [sym, t] of Object.entries(TOKENS)) {
       const nets = await Promise.all(t.networks.map(async ([chain, label]) => {
         if (chain === "solana") return { chain, label, address: t.solana, explorerName: TOKEN_EXPLORERS.solana[0], explorerUrl: TOKEN_EXPLORERS.solana[1] + t.solana, qty: 0, value: 0, supported: false, tradable: false, note: "Solana isn't supported by this EVM wallet" };
+        if (chain === "ton") return { chain, label, address: t.ton, explorerName: TOKEN_EXPLORERS.ton[0], explorerUrl: TOKEN_EXPLORERS.ton[1] + t.ton, qty: 0, value: 0, supported: false, tradable: false, note: "TON isn't supported by this EVM wallet" };
         const w = await safe(chain + ":" + sym, () => erc20Balance(chain, t.addrs[chain], addr));
         const qty = w == null ? null : toUnits(w, t.decimals);
         return { chain, label, address: t.addrs[chain], explorerName: TOKEN_EXPLORERS[chain][0], explorerUrl: TOKEN_EXPLORERS[chain][1] + t.addrs[chain], qty, value: qty != null && tokPx[sym] ? round(qty * tokPx[sym], 2) : null, supported: true, tradable: chain === t.trade };

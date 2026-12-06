@@ -3,8 +3,8 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=33";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=33";
+import { watchUser, signOutUser } from "./auth.js?v=34";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=34";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -1322,7 +1322,10 @@ function renderWalletDetail() {
   // Contract addresses (native coins have none)
   const cl = $("wd-contracts"); cl.replaceChildren();
   if (a.native) cl.append(el("li", "muted", "Native coin, no contract"));
-  else for (const n of nets) if (n.address) cl.append(contractRow(CHIP[n.chain] === "BASE" ? "Base" : CHIP[n.chain] === "SOLANA" ? "Solana" : CHIP[n.chain] === "ETH" ? "Ethereum" : "BSC", n.address, n.explorerName, n.explorerUrl));
+  else {
+    const CA_LABEL = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana", ton: "TON" };
+    for (const n of nets) if (n.address) cl.append(contractRow(CA_LABEL[n.chain] || n.label || n.chain, n.address, n.explorerName, n.explorerUrl));
+  }
   // Trade box (BABYDOGE on BSC; SHIB/PEPE on Ethereum)
   const tradable = !a.native && WALLET_TRADABLE.includes(a.symbol);
   const tb = $("wd-trade"); tb.hidden = !tradable;
@@ -2273,11 +2276,32 @@ const cmFmtAxis = {
 };
 const cmFmtTip = ET_FMT({ month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
 
-/** Price with enough decimals for sub-dollar coins (STRK $0.0501); deltas keep two significant digits. */
-function chartMoney(n, delta = false) {
+// Official contract addresses shown in the asset detail modal when the coin has one (BTC and other natives have none).
+const CONTRACTS = {
+  BABYDOGE: [
+    { label: "BSC", address: "0xc748673057861a797275cd8a068abb95a902e8de", explorerName: "BscScan", explorerUrl: "https://bscscan.com/token/0xc748673057861a797275cd8a068abb95a902e8de" },
+    { label: "Ethereum", address: "0xac57de9c1a09fec648e93eb98875b212db0d460b", explorerName: "Etherscan", explorerUrl: "https://etherscan.io/token/0xac57de9c1a09fec648e93eb98875b212db0d460b" },
+    { label: "Base", address: "0x58ecef26335af7b04a998105a6603b0dc475af33", explorerName: "BaseScan", explorerUrl: "https://basescan.org/token/0x58ecef26335af7b04a998105a6603b0dc475af33" },
+    { label: "Solana", address: "7dUKUopcNWW6CcU4eRxCHh1uiMh32zDrmGf6ufqhxann", explorerName: "Solscan", explorerUrl: "https://solscan.io/token/7dUKUopcNWW6CcU4eRxCHh1uiMh32zDrmGf6ufqhxann" },
+    { label: "TON", address: "EQCWDj49HFInSwSk49eAo476E1YBywLoFuSZ6OO3x7jmP2jn", explorerName: "Tonviewer", explorerUrl: "https://tonviewer.com/EQCWDj49HFInSwSk49eAo476E1YBywLoFuSZ6OO3x7jmP2jn" },
+  ],
+  SHIB: [
+    { label: "Ethereum", address: "0x95ad61b0a150d79219dcf64e1e6cc01f0b64c4ce", explorerName: "Etherscan", explorerUrl: "https://etherscan.io/token/0x95ad61b0a150d79219dcf64e1e6cc01f0b64c4ce" },
+  ],
+  PEPE: [
+    { label: "Ethereum", address: "0x6982508145454ce325ddbe47a25d4ec3d2311933", explorerName: "Etherscan", explorerUrl: "https://etherscan.io/token/0x6982508145454ce325ddbe47a25d4ec3d2311933" },
+  ],
+};
+
+/** Price with enough decimals for sub-dollar coins (STRK $0.0501, BABYDOGE ~1e-10); deltas keep two significant digits.
+ *  compact: scientific notation for tight chart axis labels (the headline keeps the long decimal form). */
+function chartMoney(n, delta = false, compact = false) {
   if (!Number.isFinite(n)) return "—";
   const abs = Math.abs(n);
-  if (abs > 0 && abs < 0.0001) return (n < 0 ? "-$" : "$") + abs.toLocaleString("en-US", { maximumSignificantDigits: 4, minimumSignificantDigits: 4 }).replace(/^-/, "");
+  if (abs > 0 && abs < 0.0001) {
+    if (compact) return (n < 0 ? "-$" : "$") + abs.toExponential(3).replace(/e\+?(-?)0*(\d+)/, "e$1$2");
+    return (n < 0 ? "-$" : "$") + abs.toLocaleString("en-US", { maximumSignificantDigits: 4, minimumSignificantDigits: 4 }).replace(/^-/, "");
+  }
   let max = abs >= 1 ? 2 : abs >= 0.01 ? 4 : 6;
   if (delta && abs > 0 && abs < 1) max = Math.min(8, Math.max(2, 1 - Math.floor(Math.log10(abs)) + 1));
   const min = !delta && abs < 1 ? max : Math.min(2, max);   // sub-dollar prices keep fixed decimals so axis labels line up
@@ -2309,6 +2333,72 @@ async function cmCoinbaseDirect(product, range) {
   return { source: "coinbase", points: out };
 }
 
+const CM_GECKO = { BTC: "bitcoin", ETH: "ethereum", SOL: "solana", ZEC: "zcash", XRP: "ripple", DOGE: "dogecoin", ADA: "cardano", LINK: "chainlink", STRK: "starknet", BABYDOGE: "baby-doge-coin", SHIB: "shiba-inu", PEPE: "pepe", BNB: "binancecoin" };
+const CM_CG_DAYS = { "1d": "1", "7d": "7", "1m": "30", "1y": "365", all: "365" };
+const CM_DEX = {
+  BABYDOGE: { network: "bsc", address: "0xc748673057861a797275cd8a068abb95a902e8de", pool: "0xc736ca3d9b1e90af4230bd8f9626528b3d4e0ee0" },
+  SHIB: { network: "eth", address: "0x95ad61b0a150d79219dcf64e1e6cc01f0b64c4ce" },
+  PEPE: { network: "eth", address: "0x6982508145454ce325ddbe47a25d4ec3d2311933" },
+};
+const CM_GT_PLAN = { "1d": { tf: "minute", agg: 15, span: 86400 }, "7d": { tf: "hour", agg: 1, span: 7 * 86400 }, "1m": { tf: "hour", agg: 4, span: 30 * 86400 }, "1y": { tf: "day", agg: 1, span: 365 * 86400 }, all: { tf: "day", agg: 1, span: null } };
+
+function cmCleanPts(pts) {
+  const out = []; let lastT = -1;
+  for (const p of pts) {
+    const tm = Math.round(Number(p[0])), v = Number(p[1]);
+    if (!Number.isFinite(tm) || !Number.isFinite(v) || v <= 0 || tm <= lastT) continue;
+    out.push([tm, v]); lastT = tm;
+  }
+  return out;
+}
+
+async function cmGeckoDirect(sym, range) {
+  const id = CM_GECKO[sym];
+  if (!id) throw new Error("no gecko id");
+  const d = await getJson(`${CG_API}/coins/${encodeURIComponent(id)}/market_chart?vs_currency=usd&days=${CM_CG_DAYS[range] || "7"}`);
+  const pts = cmCleanPts(((d && d.prices) || []).map((p) => [Number(p[0]) / 1000, Number(p[1])]));
+  if (pts.length < 2) throw new Error("no gecko candles");
+  return { source: "coingecko", points: pts };
+}
+
+async function cmGtDirect(sym, range) {
+  const tok = CM_DEX[sym];
+  if (!tok) throw new Error("no dex token");
+  let pool = tok.pool;
+  if (!pool) {
+    const d = await getJson(`https://api.geckoterminal.com/api/v2/networks/${tok.network}/tokens/${tok.address}/pools?page=1`);
+    pool = d && d.data && d.data[0] && d.data[0].attributes && d.data[0].attributes.address;
+    if (!pool) throw new Error("no gt pool");
+  }
+  const plan = CM_GT_PLAN[range];
+  const nowSec = Math.floor(Date.now() / 1000);
+  const all = [];
+  let before = nowSec + 60;
+  const maxPages = plan.span ? 4 : 8;
+  for (let i = 0; i < maxPages; i++) {
+    const qs = new URLSearchParams({ aggregate: String(plan.agg), limit: "1000", currency: "usd", before_timestamp: String(before) });
+    let d;
+    try {
+      d = await getJson(`https://api.geckoterminal.com/api/v2/networks/${tok.network}/pools/${pool}/ohlcv/${plan.tf}?${qs}`);
+    } catch (e) {
+      if (all.length) break;
+      throw e;
+    }
+    const rows = (d && d.data && d.data.attributes && d.data.attributes.ohlcv_list) || [];
+    if (!rows.length) break;
+    for (const c of rows) all.push([Number(c[0]), Number(c[4])]);
+    const oldest = Number(rows[rows.length - 1][0]);
+    if (!Number.isFinite(oldest) || oldest >= before) break;
+    if (plan.span && oldest <= nowSec - plan.span) break;
+    before = oldest;
+    if (i + 1 < maxPages) await new Promise((ok) => setTimeout(ok, 120));
+  }
+  let pts = cmCleanPts(all.sort((a, b) => a[0] - b[0]));
+  if (plan.span) pts = pts.filter((p) => p[0] >= nowSec - plan.span - 3600);
+  if (pts.length < 2) throw new Error("no gt candles");
+  return { source: "geckoterminal", points: pts };
+}
+
 /** -> { points, source } or throws Error with .code "unsupported" | "unavailable" */
 async function cmLoadSeries(sym, asset, range, product) {
   const key = `${asset}:${sym}:${range}`;
@@ -2323,7 +2413,9 @@ async function cmLoadSeries(sym, asset, range, product) {
     else if (r.status === 404) unsupported = true;
   } catch { /* try the browser fallback below */ }
   if (!data && asset === "crypto") {
-    try { data = await cmCoinbaseDirect(product || sym, range); unsupported = false; } catch { /* keep the Worker's verdict */ }
+    try { data = await cmGtDirect(sym, range); unsupported = false; } catch { /* next */ }
+    if (!data) { try { data = await cmGeckoDirect(sym, range); unsupported = false; } catch { /* next */ } }
+    if (!data) { try { data = await cmCoinbaseDirect(product || sym, range); unsupported = false; } catch { /* keep the Worker's verdict */ } }
   }
   if (!data) { const e = new Error(unsupported ? "unsupported" : "unavailable"); e.code = unsupported ? "unsupported" : "unavailable"; throw e; }
   cmSeriesCache.set(key, { at: Date.now(), data });
@@ -2373,24 +2465,26 @@ function cmDraw() {
   if (!d) return;
   const pts = d.points;
   const W = Math.max(260, box.clientWidth), H = Math.max(160, box.clientHeight);
-  const padL = 6, padR = 58, padT = 10, padB = 22;
   const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
   const x0 = xs[0], x1 = xs[xs.length - 1];
   let lo = Math.min(...ys), hi = Math.max(...ys);
   if (hi === lo) { hi += Math.abs(hi) * 0.01 || 1; lo -= Math.abs(lo) * 0.01 || 1; }
   const pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
+  const fmt = cm.asset === "stock" ? money : chartMoney;
+  const axisFmt = cm.asset === "stock" ? money : (n) => chartMoney(n, false, true);
+  const padL = 6, padT = 10, padB = 22;
+  const padR = Math.max(58, Math.min(96, 10 + Math.max(axisFmt(hi).length, axisFmt(lo).length) * 6.6));
   const sx = (t) => padL + ((t - x0) / (x1 - x0 || 1)) * (W - padL - padR);
   const sy = (v) => padT + (1 - (v - lo) / (hi - lo)) * (H - padT - padB);
   const ch = rangeChange(pts);
   const color = ch && ch.abs < 0 ? "#ff5d6c" : "#22e3a0";
   const line = pts.map((p, i) => `${i ? "L" : "M"}${sx(p[0]).toFixed(1)},${sy(p[1]).toFixed(1)}`).join("");
   const area = `${line}L${sx(x1).toFixed(1)},${H - padB}L${sx(x0).toFixed(1)},${H - padB}Z`;
-  const fmt = cm.asset === "stock" ? money : chartMoney;
   let g = "";
   for (let i = 0; i < 4; i++) {
     const v = hi - ((hi - lo) * (i + 0.5)) / 4 ;
     const y = sy(v);
-    g += `<line class="cm-grid" x1="${padL}" x2="${W - padR}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}"/><text class="cm-axis" x="${W - padR + 6}" y="${(y + 3.5).toFixed(1)}">${fmt(v)}</text>`;
+    g += `<line class="cm-grid" x1="${padL}" x2="${W - padR}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}"/><text class="cm-axis" x="${W - padR + 6}" y="${(y + 3.5).toFixed(1)}">${axisFmt(v)}</text>`;
   }
   const af = cmFmtAxis[cm.range];
   for (let i = 0; i < 4; i++) {
@@ -2448,13 +2542,23 @@ async function cmLoad() {
     cm.data = data;
     cmSetMsg("");
     cmRenderHead(); cmDraw();
-    const src = { coinbase: "Coinbase", kraken: "Kraken", coingecko: "CoinGecko", yahoo: "Yahoo Finance" }[data.source] || "";
+    const src = { coinbase: "Coinbase", kraken: "Kraken", coingecko: "CoinGecko", geckoterminal: "GeckoTerminal", dexscreener: "DexScreener", yahoo: "Yahoo Finance" }[data.source] || "";
     const last = data.points[data.points.length - 1][0];
     $("cm-src").textContent = `${src ? "Data: " + src + " · " : ""}updated ${cmFmtTip.format(new Date(last * 1000))} ET · indicative, not Robinhood's order price.`;
   } catch (e) {
     if (mine !== cm.seq || !cm.open) return;
     cmSetMsg(e.code === "unsupported" ? `No price history is available for ${sym}.` : "Price history is temporarily unavailable. Try again in a moment.");
   }
+}
+
+function cmRenderContracts() {
+  const box = $("cm-contracts"), list = $("cm-ca-list");
+  if (!box || !list) return;
+  const rows = CONTRACTS[cm.sym] || [];
+  list.replaceChildren();
+  if (!rows.length) { box.hidden = true; return; }
+  for (const r of rows) list.append(contractRow(r.label, r.address, r.explorerName, r.explorerUrl));
+  box.hidden = false;
 }
 
 function openChart(sym, asset, opts = {}) {
@@ -2473,6 +2577,7 @@ function openChart(sym, asset, opts = {}) {
   const fromWallet = !!(opts.wallet && WALLET_TRADABLE.includes(sym));
   $("cm-buy").dataset.wallet = fromWallet ? "1" : ""; $("cm-sell").dataset.wallet = fromWallet ? "1" : "";
   cmRenderPosition();
+  cmRenderContracts();
   if (opts.wallet) { $("cm-pos").hidden = true; $("cm-sell").hidden = !fromWallet; $("cm-buy").hidden = !fromWallet; } else $("cm-buy").hidden = false;
   $("cm").hidden = false;
   document.body.classList.add("cm-lock");
@@ -2493,6 +2598,14 @@ function initChartModal() {
   if (!m) return;
   $("cm-close").addEventListener("click", closeChart);
   m.addEventListener("click", (e) => { if (e.target === m) closeChart(); });
+  const caList = $("cm-ca-list");
+  if (caList) caList.addEventListener("click", async (e) => {
+    const b = e.target.closest("button[data-copy]");
+    if (!b) return;
+    const ok = await copyText(b.dataset.copy);
+    b.textContent = ok ? "Copied" : "Copy failed";
+    setTimeout(() => { b.textContent = "Copy"; }, 1500);
+  });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape" && cm.open) closeChart(); });
   $("cm-ranges").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-r]");
