@@ -132,10 +132,10 @@ function isFatalRpc(method, msg) {
     || ((method === "eth_estimateGas" || method === "eth_call") && /revert|execution reverted|insufficient funds|nonce too (low|high)|replacement transaction/i.test(msg));
 }
 
-async function fetchRpc(url, method, params) {
+async function fetchRpc(url, method, params, timeoutMs = RPC_TIMEOUT_MS) {
   const id = rpcSeq++;
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), RPC_TIMEOUT_MS);
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const r = await rpcFetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }), signal: ctrl.signal });
     const text = await r.text();
@@ -232,9 +232,13 @@ const SOL_NO_TATUM = /^(getTokenAccountsByOwner|getSignaturesForAddress|getProgr
 export async function solRpc(method, params) {
   const urls = SOL_RPCS.filter((u) => !(SOL_NO_TATUM.test(method) && /tatum\.io/.test(u)));
   let lastErr;
-  for (const url of urls) {
-    try { return await fetchRpc(url, method, params); }
-    catch (e) { lastErr = e; }
+  // Two passes: public gateways rate-limit and time out at random, so retry the list once after a short pause.
+  for (let pass = 0; pass < 2; pass++) {
+    for (const url of urls) {
+      try { return await fetchRpc(url, method, params, 6000); }
+      catch (e) { lastErr = e; }
+    }
+    if (pass === 0) await sleep(350);
   }
   throw lastErr || new Error("rpc_failed");
 }
@@ -336,20 +340,18 @@ async function solAtaAmount(owner, mint, tokenProgram) {
 }
 
 async function solTokenBalance(owner, mint, decimals) {
-  // Prefer getAccountInfo on the ATAs: PublicNode allows it, and a missing account is qty 0.
-  // Do not fail the whole read if one token program's RPC flakes — keep any ATA that answered.
-  // Race getTokenAccountsByOwner too, in case a non-ATA token account exists and official RPC allows it.
-  const ataP = Promise.all([SPL_TOKEN, SPL_TOKEN_2022].map((prog) => solAtaAmount(owner, mint, prog).then((x) => x, () => null)));
-  const idxP = solRpc("getTokenAccountsByOwner", [owner, { mint }, { encoding: "jsonParsed", commitment: "confirmed" }])
-    .then((r) => sumSplAccounts((r && r.value) || [], decimals), () => null);
-  const [parts, indexed] = await Promise.all([ataP, idxP]);
-  const good = parts.filter((x) => x);
+  // getAccountInfo on the ATAs first (a missing account is qty 0). Sequential, so one burst doesn't trip a
+  // public rate limit. getTokenAccountsByOwner is only the fallback (a non-ATA token account).
+  const good = [];
+  for (const prog of [SPL_TOKEN, SPL_TOKEN_2022]) {
+    try { good.push(await solAtaAmount(owner, mint, prog)); } catch { /* try the next program */ }
+  }
   if (good.length) {
     const dec = good.find((x) => x.dec != null)?.dec ?? decimals;
     return toUnits(good.reduce((s, x) => s + x.raw, 0n), dec);
   }
-  if (indexed != null) return indexed;
-  throw new Error("sol_token_balance");
+  const r = await solRpc("getTokenAccountsByOwner", [owner, { mint }, { encoding: "jsonParsed", commitment: "confirmed" }]);
+  return sumSplAccounts((r && r.value) || [], decimals);
 }
 
 

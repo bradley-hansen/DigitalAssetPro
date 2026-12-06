@@ -389,7 +389,7 @@ async function loadChainActivity(env, chain, address, prices) {
   }
 }
 
-const SOL_CACHE_KEY = (addr) => "activity:chain:solana:v3:" + String(addr || "");
+const SOL_CACHE_KEY = (addr) => "activity:chain:solana:v4:" + String(addr || "");
 const SOL_SIG_LIMIT = 12;
 const pubkey = (k) => typeof k === "string" ? k : (k && (k.pubkey || k.toString())) || "";
 
@@ -477,11 +477,32 @@ async function loadSolActivity(env, solAddr, prices) {
       }
     }
     const list = [...bySig.values()].sort((a, b) => (b.blockTime || 0) - (a.blockTime || 0)).slice(0, SOL_SIG_LIMIT);
+    // Finalized transactions never change: keep each slimmed tx in KV by signature, so a later flaky RPC read
+    // can't drop it, and fetch only the ones we don't have yet (retrying each).
+    const slim = (tx) => ({ blockTime: tx.blockTime, meta: { err: tx.meta.err, fee: tx.meta.fee, preBalances: tx.meta.preBalances, postBalances: tx.meta.postBalances, preTokenBalances: tx.meta.preTokenBalances || [], postTokenBalances: tx.meta.postTokenBalances || [] }, transaction: { signatures: tx.transaction.signatures, message: { accountKeys: ((tx.transaction.message || {}).accountKeys || []).map(pubkey) } } });
+    const getTx = async (sig) => {
+      const k = "activity:soltx:" + sig;
+      try { const c = JSON.parse((await env.OTP_KV.get(k)) || "null"); if (c && c.meta) return c; } catch { /* refetch */ }
+      for (let n = 0; n < 3; n++) {
+        try {
+          const tx = await solRpc("getTransaction", [sig, { encoding: "jsonParsed", maxSupportedTransactionVersion: 0, commitment: "confirmed" }]);
+          if (tx && tx.meta) { const sl = slim(tx); try { await env.OTP_KV.put(k, JSON.stringify(sl), { expirationTtl: 90 * 86400 }); } catch { /* best effort */ } return sl; }
+        } catch { /* retry */ }
+        await new Promise((r) => setTimeout(r, 300 * (n + 1)));
+      }
+      return null;
+    };
     const rows = [];
-    for (let i = 0; i < list.length; i += 4) {
-      const chunk = list.slice(i, i + 4);
-      const txs = await Promise.all(chunk.map((s) => solRpc("getTransaction", [s.signature, { encoding: "jsonParsed", maxSupportedTransactionVersion: 0, commitment: "confirmed" }]).catch(() => null)));
-      for (const tx of txs) rows.push(...rowsFromSolTx(tx, solAddr, prices));
+    let missing = 0;
+    for (let i = 0; i < list.length; i += 3) {
+      const txs = await Promise.all(list.slice(i, i + 3).map((s) => getTx(s.signature)));
+      for (const tx of txs) { if (!tx) missing++; else rows.push(...rowsFromSolTx(tx, solAddr, prices)); }
+    }
+    if (missing) {
+      // Partial: don't cache it as complete. Fall back to last-good rows for what's missing.
+      const prev = cached && Array.isArray(cached.rows) ? cached.rows : [];
+      const have = new Set(rows.map((r) => r.id));
+      return { rows: [...rows, ...prev.filter((r) => !have.has(r.id)).map((r) => ({ ...r, stale: true }))], stale: true, error: "sol_partial" };
     }
     try { await env.OTP_KV.put(key, JSON.stringify({ at: new Date().toISOString(), rows }), { expirationTtl: 7 * 86400 }); } catch { /* best effort */ }
     return { rows, stale: false, error: null };
