@@ -2,10 +2,11 @@
 //   GET /chart?symbol=STRK&range=1d|7d|1m|1y|all[&asset=crypto|stock][&product=STRK]
 // Auth (done in worker.js): signed-in owner (Firebase ID token + 2FA gate) or the bot Bearer sync token.
 // Crypto: Coinbase Exchange candles (USD pair), then Kraken OHLC, then GeckoTerminal / DexScreener (for coins those
-// exchanges do not list, including sub-penny tokens such as BABYDOGE), then CoinGecko market_chart. Each is tried when
-// the one before fails or throttles our shared Cloudflare IP.  Stocks: Yahoo chart API.
+// exchanges do not list, including sub-penny tokens such as BABYDOGE), then CoinGecko market_chart / OHLC. Each is
+// tried when the one before fails or throttles our shared Cloudflare IP.  Stocks: Yahoo chart API (includes OHLC).
 // Responses are cached (per isolate and in KV) so repeated taps do not hit the upstream APIs.
-// Returns {symbol, asset, range, source, points:[[unixSeconds, price], ...], fetchedAt}.
+// Returns {symbol, asset, range, source, points:[[unixSeconds, close], ...], candles:[[t,o,h,l,c], ...]|null, fetchedAt}.
+// candles is null when the source has no real OHLC (never fabricated from line points).
 
 const CB = "https://api.exchange.coinbase.com";
 const KR = "https://api.kraken.com/0/public/OHLC";
@@ -77,6 +78,48 @@ function cleanPoints(pts) {
   return out;
 }
 
+// Real OHLC only: [t, open, high, low, close]. High/low are sanitized to include the body, never invented.
+function cleanCandles(rows) {
+  const out = [];
+  let lastT = -1;
+  for (const r of rows) {
+    const t = Math.round(Number(r[0]));
+    const o = Number(r[1]), h = Number(r[2]), l = Number(r[3]), c = Number(r[4]);
+    if (!Number.isFinite(t) || t <= lastT) continue;
+    if (![o, h, l, c].every((v) => Number.isFinite(v) && v > 0)) continue;
+    out.push([t, o, Math.max(o, h, l, c), Math.min(o, h, l, c), c]);
+    lastT = t;
+  }
+  return out;
+}
+
+// Bucket adjacent real candles so highs and lows survive (do not skip bars).
+function downsampleCandles(cands, max = MAX_POINTS) {
+  if (!cands || cands.length <= max) return cands || [];
+  const out = [];
+  const step = cands.length / max;
+  for (let i = 0; i < max; i++) {
+    const a = Math.floor(i * step);
+    const b = Math.max(Math.floor((i + 1) * step), a + 1);
+    const slice = cands.slice(a, b);
+    if (!slice.length) continue;
+    let hi = slice[0][2], lo = slice[0][3];
+    for (const c of slice) { if (c[2] > hi) hi = c[2]; if (c[3] < lo) lo = c[3]; }
+    out.push([slice[0][0], slice[0][1], hi, lo, slice[slice.length - 1][4]]);
+  }
+  return out;
+}
+
+function packSeries(points, candles) {
+  const cands = candles && candles.length ? downsampleCandles(candles) : null;
+  return { points: downsample(points), candles: cands && cands.length ? cands : null };
+}
+
+function asSeries(value) {
+  if (Array.isArray(value)) return { points: value, candles: null };
+  return { points: value.points, candles: value.candles || null };
+}
+
 // Coinbase candles are [time, low, high, open, close, volume], newest first, at most 300 per request.
 async function coinbaseCandles(product, range) {
   const plan = CB_PLAN[range];
@@ -87,7 +130,7 @@ async function coinbaseCandles(product, range) {
     const qs = new URLSearchParams({ granularity: String(plan.gran), start: new Date(startSec * 1000).toISOString(), end: new Date(endSec * 1000).toISOString() });
     const rows = await getJson(`${CB}/products/${encodeURIComponent(product)}-USD/candles?${qs}`);
     if (!Array.isArray(rows)) throw new Error("bad_candles");
-    for (const c of rows) all.push([Number(c[0]), Number(c[4])]);
+    for (const c of rows) all.push([Number(c[0]), Number(c[3]), Number(c[2]), Number(c[1]), Number(c[4])]);
     return rows.length;
   };
   if (plan.span) {
@@ -101,9 +144,10 @@ async function coinbaseCandles(product, range) {
       end -= chunkSec;
     }
   }
-  const pts = cleanPoints(all.sort((a, b) => a[0] - b[0]));
+  const candles = cleanCandles(all.sort((a, b) => a[0] - b[0]));
+  const pts = candles.map((c) => [c[0], c[4]]);
   if (pts.length < 2) throw new Unsupported("no_candles");
-  return downsample(pts);
+  return packSeries(pts, candles);
 }
 
 async function krakenSeries(symbol, range) {
@@ -117,9 +161,10 @@ async function krakenSeries(symbol, range) {
   }
   const res = d && d.result;
   const key = res && Object.keys(res).find((k) => k !== "last");
-  const pts = cleanPoints(((key && res[key]) || []).map((c) => [Number(c[0]), Number(c[4])]));
+  const candles = cleanCandles(((key && res[key]) || []).map((c) => [Number(c[0]), Number(c[1]), Number(c[2]), Number(c[3]), Number(c[4])]));
+  const pts = candles.map((c) => [c[0], c[4]]);
   if (pts.length < 2) throw new Unsupported("no_kraken_candles");
-  return downsample(pts);
+  return packSeries(pts, candles);
 }
 
 async function geckoId(env, symbol) {
@@ -138,10 +183,26 @@ async function geckoId(env, symbol) {
 async function geckoSeries(env, symbol, range) {
   const id = await geckoId(env, symbol);
   if (!id) throw new Unsupported("no_gecko_id");
-  const d = await getJson(`${CG}/coins/${encodeURIComponent(id)}/market_chart?vs_currency=usd&days=${CG_DAYS[range]}`);
-  const pts = cleanPoints(((d && d.prices) || []).map((p) => [Number(p[0]) / 1000, Number(p[1])]));
-  if (pts.length < 2) throw new Unsupported("no_prices");
-  return downsample(pts);
+  const days = CG_DAYS[range];
+  const chartP = getJson(`${CG}/coins/${encodeURIComponent(id)}/market_chart?vs_currency=usd&days=${days}`);
+  const ohlcP = getJson(`${CG}/coins/${encodeURIComponent(id)}/ohlc?vs_currency=usd&days=${days}`);
+  const [chartR, ohlcR] = await Promise.allSettled([chartP, ohlcP]);
+  let pts = [];
+  if (chartR.status === "fulfilled") {
+    pts = cleanPoints(((chartR.value && chartR.value.prices) || []).map((p) => [Number(p[0]) / 1000, Number(p[1])]));
+  }
+  let candles = null;
+  if (ohlcR.status === "fulfilled" && Array.isArray(ohlcR.value)) {
+    const raw = cleanCandles(ohlcR.value.map((c) => [Number(c[0]) / 1000, c[1], c[2], c[3], c[4]]));
+    if (raw.length) candles = raw;
+  }
+  if (pts.length < 2 && candles && candles.length) pts = candles.map((c) => [c[0], c[4]]);
+  if (pts.length < 2) {
+    if (chartR.status === "rejected") throw chartR.reason;
+    if (ohlcR.status === "rejected") throw ohlcR.reason;
+    throw new Unsupported("no_prices");
+  }
+  return packSeries(pts, candles);
 }
 
 async function yahooSeries(symbol, range) {
@@ -149,10 +210,12 @@ async function yahooSeries(symbol, range) {
   const d = await getJson(`${YH}/${encodeURIComponent(symbol)}?range=${r}&interval=${i}&includePrePost=false`, { headers: { "User-Agent": "Mozilla/5.0 (compatible; dap-otp-chart/1.0)" } });
   const res = d && d.chart && d.chart.result && d.chart.result[0];
   if (!res || !Array.isArray(res.timestamp)) throw new Unsupported("no_stock");
-  const closes = (res.indicators && res.indicators.quote && res.indicators.quote[0] && res.indicators.quote[0].close) || [];
+  const q = (res.indicators && res.indicators.quote && res.indicators.quote[0]) || {};
+  const opens = q.open || [], highs = q.high || [], lows = q.low || [], closes = q.close || [];
+  const candles = cleanCandles(res.timestamp.map((t, k) => [t, opens[k], highs[k], lows[k], closes[k]]));
   const pts = cleanPoints(res.timestamp.map((t, k) => [t, closes[k]]));
   if (pts.length < 2) throw new Unsupported("no_prices");
-  return downsample(pts);
+  return packSeries(pts, candles);
 }
 
 function cryptoSources(env, symbol, product, kind, range) {
@@ -183,9 +246,13 @@ async function firstSource(sources) {
 }
 
 export async function loadSeries(env, { symbol, asset, range, product }) {
-  if (asset === "stock") return { source: "yahoo", points: await yahooSeries(symbol, range) };
+  if (asset === "stock") {
+    const s = await yahooSeries(symbol, range);
+    return { source: "yahoo", points: s.points, candles: s.candles };
+  }
   const s = await firstSource(cryptoSources(env, symbol, product || symbol, "series", range));
-  return { source: s.source, points: s.value };
+  const v = asSeries(s.value);
+  return { source: s.source, points: v.points, candles: v.candles };
 }
 
 
@@ -263,30 +330,36 @@ async function geckoTerminalSeries(env, symbol, range) {
     }
     const rows = (d && d.data && d.data.attributes && d.data.attributes.ohlcv_list) || [];
     if (!rows.length) break;
-    for (const c of rows) all.push([Number(c[0]), Number(c[4])]);
+    for (const c of rows) all.push([Number(c[0]), Number(c[1]), Number(c[2]), Number(c[3]), Number(c[4])]);
     const oldest = Number(rows[rows.length - 1][0]);
     if (!Number.isFinite(oldest) || oldest >= before) break;
     if (plan.span && oldest <= nowSec - plan.span) break;
     before = oldest;
     if (i + 1 < maxPages) await new Promise((ok) => setTimeout(ok, 120));
   }
-  let pts = cleanPoints(all.sort((a, b) => a[0] - b[0]));
+  let candles = cleanCandles(all.sort((a, b) => a[0] - b[0]));
   if (plan.span) {
     const cut = nowSec - plan.span - 3600;
-    const inRange = pts.filter((p) => p[0] >= cut);
-    if (inRange.length) pts = inRange;
-    else if (pts.length) {
-      const px = pts[pts.length - 1][1];
+    const inRange = candles.filter((c) => c[0] >= cut);
+    if (inRange.length) candles = inRange;
+    else candles = [];   // do not invent bars for a quiet/new pool; the line may still be padded below
+  }
+  let pts = candles.map((c) => [c[0], c[4]]);
+  if (plan.span && !pts.length && all.length) {
+    // Last known close, used only for a flat line so the chart can render — never turned into candles.
+    const last = cleanCandles(all.sort((a, b) => a[0] - b[0]));
+    if (last.length) {
+      const px = last[last.length - 1][4];
       pts = [[nowSec - plan.span, px], [nowSec, px]];
     }
   }
-  // Brand-new or quiet pools may have only one candle; pad a flat second point so the chart can render.
+  // Brand-new or quiet pools may have only one candle; pad a flat second point so the line can render.
   if (pts.length === 1) {
     const t0 = pts[0][0], px = pts[0][1];
     pts = t0 < nowSec ? [[t0, px], [nowSec, px]] : [[t0 - 3600, px], [t0, px]];
   }
   if (pts.length < 2) throw new Unsupported("no_gt_candles");
-  return downsample(pts);
+  return packSeries(pts, candles);
 }
 
 async function geckoTerminalPrice(env, symbol) {
@@ -341,10 +414,10 @@ export function createChart({ json }) {
     if (!symOk) return json({ error: "invalid_symbol" }, 400, cors);
     if (product && !/^[A-Z0-9]{2,10}$/.test(product)) product = "";
 
-    const key = `chart:${asset}:${symbol}:${range}`;
+    const key = `chart:v2:${asset}:${symbol}:${range}`;
     const ttl = TTL_SEC[range];
     const now = Date.now();
-    const headers = { ...cors, "Content-Type": "application/json", "Cache-Control": "private, max-age=30" };
+    const headers = { ...cors, "Content-Type": "application/json", "Cache-Control": `private, max-age=${Math.min(60, ttl)}` };
     const m = mem.get(key);
     if (m && now - m.at < ttl * 1000) return new Response(m.body, { status: 200, headers });
     let stale = m ? m.body : null;
@@ -359,7 +432,7 @@ export function createChart({ json }) {
 
     try {
       const s = await loadSeries(env, { symbol, asset, range, product });
-      const body = JSON.stringify({ symbol, asset, range, source: s.source, points: s.points, fetchedAt: now });
+      const body = JSON.stringify({ symbol, asset, range, source: s.source, points: s.points, candles: s.candles || null, fetchedAt: now });
       mem.set(key, { at: now, body });
       try { await env.OTP_KV.put(key, body, { expirationTtl: Math.max(3600, ttl * 4) }); } catch { /* best effort */ }
       return new Response(body, { status: 200, headers });

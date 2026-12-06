@@ -508,6 +508,16 @@ body.cm-lock{overflow:hidden}
 .cm-price span{font-size:.95rem;font-weight:600}
 .cm-price span small{color:var(--muted);font-weight:500;margin-left:6px;font-size:.78rem}
 .cm-price .up{color:var(--green)}.cm-price .down{color:var(--red)}
+.chart-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;margin:0 0 8px}
+.chart-toolbar .cm-ranges{margin:0;flex:1 1 auto}
+.chart-style{display:flex;gap:4px;margin:0 0 0 auto;padding:3px;background:var(--bg2);border:1px solid var(--line);border-radius:10px;flex:0 0 auto}
+.chart-style button{margin:0;padding:5px 10px;border:0;border-radius:7px;background:transparent;color:var(--muted);font-weight:600;font-size:.75rem;line-height:1}
+.chart-style button.on{background:var(--panel2);color:var(--text)}
+.chart-style button:disabled{opacity:.45;cursor:not-allowed}
+.cm-style-note{margin:0 0 4px}
+.cm-tip.ohlc-tip{white-space:normal;min-width:148px;max-width:min(240px,90%)}
+.cm-tip .ohlc{display:grid;grid-template-columns:1.15em 1fr 1.15em 1fr;column-gap:8px;row-gap:1px;margin:2px 0;font-variant-numeric:tabular-nums}
+.cm-tip .ohlc i{color:var(--muted);font-style:normal;font-weight:500}
 .cm-ranges{margin:0 0 8px}
 .cm-chart{position:relative;height:250px;flex:1 1 auto;min-height:140px;max-height:250px;margin:4px -4px 0;touch-action:pan-y;user-select:none;-webkit-user-select:none}
 .cm-chart svg{display:block;width:100%;height:100%;overflow:visible}
@@ -532,6 +542,8 @@ body.cm-lock{overflow:hidden}
   .cm-dialog{width:100%;max-height:92dvh;border-radius:16px 16px 0 0;padding-bottom:calc(18px + env(safe-area-inset-bottom))}
   .cm-chart{height:210px}
   .cm-price b{font-size:1.65rem}
+  .chart-toolbar{gap:6px}
+  .chart-style{margin-left:auto}
 }
 
 /* Wallet (hot wallet) account toggle + detail sheet */
