@@ -7,10 +7,10 @@
 //      Also the DAP /orders queue for that symbol (dashboard / Gemini / bot). Never talks to Robinhood itself.
 //   2. Hot-wallet /wallet/orders and on-chain history for the configured 0x address
 //      (native transfers in/out, ERC-20 transfers, via a free explorer API; last-good in KV if the explorer flakes).
-//      Solana: getSignaturesForAddress + getParsedTransaction on public RPCs when solAddress is set (SOL and USDAILY); last-good in KV.
+//      Solana: getSignaturesForAddress on the owner and its token accounts (ATAs + getTokenAccountsByOwner), then getTransaction; last-good in KV.
 // Nothing here places, previews, or cancels an order, and nothing calls get_accounts.
 
-import { TOKENS, CHAINS, loadConfig, keyAddress, solRpc, normalizeSolAddress } from "./wallet.js";
+import { TOKENS, CHAINS, loadConfig, keyAddress, solRpc, normalizeSolAddress, associatedTokenAddress, SPL_TOKEN, SPL_TOKEN_2022, solTokenUsd } from "./wallet.js";
 
 const RH_TX_KEY = "rh:transactions";
 const RH_TX_MAX = 500;
@@ -389,7 +389,7 @@ async function loadChainActivity(env, chain, address, prices) {
   }
 }
 
-const SOL_CACHE_KEY = (addr) => "activity:chain:solana:" + String(addr || "");
+const SOL_CACHE_KEY = (addr) => "activity:chain:solana:v2:" + String(addr || "");
 const SOL_SIG_LIMIT = 12;
 const pubkey = (k) => typeof k === "string" ? k : (k && (k.pubkey || k.toString())) || "";
 
@@ -436,14 +436,42 @@ export function rowsFromSolTx(tx, owner, prices = {}) {
   return out;
 }
 
+async function solActivityAddresses(owner) {
+  const out = [owner];
+  const seen = new Set([owner]);
+  const add = (a) => { if (a && !seen.has(a)) { seen.add(a); out.push(a); } };
+  for (const t of Object.values(TOKENS)) {
+    if (!t.solana) continue;
+    for (const prog of [SPL_TOKEN, SPL_TOKEN_2022]) {
+      try { add(await associatedTokenAddress(owner, t.solana, prog)); } catch { /* skip a bad mint */ }
+    }
+  }
+  // When an RPC allows the indexed listing, also include any non-ATA token account.
+  for (const prog of [SPL_TOKEN, SPL_TOKEN_2022]) {
+    try {
+      const r = await solRpc("getTokenAccountsByOwner", [owner, { programId: prog }, { encoding: "jsonParsed", commitment: "confirmed" }]);
+      for (const acc of (r && r.value) || []) add(acc && acc.pubkey);
+    } catch { /* ATAs still cover the usual receive path */ }
+  }
+  return out;
+}
+
 async function loadSolActivity(env, solAddr, prices) {
   const key = SOL_CACHE_KEY(solAddr);
   const cached = await (async () => { try { return JSON.parse((await env.OTP_KV.get(key)) || "null"); } catch { return null; } })();
   const fresh = cached && cached.at && (Date.now() - Date.parse(cached.at) < CACHE_TTL_MS) && Array.isArray(cached.rows);
   if (fresh) return { rows: cached.rows, stale: false, error: null };
   try {
-    const sigs = await solRpc("getSignaturesForAddress", [solAddr, { limit: SOL_SIG_LIMIT }]);
-    const list = (Array.isArray(sigs) ? sigs : []).filter((s) => s && s.signature && !s.err).slice(0, SOL_SIG_LIMIT);
+    const addrs = await solActivityAddresses(solAddr);
+    const packs = await Promise.all(addrs.map((a) => solRpc("getSignaturesForAddress", [a, { limit: SOL_SIG_LIMIT }]).catch(() => [])));
+    const bySig = new Map();
+    for (const sigs of packs) {
+      for (const s of Array.isArray(sigs) ? sigs : []) {
+        if (!s || !s.signature || s.err || bySig.has(s.signature)) continue;
+        bySig.set(s.signature, s);
+      }
+    }
+    const list = [...bySig.values()].sort((a, b) => (b.blockTime || 0) - (a.blockTime || 0)).slice(0, SOL_SIG_LIMIT);
     const rows = [];
     for (let i = 0; i < list.length; i += 4) {
       const chunk = list.slice(i, i + 4);
@@ -474,14 +502,10 @@ async function spotPrices() {
     const r = await fetch("https://api.exchange.coinbase.com/products/SOL-USD/ticker", { headers: { Accept: "application/json", "User-Agent": UA } });
     if (r.ok) { const p = Number((await r.json()).price); if (p > 0) out.SOL = p; }
   } catch { /* next */ }
-  const usdaily = TOKENS.USDAILY;
-  if (usdaily && usdaily.gtPool) {
-    try {
-      const r = await fetch("https://api.geckoterminal.com/api/v2/networks/solana/pools/" + usdaily.gtPool, { headers: { Accept: "application/json", "User-Agent": UA } });
-      const d = r.ok ? Number((((await r.json()).data || {}).attributes || {}).base_token_price_usd) : NaN;
-      if (d > 0) out.USDAILY = d;
-    } catch { /* next */ }
-  }
+  try {
+    const p = await solTokenUsd("USDAILY");
+    if (p > 0) out.USDAILY = p;
+  } catch { /* leave unset; rows still show qty */ }
   return out;
 }
 

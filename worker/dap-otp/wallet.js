@@ -219,16 +219,23 @@ export function normalizeSolAddress(s) {
   return a;
 }
 
+// PublicNode rejects "indexed" methods; the official RPC may 429 from Worker IPs.
+// Go one URL at a time, starting with the one most likely to answer, so we don't
+// burn the Worker's subrequest budget waiting on a hanging peer.
+const SOL_INDEXED = /^(getTokenAccountsByOwner|getSignaturesForAddress|getProgramAccounts)$/;
 export async function solRpc(method, params) {
-  const i = rpcRotate.solana = ((rpcRotate.solana || 0) + 1) % SOL_RPCS.length;
-  const urls = SOL_RPCS.slice(i).concat(SOL_RPCS.slice(0, i));
-  const batch = Math.min(3, urls.length);
-  let attempt = await firstOk(urls.slice(0, batch), method, params);
-  if (attempt.ok) return attempt.value;
-  await sleep(200);
-  attempt = await firstOk(urls, method, params);
-  if (attempt.ok) return attempt.value;
-  throw attempt.err || new Error("rpc_failed");
+  const official = "https://api.mainnet-beta.solana.com";
+  const publicnode = "https://solana-rpc.publicnode.com";
+  const rest = SOL_RPCS.filter((u) => u !== official && u !== publicnode);
+  const urls = SOL_INDEXED.test(method)
+    ? [official, publicnode, ...rest]
+    : [publicnode, official, ...rest];
+  let lastErr;
+  for (const url of urls) {
+    try { return await fetchRpc(url, method, params); }
+    catch (e) { lastErr = e; }
+  }
+  throw lastErr || new Error("rpc_failed");
 }
 
 async function solNativeBalance(owner) {
@@ -242,8 +249,8 @@ async function solNativeBalance(owner) {
 // Base58 + PDA for Associated Token Accounts. Used when an RPC rejects getTokenAccountsByOwner
 // ("indexed requests require a personal token") so a wallet with no token account still reads as 0.
 const B58_ALPH = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-const SPL_TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
-const SPL_TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+export const SPL_TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+export const SPL_TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 const ATA_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 export function b58decode(s) {
   const out = [];
@@ -321,32 +328,87 @@ async function solAtaAmount(owner, mint, tokenProgram) {
 }
 
 async function solTokenBalance(owner, mint, decimals) {
-  // Empty token accounts are qty 0, not an error. Some public RPCs (PublicNode) refuse
-  // getTokenAccountsByOwner as an "indexed" method; fall back to getAccountInfo on the ATAs.
+  // Prefer getAccountInfo on the ATAs: PublicNode allows it, and a missing account is qty 0.
+  // getTokenAccountsByOwner is a fallback for a non-ATA token account, when an RPC allows it.
   try {
-    const r = await solRpc("getTokenAccountsByOwner", [owner, { mint }, { encoding: "jsonParsed", commitment: "confirmed" }]);
-    return sumSplAccounts((r && r.value) || [], decimals);
-  } catch {
     const parts = await Promise.all([SPL_TOKEN, SPL_TOKEN_2022].map((prog) => solAtaAmount(owner, mint, prog)));
     const dec = parts.find((x) => x.dec != null)?.dec ?? decimals;
     return toUnits(parts.reduce((s, x) => s + x.raw, 0n), dec);
+  } catch {
+    const r = await solRpc("getTokenAccountsByOwner", [owner, { mint }, { encoding: "jsonParsed", commitment: "confirmed" }]);
+    return sumSplAccounts((r && r.value) || [], decimals);
   }
 }
 
-async function solTokenUsd(sym) {
+
+const METEORA_DBC = "dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN";
+const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const USDT_MINT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
+const WSOL_MINT = "So11111111111111111111111111111111111111112";
+const DBC_DISC = Uint8Array.of(213, 224, 5, 209, 98, 69, 119, 92);
+function u64le(bytes, off) {
+  let n = 0n;
+  for (let i = 0; i < 8; i++) n |= BigInt(bytes[off + i]) << (8n * BigInt(i));
+  return n;
+}
+function b64Bytes(data) {
+  const b64 = Array.isArray(data) ? data[0] : data;
+  const bin = atob(String(b64 || ""));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+// Meteora Dynamic Bonding Curve VirtualPool (bytemuck / C layout):
+//   disc 8 + VolatilityTracker 64 + config 32 + creator 32 + base_mint 32 +
+//   base_vault 32 + quote_vault 32 + base_reserve u64 + quote_reserve u64 +
+//   protocol_base/quote u64 + partner_base/quote u64 + sqrt_price u128 at offset 280.
+// Price of one base token in quote tokens: (sqrtPrice / 2^64)^2 * 10^(baseDec - quoteDec).
+export function priceFromDbcPoolBytes(raw, baseMint, baseDecimals, quoteDecimals) {
+  if (!raw || raw.length < 296) throw new Error("dbc_short");
+  for (let i = 0; i < 8; i++) if (raw[i] !== DBC_DISC[i]) throw new Error("dbc_disc");
+  if (baseMint && b58encode(raw.subarray(136, 168)) !== baseMint) throw new Error("dbc_mint");
+  const sqrt = u64le(raw, 280) + (u64le(raw, 288) << 64n);
+  if (!(sqrt > 0n)) throw new Error("dbc_px");
+  const exp = 18n + BigInt(Number(baseDecimals) - Number(quoteDecimals));
+  const scaled = (sqrt * sqrt * (10n ** exp)) / (1n << 128n);
+  const px = Number(scaled) / 1e18;
+  if (!(px > 0) || !Number.isFinite(px)) throw new Error("dbc_px");
+  return px;
+}
+export async function meteoraDbcUsd(pool, baseMint, baseDecimals) {
+  const r = await solRpc("getAccountInfo", [pool, { encoding: "base64", commitment: "confirmed" }]);
+  const val = r && r.value;
+  if (!val || val.owner !== METEORA_DBC) throw new Error("not_dbc");
+  const quoteVault = b58encode(b64Bytes(val.data).subarray(200, 232));
+  const q = await solRpc("getAccountInfo", [quoteVault, { encoding: "jsonParsed", commitment: "confirmed" }]);
+  const info = q && q.value && q.value.data && q.value.data.parsed && q.value.data.parsed.info;
+  const qMint = info && info.mint;
+  const qDec = Number(info && info.tokenAmount && info.tokenAmount.decimals);
+  const quoteDecimals = Number.isFinite(qDec) ? qDec : 6;
+  const px = priceFromDbcPoolBytes(b64Bytes(val.data), baseMint, baseDecimals, quoteDecimals);
+  if (qMint === USDC_MINT || qMint === USDT_MINT) return px;
+  if (qMint === WSOL_MINT) {
+    const sol = await nativeUsd("SOL");
+    if (!(sol > 0)) throw new Error("dbc_sol");
+    return px * sol;
+  }
+  throw new Error("dbc_quote");
+}
+
+export async function solTokenUsd(sym) {
   const t = TOKENS[sym];
   const mint = t && t.solana;
   if (!mint) throw new Error("price_unavailable");
   return memoize("px:" + sym, 30000, async () => {
     if (t.gtPool) {
       try {
-        const r = await fetch("https://api.geckoterminal.com/api/v2/networks/solana/pools/" + t.gtPool, { headers: { Accept: "application/json", "User-Agent": "dap-otp-wallet/1.0" } });
+        const r = await fetch("https://api.geckoterminal.com/api/v2/networks/solana/pools/" + t.gtPool, { headers: { Accept: "application/json", "User-Agent": "Mozilla/5.0 (compatible; DigitalAssetPro/1.0; +https://digitalassetpro.io)" } });
         const d = r.ok ? Number((((await r.json()).data || {}).attributes || {}).base_token_price_usd) : NaN;
         if (d > 0) return d;
       } catch { /* next */ }
     }
     try {
-      const r = await fetch("https://api.dexscreener.com/latest/dex/tokens/" + mint, { headers: { Accept: "application/json", "User-Agent": "dap-otp-wallet/1.0" } });
+      const r = await fetch("https://api.dexscreener.com/latest/dex/tokens/" + mint, { headers: { Accept: "application/json", "User-Agent": "Mozilla/5.0 (compatible; DigitalAssetPro/1.0; +https://digitalassetpro.io)" } });
       if (r.ok) {
         const pairs = (((await r.json()).pairs) || []).filter((x) => Number(x.priceUsd) > 0)
           .sort((a, b) => Number((b.liquidity && b.liquidity.usd) || 0) - Number((a.liquidity && a.liquidity.usd) || 0));
@@ -355,7 +417,7 @@ async function solTokenUsd(sym) {
       }
     } catch { /* next */ }
     try {
-      const r = await fetch("https://api.geckoterminal.com/api/v2/networks/solana/tokens/" + mint, { headers: { Accept: "application/json", "User-Agent": "dap-otp-wallet/1.0" } });
+      const r = await fetch("https://api.geckoterminal.com/api/v2/networks/solana/tokens/" + mint, { headers: { Accept: "application/json", "User-Agent": "Mozilla/5.0 (compatible; DigitalAssetPro/1.0; +https://digitalassetpro.io)" } });
       const d = r.ok ? Number((((await r.json()).data || {}).attributes || {}).price_usd) : NaN;
       if (d > 0) return d;
     } catch { /* next */ }
@@ -365,6 +427,12 @@ async function solTokenUsd(sym) {
       const p = Number(d && d.data && d.data[mint] && (d.data[mint].price || d.data[mint].usdPrice));
       if (p > 0) return p;
     } catch { /* next */ }
+    if (t.gtPool) {
+      try {
+        const p = await meteoraDbcUsd(t.gtPool, mint, t.decimals);
+        if (p > 0) return p;
+      } catch { /* next */ }
+    }
     throw new Error("price_unavailable");
   });
 }
@@ -388,7 +456,7 @@ async function memoize(key, ttlMs, fn) {
 async function nativeUsd(sym) {
   return memoize("px:" + sym, 30000, async () => {
     try {
-      const r = await fetch(`https://api.exchange.coinbase.com/products/${sym}-USD/ticker`, { headers: { Accept: "application/json", "User-Agent": "dap-otp-wallet/1.0" } });
+      const r = await fetch(`https://api.exchange.coinbase.com/products/${sym}-USD/ticker`, { headers: { Accept: "application/json", "User-Agent": "Mozilla/5.0 (compatible; DigitalAssetPro/1.0; +https://digitalassetpro.io)" } });
       if (r.ok) { const p = Number((await r.json()).price); if (p > 0) return p; }
     } catch { /* fallback */ }
     const id = NATIVE_GECKO[sym];
