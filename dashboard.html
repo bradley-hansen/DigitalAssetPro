@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=52" />
+  <link rel="stylesheet" href="styles.css?v=53" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -89,9 +89,10 @@
             </div>
           </div>
           <div class="pm">
-            <div class="cb-row" id="cb-row" role="group" aria-label="Coinbase">
+            <div class="cb-row" id="cb-row" role="group" aria-label="Wallet transfers">
               <button type="button" id="cb-deposit" class="cb-btn">Deposit</button>
               <button type="button" id="cb-buysell" class="cb-btn">Buy &amp; Sell</button>
+              <button type="button" id="tr-open" class="cb-btn">Transfer</button>
             </div>
             <p class="cb-hint muted small" id="cb-hint" hidden>Coinbase not connected yet</p>
             <h3>✦ AI Portfolio Manager</h3>
@@ -440,6 +441,61 @@
       <p class="small wd-msg" id="rv-msg" role="status" hidden></p>
     </div>
   </div>
+  <div class="cm-backdrop" id="tr" hidden>
+    <div class="cm-dialog" role="dialog" aria-modal="true" aria-labelledby="tr-title">
+      <div class="cm-head">
+        <div class="sym"><span class="ico" aria-hidden="true">↗</span><div><b id="tr-title">Transfer to Robinhood</b><small id="tr-sub">From your Solana wallet</small></div></div>
+        <button type="button" id="tr-close" class="trade-close" aria-label="Close transfer">×</button>
+      </div>
+      <div id="tr-form">
+        <p class="muted small" id="tr-back-note">Moving SOL back from Robinhood is done in the Robinhood app.</p>
+        <div id="tr-none">
+          <p class="small wd-msg" id="tr-none-msg">Add your Robinhood SOL deposit address in Security &gt; Allow list.</p>
+          <p><a class="small" href="security.html#allowlist">Open Allow list</a></p>
+        </div>
+        <div id="tr-ready" hidden>
+          <label class="wd-amt" for="tr-asset">Asset</label>
+          <select id="tr-asset" class="sw-sel"></select>
+          <p class="muted small" id="tr-asset-note" hidden></p>
+          <label class="wd-amt" id="tr-dest-label">Destination</label>
+          <div class="tr-dest-pick" id="tr-dest-pick" hidden></div>
+          <p class="tr-dest addr-text" id="tr-dest"></p>
+          <p class="small wd-msg" id="tr-hold" hidden></p>
+          <div id="tr-amt-wrap">
+            <label class="wd-amt" for="tr-amount">Amount</label>
+            <div class="sn-amt-row">
+              <input id="tr-amount" class="sw-in" type="number" inputmode="decimal" min="0" step="any" placeholder="0.0" />
+              <div class="seg tr-unit" id="tr-unit" role="group" aria-label="Amount unit">
+                <button type="button" data-unit="sol" class="on" aria-pressed="true">SOL</button>
+                <button type="button" data-unit="usd" aria-pressed="false">USD</button>
+              </div>
+              <button type="button" id="tr-max" class="sn-max">Max</button>
+            </div>
+            <p class="muted small" id="tr-bal"></p>
+          </div>
+          <dl class="sw-quote">
+            <div><dt>Value</dt><dd id="tr-usd">—</dd></div>
+            <div><dt>Est. network fee</dt><dd id="tr-gas">—</dd></div>
+            <div><dt>SOL kept for fees</dt><dd id="tr-reserve">0.005 SOL</dd></div>
+            <div><dt>Limits</dt><dd id="tr-caps">—</dd></div>
+          </dl>
+          <p class="small wd-msg err" id="tr-err" hidden></p>
+          <div class="cm-actions"><button type="button" class="send" id="tr-review">Review</button></div>
+        </div>
+      </div>
+      <div id="tr-confirm" hidden>
+        <h4 class="sn-h">Review your transfer</h4>
+        <dl class="sn-review" id="tr-review-list"></dl>
+        <p class="muted small">This only creates a request. Nothing is sent until you approve it with a 2FA code here or say yes in the Grok Bot chat. The usual $25 per send and $50 per day limits apply.</p>
+        <div class="cm-actions"><button type="button" class="ghost-btn" id="tr-back">Back</button><button type="button" class="send" id="tr-submit">Request transfer</button></div>
+      </div>
+      <p class="small wd-msg" id="tr-msg" role="status" hidden></p>
+      <div class="cm-pos" id="tr-orders-box" hidden>
+        <h4>Transfer requests</h4>
+        <ul class="orders" id="tr-orders"></ul>
+      </div>
+    </div>
+  </div>
   <div class="cm-backdrop" id="cb" hidden>
     <div class="cm-dialog" role="dialog" aria-modal="true" aria-labelledby="cb-title">
       <div class="cm-head">
@@ -466,7 +522,7 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status" hidden></div>
-  <script src="qrcode-generator.js?v=52"></script>
-  <script type="module" src="dashboard.js?v=52"></script>
+  <script src="qrcode-generator.js?v=53"></script>
+  <script type="module" src="dashboard.js?v=53"></script>
 </body>
 </html>

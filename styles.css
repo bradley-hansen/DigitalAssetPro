@@ -714,7 +714,7 @@ body.cm-lock{overflow:hidden}
 }
 
 /* ---------- Coinbase Deposit + Buy & Sell (v48) ---------- */
-.cb-row{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:0 0 10px}
+.cb-row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin:0 0 10px}
 .cb-btn{border:1px solid #2a7aa3;background:#18506e;color:#fff;border-radius:9px;padding:10px 8px;font-weight:600;font-size:.88rem}
 .cb-btn:hover{filter:brightness(1.12)}
 .cb-btn:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
@@ -733,3 +733,34 @@ body.cm-lock{overflow:hidden}
 @media (max-width:720px){
   .sec-wrap h1,.sec-card{scroll-margin-top:132px}
 }
+
+@media (max-width:420px){
+  .cb-btn{font-size:.8rem;padding:10px 4px}
+}
+
+/* ---------- Transfer to Robinhood (v53) ---------- */
+.tr-unit{display:flex;margin:0;padding:2px;gap:2px;flex:0 0 auto;grid-template-columns:none}
+.tr-unit button{padding:6px 8px;font-size:.76rem;min-width:2.6em}
+#tr .sn-amt-row{align-items:stretch}
+#tr-back-note{margin:4px 0 10px;line-height:1.45}
+.tr-dest{margin:0 0 8px;font-weight:600;font-size:.9rem;line-height:1.45;overflow-wrap:anywhere;white-space:pre-wrap;letter-spacing:.03em;font-variant-ligatures:none}
+.tr-dest-pick{display:flex;flex-direction:column;gap:6px;margin:0 0 8px}
+.tr-dest-pick[hidden]{display:none}
+.tr-chip{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px;text-align:left;border:1px solid var(--line);background:var(--bg2);color:var(--text);border-radius:10px;padding:8px 12px;font-size:.88rem;width:100%}
+.tr-chip:hover:not(:disabled){border-color:var(--cyan)}
+.tr-chip.on{border-color:var(--cyan);box-shadow:inset 0 0 0 1px var(--cyan)}
+.tr-chip:disabled{opacity:.5;cursor:not-allowed}
+.tr-chip .tr-pend{flex-basis:100%;color:#f5c542;font-size:.74rem}
+#tr-hold{color:#f5c542}
+#tr-review:disabled,#tr-submit:disabled{opacity:.38;cursor:not-allowed}
+#tr .cm-actions{margin-top:12px}
+#tr-amt-wrap[hidden],#tr-ready[hidden],#tr-none[hidden],#tr-confirm[hidden]{display:none}
+
+/* Allow list: Robinhood flag + edit */
+.al-check{display:flex;align-items:flex-start;gap:8px;margin:10px 0 0;font-size:.88rem;line-height:1.4;cursor:pointer}
+.al-check input{margin-top:3px;flex:0 0 auto}
+.al-badge{display:inline-block;font-size:.68rem;font-weight:700;border:1px solid rgba(56,189,248,.5);border-radius:6px;padding:1px 6px;margin-left:6px;color:var(--cyan);vertical-align:middle}
+.allow-list .al-actions{display:flex;gap:6px;flex:0 0 auto}
+.allow-list .btn-ghost,.allow-list .btn-danger{padding:7px 12px;font-size:.82rem}
+#allow-rh-hint{margin-top:6px}
+

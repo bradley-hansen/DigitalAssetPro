@@ -854,12 +854,25 @@ const ALLOW_KEY = "wallet:allow", PROTECT_KEY = "wallet:protect";
 export const ALLOW_HOLD_MS = 48 * 3600 * 1000;               // a new address can't receive sends for 48h
 export const PROTECT_DELAYS = [6, 12, 24, 48];
 export const PROTECT_DEFAULT = { thresholdUsd: 5000, delayHours: 24 };
+export const ROBINHOOD_DEST = "robinhood";
+export const ROBINHOOD_MCP_LABEL = "Robinhood MCP (••6892)";
+// Coins the Transfer-to-Robinhood shortcut may send. Keep data-driven so listed coins can be added later.
+export const ROBINHOOD_TRANSFER_SYMBOLS = ["SOL"];
 const MAX_ALLOW = 25;
+function parseDestination(body) {
+  if (body && body.destination === undefined && body.robinhood === undefined) return undefined;
+  if (body && (body.robinhood === true || body.robinhood === "true")) return ROBINHOOD_DEST;
+  const d = String((body && body.destination) || "").trim().toLowerCase();
+  if (!d) return "";
+  if (d === ROBINHOOD_DEST) return ROBINHOOD_DEST;
+  return { error: "invalid_destination" };
+}
+function destField(e) { return e && e.destination === ROBINHOOD_DEST ? ROBINHOOD_DEST : null; }
 async function loadAllow(env) {
   try { const l = JSON.parse((await env.OTP_KV.get(ALLOW_KEY)) || "[]"); return Array.isArray(l) ? l : []; } catch { return []; }
 }
 const allowPublic = (l, now) => l.map((e) => ({ id: e.id, label: e.label, chain: e.chain, address: e.address, addedAt: e.addedAt,
-  usableAt: new Date(Date.parse(e.addedAt) + ALLOW_HOLD_MS).toISOString(), pending: now < Date.parse(e.addedAt) + ALLOW_HOLD_MS }));
+  destination: destField(e), usableAt: new Date(Date.parse(e.addedAt) + ALLOW_HOLD_MS).toISOString(), pending: now < Date.parse(e.addedAt) + ALLOW_HOLD_MS }));
 export function findAllowed(list, chain, address) {
   return list.find((e) => e.chain === chain && lc(e.address) === lc(address)) || null;
 }
@@ -1410,7 +1423,7 @@ export function createWallet({ json, rateLimit }) {
       if (!(await auth.bot(request))) return json({ error: "unauthorized" }, 401, cors);
       return json(await securityState(env), 200, cors);
     }
-    const m = /^\/wallet\/security\/(state|allow\/add|allow\/remove|protect|protect\/cancel)\/?$/.exec(path);
+    const m = /^\/wallet\/security\/(state|allow\/add|allow\/remove|allow\/edit|protect|protect\/cancel)\/?$/.exec(path);
     if (!m || request.method !== "POST") return json({ error: "not_found" }, 404, cors);
     const a = await auth.user(request);
     if (a.response) return a.response;
@@ -1435,7 +1448,10 @@ export function createWallet({ json, rateLimit }) {
         const list = await loadAllow(env);
         if (findSolAllowed(list, rcp.address)) return json({ error: "already_allowlisted" }, 409, cors);
         if (list.length >= MAX_ALLOW) return json({ error: "allowlist_full", max: MAX_ALLOW }, 409, cors);
+        const dest = parseDestination(body);
+        if (dest && dest.error) return json({ error: dest.error }, 400, cors);
         const entry = { id: "al_" + newId().slice(3), label, chain, address: rcp.address, addedAt: new Date(now).toISOString() };
+        if (dest) entry.destination = dest;
         list.push(entry);
         await env.OTP_KV.put(ALLOW_KEY, JSON.stringify(list));
         return reply({ added: entry.id });
@@ -1450,10 +1466,60 @@ export function createWallet({ json, rateLimit }) {
       const list = await loadAllow(env);
       if (findAllowed(list, chain, rcp.address)) return json({ error: "already_allowlisted" }, 409, cors);
       if (list.length >= MAX_ALLOW) return json({ error: "allowlist_full", max: MAX_ALLOW }, 409, cors);
+      const dest = parseDestination(body);
+      if (dest && dest.error) return json({ error: dest.error }, 400, cors);
       const entry = { id: "al_" + newId().slice(3), label, chain, address: rcp.address, addedAt: new Date(now).toISOString() };
+      if (dest) entry.destination = dest;
       list.push(entry);
       await env.OTP_KV.put(ALLOW_KEY, JSON.stringify(list));
       return reply({ added: entry.id });
+    }
+    if (act === "allow/edit") {
+      const id = String(body.id || "");
+      const list = await loadAllow(env);
+      const i = list.findIndex((e) => e.id === id);
+      if (i < 0) return json({ error: "not_found" }, 404, cors);
+      const cur = list[i];
+      const label = body.label !== undefined ? String(body.label || "").replace(/[\u0000-\u001f<>]/g, " ").trim().slice(0, 40) : cur.label;
+      if (!label) return json({ error: "label_required" }, 400, cors);
+      const destIn = parseDestination(body);
+      if (destIn && destIn.error) return json({ error: destIn.error }, 400, cors);
+      const dest = destIn === undefined ? (cur.destination || "") : destIn;
+      let chain = body.chain !== undefined ? String(body.chain || "").toLowerCase() : cur.chain;
+      let address = cur.address;
+      let addressChanged = false;
+      if (body.address !== undefined || body.chain !== undefined) {
+        if (chain === "solana") {
+          const cfg = await loadConfig(env);
+          const rcp = parseSolRecipient(body.address !== undefined ? body.address : cur.address, cfg.solAddress);
+          if (rcp.error) return json({ error: rcp.error === "wrong_network_address" ? "wrong_network_address_sol" : rcp.error }, 400, cors);
+          address = rcp.address;
+        } else {
+          if (!SEND_CHAINS.includes(chain)) return json({ error: "invalid_chain", allowed: [...SEND_CHAINS, "solana"] }, 400, cors);
+          const rcp = parseRecipient(body.address !== undefined ? body.address : cur.address);
+          if (rcp.error) return json({ error: rcp.error }, 400, cors);
+          const cfg = await loadConfig(env);
+          if (cfg.address && lc(rcp.address) === lc(cfg.address)) return json({ error: "recipient_is_wallet" }, 400, cors);
+          const blocked = [CHAINS[chain].router, CHAINS[chain].wrapped, ...Object.values(TOKENS).map((t) => t.addrs && t.addrs[chain]).filter(Boolean)].map(lc);
+          if (blocked.includes(lc(rcp.address))) return json({ error: "recipient_is_contract" }, 400, cors);
+          address = rcp.address;
+        }
+        addressChanged = chain !== cur.chain || address !== cur.address;
+      }
+      if (!addressChanged) {
+        cur.label = label;
+        if (dest) cur.destination = dest; else delete cur.destination;
+        await env.OTP_KV.put(ALLOW_KEY, JSON.stringify(list));
+        return reply({ updated: id, holdUnchanged: true });
+      }
+      const dup = chain === "solana" ? findSolAllowed(list, address) : findAllowed(list, chain, address);
+      if (dup && dup.id !== cur.id) return json({ error: "already_allowlisted" }, 409, cors);
+      const entry = { id: "al_" + newId().slice(3), label, chain, address, addedAt: new Date(now).toISOString() };
+      if (dest) entry.destination = dest;
+      list.splice(i, 1);
+      list.push(entry);
+      await env.OTP_KV.put(ALLOW_KEY, JSON.stringify(list));
+      return reply({ added: entry.id, replaced: id, holdReset: true });
     }
     if (act === "allow/remove") {
       const id = String(body.id || "");

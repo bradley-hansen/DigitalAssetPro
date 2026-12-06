@@ -212,9 +212,13 @@ function walletTxHash(o) {
   return (swap || any || {}).hash || null;
 }
 
+export function walletOrderType(o) {
+  if (o && o.purpose === "transfer_to_robinhood") return "transfer_to_robinhood";
+  return o && o.side === "send" ? "withdraw" : "swap";
+}
 function mapWalletOrder(o) {
   if (!o || !o.symbol) return null;
-  const type = o.side === "send" ? "withdraw" : "swap";
+  const type = walletOrderType(o);
   const at = o.executedAt || o.updatedAt || o.createdAt;
   if (!at) return null;
   const quote = (o.plan && o.plan.quote) || o.quote || {};

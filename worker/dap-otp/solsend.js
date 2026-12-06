@@ -19,6 +19,7 @@ import {
   TOKENS, SPL_TOKEN, SPL_TOKEN_2022, b58decode, b58encode, associatedTokenAddress, solRpc, normalizeSolAddress,
   solTokenUsd, loadProtect, rollingSendUsd, holdActive, ALLOW_HOLD_MS,
   spentToday, setStatus, saveOrder, loadAllow, fromAmount, nativeUsdPx, etDate,
+  ROBINHOOD_DEST, ROBINHOOD_TRANSFER_SYMBOLS,
 } from "./wallet.js";
 import { approvalStatus, markApprovalUsed } from "./approval-core.js";
 
@@ -309,7 +310,14 @@ export function validateSolSendOrder(b, cfg) {
   const frac = String(b.amount).split(".")[1] || "";
   if (frac.length > asset.decimals) return { error: "too_many_decimals", decimals: asset.decimals };
   const note = b.note ? String(b.note).replace(/[\u0000-\u001f]/g, " ").slice(0, 280) : "";
-  return { order: { symbol: asset.symbol, side: "send", kind: "send", amountType: "coins", amount, chain: "solana", to: rcp.address, note } };
+  const purpose = b.purpose ? String(b.purpose).trim() : "";
+  if (purpose && purpose !== "transfer_to_robinhood") return { error: "invalid_purpose" };
+  if (purpose === "transfer_to_robinhood" && !ROBINHOOD_TRANSFER_SYMBOLS.includes(asset.symbol)) {
+    return { error: "robinhood_unsupported_asset", symbol: asset.symbol, allowed: ROBINHOOD_TRANSFER_SYMBOLS.slice() };
+  }
+  const order = { symbol: asset.symbol, side: "send", kind: "send", amountType: "coins", amount, chain: "solana", to: rcp.address, note };
+  if (purpose) order.purpose = purpose;
+  return { order };
 }
 // Exact (case-sensitive) base58 match: never compare Solana addresses lowercased.
 export function findSolAllowed(list, address) { return (list || []).find((e) => e.chain === "solana" && e.address === address) || null; }
@@ -338,6 +346,10 @@ export async function planSolSend(env, cfg, o, list, opts = {}) {
   const allowed = findSolAllowed(await loadAllow(env), o.to);
   if (!allowed) problems.push({ error: "recipient_not_allowlisted", to: o.to, chain: "solana" });
   else if (now < Date.parse(allowed.addedAt) + ALLOW_HOLD_MS) problems.push({ error: "recipient_pending", usableAt: new Date(Date.parse(allowed.addedAt) + ALLOW_HOLD_MS).toISOString(), label: allowed.label });
+  if (o.purpose === "transfer_to_robinhood") {
+    if (!ROBINHOOD_TRANSFER_SYMBOLS.includes(asset.symbol)) problems.push({ error: "robinhood_unsupported_asset", symbol: asset.symbol, allowed: ROBINHOOD_TRANSFER_SYMBOLS.slice() });
+    if (!allowed || allowed.destination !== ROBINHOOD_DEST) problems.push({ error: "not_robinhood_destination", to: o.to });
+  }
 
   // One getMultipleAccounts: wallet, recipient, and (tokens) the mint plus both programs' ATAs for sender and recipient.
   const keys = [wallet, o.to];

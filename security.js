@@ -1,12 +1,12 @@
 // Security page: Google account (link / change / remove), account info,
 // and custom two-factor switches (SMS via Twilio + authenticator app) backed by the dap-otp Worker.
-import { watchUser, signOutUser } from "./auth.js?v=52";
+import { watchUser, signOutUser } from "./auth.js?v=53";
 import {
   googleInfo, canRemoveGoogle, methodsLabel, hasPassword, linkGoogle, finishLinkRedirect, unlinkGoogle,
   linkError, reauthWithPassword, reauthWithGoogle, normalizePhone,
   loadAvatar, prepareAvatarFile, putAvatar, deleteAvatar, paintAvatar, writeAvatarCache,
-} from "./account.js?v=52";
-import { mfaApi, requireSecondFactor, getStatus, mfaMessage, passkeySupported, addPasskey, passkeySecondFactor, passkeyError, deviceLabel, clearDeviceToken } from "./twofa.js?v=52";
+} from "./account.js?v=53";
+import { mfaApi, requireSecondFactor, getStatus, mfaMessage, passkeySupported, addPasskey, passkeySecondFactor, passkeyError, deviceLabel, clearDeviceToken } from "./twofa.js?v=53";
 
 const $ = (id) => document.getElementById(id);
 let user = null;
@@ -524,6 +524,7 @@ async function loadWalletSec() {
   const r = await mfaApi(user, "/wallet/security/state", {});
   if (!r.ok) { $("ws-loading").textContent = "Couldn't load wallet security (" + (r.data && r.data.error || r.status) + ")."; return; }
   wsApply(r.data);
+  allowRhVisible();
   setWsTab(location.hash === "#transfer-protection" ? "protect" : "allow");
   if (location.hash === "#allowlist" || location.hash === "#transfer-protection") $("wallet-sec").scrollIntoView({ block: "start" });
   clearInterval(wsTimer); wsTimer = setInterval(() => { if (ws) { renderAllow(); renderProtect(true); } }, 30000);
@@ -538,7 +539,35 @@ function setWsTab(which) {
 $("tab-allow").addEventListener("click", () => setWsTab("allow"));
 $("tab-protect").addEventListener("click", () => setWsTab("protect"));
 const CHAIN_NAME = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana" };
-$("allow-chain").addEventListener("change", () => { $("allow-addr").placeholder = $("allow-chain").value === "solana" ? "Solana address…" : "0x…"; });
+$("allow-chain").addEventListener("change", () => { $("allow-addr").placeholder = $("allow-chain").value === "solana" ? "Solana address…" : "0x…"; allowRhVisible(); });
+const RH_LABEL = "Robinhood MCP (••6892)";
+let wsEditId = null;
+function allowRhVisible() {
+  const sol = $("allow-chain").value === "solana";
+  $("allow-rh-wrap").hidden = !sol;
+  $("allow-rh-hint").hidden = !sol;
+  if (!sol) $("allow-rh").checked = false;
+}
+function resetAllowForm() {
+  wsEditId = null;
+  $("allow-label").value = "";
+  $("allow-addr").value = "";
+  $("allow-rh").checked = false;
+  $("allow-add").textContent = "Add to Allow list";
+  $("allow-cancel").hidden = true;
+  allowRhVisible();
+}
+function startAllowEdit(e) {
+  wsEditId = e.id;
+  $("allow-label").value = e.label;
+  $("allow-chain").value = e.chain;
+  $("allow-addr").value = e.address;
+  $("allow-rh").checked = e.destination === "robinhood";
+  $("allow-add").textContent = "Save changes";
+  $("allow-cancel").hidden = false;
+  allowRhVisible();
+  $("allow-form").scrollIntoView({ block: "nearest" });
+}
 function renderAllow() {
   if (!ws) return;
   const ul = $("allow-list"); ul.replaceChildren();
@@ -549,24 +578,34 @@ function renderAllow() {
     const main = document.createElement("div"); main.className = "al-main";
     const b = document.createElement("b"); b.textContent = e.label;
     const net = document.createElement("span"); net.className = "al-net"; net.textContent = CHAIN_NAME[e.chain] || e.chain; b.append(net);
+    if (e.destination === "robinhood") { const badge = document.createElement("span"); badge.className = "al-badge"; badge.textContent = RH_LABEL; b.append(badge); }
     const addr = document.createElement("span"); addr.className = "al-addr"; addr.textContent = e.address;
     const st = document.createElement("span"); st.className = "al-state" + (left > 0 ? " pend" : "");
     st.textContent = left > 0 ? `Pending, usable in ${wsLeft(left)}` : "Active";
     main.append(b, addr, st);
-    const rm = document.createElement("button"); rm.type = "button"; rm.className = "btn-danger"; rm.textContent = "Remove"; rm.dataset.id = e.id;
-    li.append(main, rm); ul.append(li);
+    const acts = document.createElement("div"); acts.className = "al-actions";
+    const ed = document.createElement("button"); ed.type = "button"; ed.className = "btn-ghost"; ed.textContent = "Edit"; ed.dataset.id = e.id; ed.dataset.act = "edit";
+    const rm = document.createElement("button"); rm.type = "button"; rm.className = "btn-danger"; rm.textContent = "Remove"; rm.dataset.id = e.id; rm.dataset.act = "remove";
+    acts.append(ed, rm);
+    li.append(main, acts); ul.append(li);
   }
 }
 function wsErr(id, m) { show(id, m); }
+$("allow-rh").addEventListener("change", () => {
+  if ($("allow-rh").checked && !$("allow-label").value.trim()) $("allow-label").value = RH_LABEL;
+});
+$("allow-cancel").addEventListener("click", () => { clear(); resetAllowForm(); });
 $("allow-list").addEventListener("click", async (ev) => {
   const b = ev.target.closest("button[data-id]"); if (!b || busy) return;
   const e = ws.allowlist.find((x) => x.id === b.dataset.id); if (!e) return;
+  if (b.dataset.act === "edit") { clear(); startAllowEdit(e); return; }
   if (!confirm(`Remove ${e.label} (${CHAIN_NAME[e.chain] || e.chain}) from the Allow list?`)) return;
   clear(); busy = true;
   try {
     const r = await withFresh("/wallet/security/allow/remove", { id: e.id });
     if (!r) return;
     if (!r.ok) return show("sec-error", wsMsg(r.data && r.data.error));
+    if (wsEditId === e.id) resetAllowForm();
     wsApply(r.data); show("sec-info", `${e.label} removed from the Allow list.`);
   } finally { busy = false; }
 });
@@ -582,14 +621,24 @@ $("allow-add").addEventListener("click", async () => {
     if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address) && !/^0x/i.test(address)) return wsErr("allow-error", WS_ERR.wrong_network_address);
     if (!/^0x[0-9a-fA-F]{40}$/.test(address)) return wsErr("allow-error", WS_ERR.invalid_address);
   }
+  const destination = chain === "solana" && $("allow-rh").checked ? "robinhood" : "";
   busy = true;
   try {
-    const r = await withFresh("/wallet/security/allow/add", { label, chain, address });
-    if (!r) return;
-    if (!r.ok) { const e = r.data && r.data.error; return wsErr("allow-error", wsMsg(chain === "solana" && e === "invalid_address" ? "invalid_sol_address" : e)); }
-    wsApply(r.data);
-    $("allow-label").value = ""; $("allow-addr").value = "";
-    show("sec-info", `${label} added. It can receive sends after the 48-hour hold.`);
+    if (wsEditId) {
+      const r = await withFresh("/wallet/security/allow/edit", { id: wsEditId, label, chain, address, destination });
+      if (!r) return;
+      if (!r.ok) { const e = r.data && r.data.error; return wsErr("allow-error", wsMsg(chain === "solana" && e === "invalid_address" ? "invalid_sol_address" : e)); }
+      const reset = !!(r.data && r.data.holdReset);
+      wsApply(r.data); resetAllowForm();
+      show("sec-info", reset ? `${label} updated. Because the address changed, a new 48-hour hold has started.` : `${label} updated. The 48-hour hold is unchanged.`);
+    } else {
+      const r = await withFresh("/wallet/security/allow/add", { label, chain, address, destination });
+      if (!r) return;
+      if (!r.ok) { const e = r.data && r.data.error; return wsErr("allow-error", wsMsg(chain === "solana" && e === "invalid_address" ? "invalid_sol_address" : e)); }
+      wsApply(r.data);
+      resetAllowForm();
+      show("sec-info", `${label} added. It can receive sends after the 48-hour hold.`);
+    }
   } finally { busy = false; }
 });
 let protectDirty = false;

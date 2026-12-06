@@ -3,10 +3,10 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=52";
-import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi } from "./twofa.js?v=52";
-import { initCoinbase } from "./coinbase-pay.js?v=52";
-import { loadAvatar } from "./account.js?v=52";
+import { watchUser, signOutUser } from "./auth.js?v=53";
+import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi } from "./twofa.js?v=53";
+import { initCoinbase } from "./coinbase-pay.js?v=53";
+import { loadAvatar } from "./account.js?v=53";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -1271,6 +1271,7 @@ async function loadWallet() {
     if (d.serverNow) serverSkewMs = Date.parse(d.serverNow) - Date.now();
     if (sw.open) swRender();
     if (sn.open) snRender();
+    if (tr.open) trRender();
     if (acctMode === "wallet") renderWalletBalance(walletView);
     if (wd.open) renderWalletDetail();
     // A new deposit shows up in the balance first; refetch history for any coin whose qty changed.
@@ -1718,6 +1719,9 @@ const WALLET_ERR = {
   insufficient_sol_reserve: "Not enough SOL: 0.005 SOL must stay in the wallet after the network fee (and any token-account rent).", below_rent_minimum: "A brand-new Solana address needs at least about 0.00089 SOL.",
   too_many_decimals: "Too many decimal places for this coin.", recipient_token_account_invalid: "The recipient's token account looks wrong. Double-check the address.", recipient_token_account_frozen: "The recipient's token account is frozen.",
   sol_accounts_unavailable: "Couldn't read Solana right now. Try again.",
+  robinhood_unsupported_asset: "Robinhood doesn't support this coin.",
+  not_robinhood_destination: "That address isn't flagged as a Robinhood deposit address.",
+  invalid_purpose: "That transfer type isn't supported.",
 };
 function solProblemText(p) {
   if (!p) return "";
@@ -1973,6 +1977,7 @@ const usdSmall = (n) => (Number(n) > 0 && Number(n) < 1 ? "$" + Number(n).toFixe
 
 /* ------------------------------ order list (buy / sell / swap / send) ------------------------------ */
 function orderTitle(o) {
+  if (o.purpose === "transfer_to_robinhood") return `Transfer to Robinhood: ${fmtCoins(o.amount)} ${o.symbol}`;
   if (o.side === "send") return `Send ${fmtCoins(o.amount)} ${o.symbol} to ${shortAddr(o.to)}`;
   const nat = (CHAIN_INFO[o.chain] || {}).native || "";
   if (o.kind === "swap") return o.side === "buy" ? `Swap ${nat} → ${o.symbol}` : `Swap ${o.symbol} → ${nat}`;
@@ -2426,6 +2431,302 @@ function renderSendOrders() {
   $("sn-orders-box").hidden = !mine.length;
   fillOrderList($("sn-orders"), mine);
 }
+
+/* ------------------------------ Transfer to Robinhood (SOL send to a flagged Allow-list address) ------------------------------ */
+// Destination comes only from Allow-list entries flagged as Robinhood deposit addresses, on the chosen coin's chain.
+// One usable address is auto-selected; several show a picker (on-hold entries are listed, disabled, with time left).
+const RH_TRANSFER_ASSETS = [{ symbol: "SOL", chain: "solana" }];
+const tr = { open: false, key: null, step: "form", unit: "coin", toId: null, gas: null, seq: 0, busy: false, timer: 0, opener: null, tick: 0 };
+const rhAssetOk = (x) => RH_TRANSFER_ASSETS.some((a) => a.symbol === x.symbol && a.chain === x.chain);
+function rhAssetList() {
+  const chains = new Set(RH_TRANSFER_ASSETS.map((a) => a.chain));
+  const list = sendAssetList().filter((x) => chains.has(x.chain)).map((x) => ({ ...x, rhOk: rhAssetOk(x) }));
+  for (const spec of RH_TRANSFER_ASSETS) {
+    if (list.some((x) => x.symbol === spec.symbol && x.chain === spec.chain)) continue;
+    const n = ((walletView || {}).natives || []).find((x) => x.symbol === spec.symbol && x.chain === spec.chain);
+    if (n) list.unshift({ symbol: n.symbol, chain: n.chain, native: true, address: null, decimals: n.chain === "solana" ? 9 : 18, qty: n.qty, priceUsd: n.priceUsd, rhOk: true });
+  }
+  return list;
+}
+function rhEntries(chain) { return allowEntries(chain).filter((e) => e.destination === "robinhood"); }
+async function openTransfer() {
+  Object.assign(tr, { open: true, key: tr.key || "SOL|solana", step: "form", unit: "coin", toId: null, gas: null, busy: false });
+  if ($("tr-amount")) $("tr-amount").value = "";
+  $("tr-msg").hidden = true;
+  tr.opener = openSheet("tr", "tr-close");
+  trShowStep(); trRender();
+  try { await loadWallet(); } catch { /* render with whatever we have */ }
+  if (!tr.open) return;
+  const list = rhAssetList();
+  const first = list.find((x) => x.rhOk) || list[0];
+  if (first) tr.key = snKey(first);
+  trRender();
+  loadWalletOrders().then(renderTransferOrders);
+  clearInterval(tr.tick); tr.tick = setInterval(() => { if (tr.open) { trRender(); renderTransferOrders(); } }, 30000);
+}
+function closeTransfer() { if (!tr.open) return; tr.open = false; tr.seq++; clearInterval(tr.tick); closeSheet("tr"); if (tr.opener && tr.opener.focus) { try { tr.opener.focus({ preventScroll: true }); } catch { /* gone */ } } }
+function trAsset() { return rhAssetList().find((x) => snKey(x) === tr.key) || rhAssetList()[0] || null; }
+function trShowStep() { $("tr-form").hidden = tr.step !== "form"; $("tr-confirm").hidden = tr.step !== "confirm"; }
+function trFillAssets() {
+  const sel = $("tr-asset"); if (!sel) return;
+  const keep = tr.key;
+  sel.replaceChildren();
+  for (const x of rhAssetList()) {
+    const o = document.createElement("option");
+    o.value = snKey(x);
+    o.textContent = x.rhOk ? `${x.symbol} · ${CHAIN_INFO[x.chain].label}` : `${x.symbol} · Robinhood doesn't support this coin`;
+    o.disabled = !x.rhOk;
+    sel.append(o);
+  }
+  if (keep && [...sel.options].some((x) => x.value === keep && !x.disabled)) sel.value = keep;
+  else { const f = [...sel.options].find((x) => !x.disabled); if (f) sel.value = f.value; }
+  if (sel.value) tr.key = sel.value;
+}
+function trPickDest(chain) {
+  const entries = rhEntries(chain);
+  const usable = entries.filter((e) => !(e.left > 0));
+  const still = tr.toId && entries.find((e) => e.id === tr.toId);
+  if (usable.length === 1) tr.toId = usable[0].id;
+  else if (still && !(still.left > 0)) tr.toId = still.id;
+  else if (entries.length === 1) tr.toId = entries[0].id;
+  else if (!still) tr.toId = null;
+  return entries;
+}
+function trRenderDest() {
+  const a = trAsset();
+  const box = $("tr-dest-pick"), dest = $("tr-dest"), hold = $("tr-hold");
+  if (!box || !dest) return { entries: [], entry: null };
+  const entries = a ? trPickDest(a.chain) : [];
+  const entry = entries.find((e) => e.id === tr.toId) || null;
+  const showPick = entries.length > 1;
+  box.hidden = !showPick;
+  box.replaceChildren();
+  if (showPick) {
+    for (const e of entries) {
+      const b = document.createElement("button"); b.type = "button"; b.className = "tr-chip" + (e.id === tr.toId ? " on" : "");
+      b.dataset.id = e.id;
+      const pend = e.left > 0;
+      b.disabled = pend; b.setAttribute("aria-disabled", String(pend));
+      b.append(el("b", null, e.label || "Robinhood MCP (••6892)"), el("span", "muted small", ` ${shortAddr(e.address)}`));
+      if (pend) b.append(el("small", "tr-pend", `Usable in ${fmtLeft(e.left)}`));
+      box.append(b);
+    }
+  }
+  if (entry) {
+    dest.hidden = false;
+    dest.textContent = `${entry.label || "Robinhood MCP (••6892)"}\n${entry.address}`;
+  } else {
+    dest.hidden = showPick;
+    dest.textContent = showPick ? "Choose a Robinhood address." : "";
+  }
+  const wait = entry && entry.left > 0 ? entry : (entries.length && entries.every((e) => e.left > 0) ? entries.slice().sort((x, y) => x.left - y.left)[0] : null);
+  if (wait && wait.left > 0) { hold.hidden = false; hold.textContent = `Usable in ${fmtLeft(wait.left)}`; }
+  else { hold.hidden = true; hold.textContent = ""; }
+  return { entries, entry };
+}
+function trCoins(a, raw, unit) {
+  if (!a || !raw) return null;
+  if (unit === "usd") {
+    const px = Number(a.priceUsd);
+    if (!(px > 0)) return { error: "No price for that asset right now. Try again." };
+    const coins = Number(raw) / px;
+    if (!(coins > 0) || !Number.isFinite(coins)) return { error: "Enter an amount like 10." };
+    return { coins, rawCoins: formatUnitsStr(parseUnitsStr(coins.toFixed(Math.min(a.decimals, 12)), a.decimals) || 0n, a.decimals, a.decimals).replace(/,/g, ""), usd: Number(raw) };
+  }
+  const n = Number(raw);
+  if (!(n > 0) || !Number.isFinite(n)) return { error: "Enter an amount like 0.01." };
+  return { coins: n, rawCoins: raw, usd: n * Number(a.priceUsd) };
+}
+function trCheck() {
+  const a = trAsset(); const v = walletView || {}, caps = v.caps || {};
+  const r = { a };
+  if (!a) return { ...r, entries: [], entry: null, addrErr: "Nothing to transfer on this network." };
+  if (!a.rhOk) return { ...r, entries: [], entry: null, addrErr: "Robinhood doesn't support this coin." };
+  const { entries, entry } = trRenderDest();
+  r.entries = entries; r.entry = entry;
+  if (!entries.length) r.addrErr = "none";
+  else if (!entry) r.addrErr = "pick";
+  else if (entry.left > 0) { r.addrErr = "pending"; r.left = entry.left; }
+  else r.to = entry.address;
+  const raw = $("tr-amount") ? $("tr-amount").value.trim() : "";
+  if (raw) {
+    const parsed = trCoins(a, raw, tr.unit);
+    if (parsed.error) r.amtErr = parsed.error;
+    else {
+      const base = parseUnitsStr(parsed.rawCoins, a.decimals);
+      if (base == null || base <= 0n) r.amtErr = "Enter an amount like 0.01.";
+      else {
+        r.base = base; r.raw = parsed.rawCoins; r.usd = parsed.usd;
+        const bal = parseUnitsStr(String(Number(a.qty).toFixed(Math.min(a.decimals, 18))), a.decimals) || 0n;
+        const nat = CHAIN_INFO[a.chain].native, reserveN = a.chain === "solana" ? SOL_RESERVE : (Number((caps.gasReserve || {})[nat]) || 0);
+        const nd = a.chain === "solana" ? 9 : 18;
+        const keep = parseUnitsStr(reserveN.toFixed(8), nd) || 0n;
+        if (a.native && base > bal - keep) r.amtErr = `Keep ${reserveN} ${nat} for network fees. Max is ${bal > keep ? formatUnitsStr(bal - keep, nd, 6) : "0"} ${nat} before the network fee.`;
+        else if (!a.native && base > bal) r.amtErr = `You only have ${fmtCoins(a.qty)} ${a.symbol}.`;
+        else if (!(r.usd > 0)) r.amtErr = "No price for that asset right now. Try again.";
+        else if (r.usd > Number(caps.maxTradeUsd || 25) + 0.005) r.amtErr = `Over the ${money(caps.maxTradeUsd || 25)} per-transaction limit (this is about ${money(r.usd)}).`;
+        else if (caps.remainingTodayUsd != null && r.usd > Number(caps.remainingTodayUsd) + 0.005) r.amtErr = `Over today's limit: ${money(caps.remainingTodayUsd)} left of ${money(caps.maxDailyUsd || 50)}.`;
+      }
+    }
+  }
+  return r;
+}
+function trRender() {
+  if (!tr.open) return;
+  trFillAssets();
+  const a = trAsset();
+  const c = trCheck();
+  const none = $("tr-none"), ready = $("tr-ready");
+  const noDest = !c.entries || !c.entries.length;
+  if (none) none.hidden = !noDest;
+  if (ready) ready.hidden = noDest;
+  if (noDest) {
+    const msg = $("tr-none-msg");
+    if (msg) msg.textContent = `Add your Robinhood ${a ? a.symbol : "SOL"} deposit address in Security > Allow list.`;
+  }
+  const v = walletView || {}, caps = v.caps || {};
+  if (a) {
+    const nat = CHAIN_INFO[a.chain].native, reserveN = a.chain === "solana" ? SOL_RESERVE : (Number((caps.gasReserve || {})[nat]) || 0);
+    if ($("tr-bal")) $("tr-bal").textContent = `Balance: ${fmtCoins(a.qty)} ${a.symbol} on ${CHAIN_INFO[a.chain].label}`;
+    if ($("tr-reserve")) $("tr-reserve").textContent = `${reserveN} ${nat}`;
+    if ($("tr-sub")) $("tr-sub").textContent = `From your ${CHAIN_INFO[a.chain].label} wallet`;
+    const note = $("tr-asset-note");
+    if (note) { note.hidden = !!a.rhOk; note.textContent = a.rhOk ? "" : "Robinhood doesn't support this coin."; }
+    for (const b of document.querySelectorAll("#tr-unit [data-unit='coin'], #tr-unit [data-unit='sol']")) b.textContent = a.symbol;
+  }
+  if ($("tr-usd")) $("tr-usd").textContent = c.usd ? `≈ ${usdSmall(c.usd)}` : "—";
+  if ($("tr-caps")) $("tr-caps").textContent = `${money(caps.maxTradeUsd || 25)} per tx · ${money(caps.remainingTodayUsd ?? caps.maxDailyUsd ?? 50)} left today`;
+  const g = tr.gas && tr.gas.key === trGasKey(c) ? tr.gas : null;
+  if ($("tr-gas")) $("tr-gas").textContent = g ? (g.error ? "Unavailable" : `${g.nativeText} ${CHAIN_INFO[a.chain].native}${g.usd != null ? ` (~${feeUsd(g.usd)})` : ""}`) : (c.to && c.base && !c.amtErr && !c.addrErr ? "Estimating…" : "—");
+  const err = $("tr-err"); const e2 = (c.addrErr === "pick" ? "Choose a Robinhood address." : "") || c.amtErr || (g && g.error) || "";
+  if (err) { err.textContent = e2; err.hidden = !e2; }
+  const canAmt = !!(c.entry && !(c.entry.left > 0) && a && a.rhOk);
+  if ($("tr-amt-wrap")) $("tr-amt-wrap").hidden = !(c.entries && c.entries.length);
+  if ($("tr-amount")) $("tr-amount").disabled = !canAmt;
+  if ($("tr-max")) $("tr-max").disabled = !canAmt;
+  if ($("tr-review")) $("tr-review").disabled = !(c.to && !c.addrErr && c.base && !c.amtErr && g && !g.error);
+  if (c.to && !c.addrErr && c.base && !c.amtErr && !g) trQueueGas(c);
+}
+const trGasKey = (c) => c.a && c.to && c.raw ? `${snKey(c.a)}>${c.to}:${c.raw}` : "";
+function trQueueGas(c) {
+  clearTimeout(tr.timer);
+  const key = trGasKey(c), mine = ++tr.seq;
+  tr.timer = setTimeout(async () => {
+    try {
+      const r = await fetch(API + "/wallet/sol-quote", { method: "POST", headers: { ...(await authHeaders()), "Content-Type": "application/json" }, body: JSON.stringify({ symbol: c.a.symbol, to: c.to, amount: c.raw }) });
+      const d = await r.json().catch(() => ({}));
+      if (mine !== tr.seq || !tr.open) return;
+      const p = (d.problems && d.problems[0]) || (d.error ? d : null);
+      const ge = d.gasEstimate || {};
+      if (!r.ok && !d.gasEstimate) tr.gas = { key, error: WALLET_ERR[d.error] || "Couldn't get a network fee estimate. Try again." };
+      else tr.gas = { key, nativeText: String(ge.native ?? "—"), usd: ge.usd, rent: Number(ge.ataRent) || 0, rentUsd: Number(ge.ataRentUsd) || 0, usdEstimate: d.usdEstimate, error: p ? solProblemText(p) : null };
+    } catch { if (mine !== tr.seq || !tr.open) return; tr.gas = { key, error: "Couldn't reach the server for a fee estimate. Try again." }; }
+    trRender();
+  }, 450);
+}
+async function trMax() {
+  const a = trAsset(); if (!a) return;
+  const caps = (walletView || {}).caps || {};
+  const bal = parseUnitsStr(String(Number(a.qty).toFixed(Math.min(a.decimals, 18))), a.decimals) || 0n;
+  let max = bal;
+  if (a.native && a.chain === "solana") {
+    const keep = parseUnitsStr(SOL_RESERVE.toFixed(9), 9) + 20000n;
+    max = bal > keep ? bal - keep : 0n;
+  }
+  const capUsd = Math.min(Number(caps.maxTradeUsd || 25), caps.remainingTodayUsd != null ? Number(caps.remainingTodayUsd) : Infinity);
+  const capCoins = capUsd / Number(a.priceUsd);
+  if (Number.isFinite(capCoins) && capCoins > 0) {
+    const capBase = BigInt(Math.floor(capCoins * 10 ** Math.min(a.decimals, 9) * 0.995)) * 10n ** BigInt(Math.max(0, a.decimals - 9));
+    if (capBase < max) max = capBase;
+  }
+  const coins = max > 0n ? formatUnitsStr(max, a.decimals, a.decimals).replace(/,/g, "") : "0";
+  if (tr.unit === "usd") $("tr-amount").value = (Number(coins) * Number(a.priceUsd)).toFixed(2);
+  else $("tr-amount").value = coins;
+  tr.gas = null; trRender();
+}
+function trReview() {
+  const c = trCheck(); const g = tr.gas;
+  if (!(c.to && c.base && !c.addrErr && !c.amtErr && g && !g.error)) return;
+  const a = c.a, v = walletView || {};
+  const list = $("tr-review-list"); list.replaceChildren();
+  const row = (k, val, cls) => { const d = el("div"); d.append(el("dt", null, k), el("dd", cls || null, val)); list.append(d); };
+  row("Asset", a.symbol);
+  row("Amount", `${c.raw} ${a.symbol}`);
+  row("USD value", `≈ ${usdSmall(c.usd)}`);
+  row("Est. network fee", `${g.nativeText} ${CHAIN_INFO[a.chain].native}${g.usd != null ? ` (~${feeUsd(g.usd)})` : ""}`);
+  row("Destination", `${c.entry.label || "Robinhood MCP (••6892)"}\n${c.to}`, "addr");
+  if (a.chain === "solana") row("SOL kept for fees", `${SOL_RESERVE} SOL always stays in the wallet`);
+  const prot = v.protect || {}; const rolling = Number(prot.rollingSendUsd || 0) + c.usd;
+  if (prot.thresholdUsd != null && rolling > Number(prot.thresholdUsd)) row("Hold", `Over your ${money(prot.thresholdUsd)} daily threshold: this transfer will be on hold for ${prot.delayHours}h before it can be approved.`);
+  row("Next", "Waits for your approval: 2FA code on the website, or yes in chat");
+  list.querySelectorAll("dd.addr").forEach((x) => { x.style.whiteSpace = "pre-wrap"; x.classList.add("addr-text"); });
+  tr.step = "confirm"; trShowStep(); $("tr-msg").hidden = true;
+}
+async function trSubmit() {
+  const c = trCheck(); if (tr.busy || !c.to) return;
+  const msg = $("tr-msg"); const show = (t, err) => { msg.textContent = t; msg.hidden = false; msg.classList.toggle("err", !!err); };
+  tr.busy = true; $("tr-submit").disabled = true;
+  try {
+    const r = await fetch(API + "/wallet/orders", { method: "POST", headers: { ...(await authHeaders()), "Content-Type": "application/json" },
+      body: JSON.stringify({ symbol: c.a.symbol, side: "send", chain: c.a.chain, to: c.to, amountType: "coins", amount: Number(c.raw), kind: "send", purpose: "transfer_to_robinhood", note: `Transfer ${c.raw} ${c.a.symbol} to Robinhood (${c.entry.label})` }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const p = (d.problems && d.problems[0]) || d;
+      let t = WALLET_ERR[d.error] || `Couldn't create the request (${d.error || r.status}).`;
+      if (d.error === "recipient_pending" && p.usableAt) t = `Usable in ${fmtLeft(Date.parse(p.usableAt) - nowMs())}.`;
+      else if (c.a.chain === "solana") t = solProblemText(p);
+      if (d.error === "exceeds_trade_cap" && (d.max || p.max)) t += ` Max ${money(d.max || p.max)}.`;
+      tr.step = "form"; trShowStep(); show(t, true);
+    } else {
+      const o = d.order;
+      walletOrders = [o, ...walletOrders.filter((x) => x.id !== o.id)];
+      const hold = o.hold ? ` It's on hold for ${o.hold.delayHours}h (over your ${money(o.hold.thresholdUsd)} daily threshold) and can't be approved until then.` : "";
+      tr.step = "form"; trShowStep();
+      show(`Transfer request created and waiting for your approval (Approve with 2FA below, or say yes in chat): ${orderTitle(o)} (≈ ${money(o.usdEstimate)}).${hold} Nothing has been sent.`);
+      $("tr-amount").value = ""; tr.gas = null;
+      renderTransferOrders(); loadWallet();
+    }
+  } catch { tr.step = "form"; trShowStep(); show("Couldn't reach the server. Try again.", true); }
+  tr.busy = false; trRender(); $("tr-submit").disabled = false;
+}
+function renderTransferOrders() {
+  const mine = (walletOrders || []).filter((o) => o.purpose === "transfer_to_robinhood").slice(0, 5);
+  if ($("tr-orders-box")) $("tr-orders-box").hidden = !mine.length;
+  if ($("tr-orders")) fillOrderList($("tr-orders"), mine);
+}
+function initTransfer() {
+  if (!$("tr-open") || !$("tr")) return;
+  loadWallet();
+  $("tr-open").addEventListener("click", openTransfer);
+  $("tr-close").addEventListener("click", closeTransfer);
+  $("tr").addEventListener("click", (e) => { if (e.target === $("tr")) closeTransfer(); });
+  $("tr-asset").addEventListener("change", () => { tr.key = $("tr-asset").value; tr.toId = null; tr.gas = null; $("tr-amount").value = ""; $("tr-msg").hidden = true; trRender(); });
+  $("tr-dest-pick").addEventListener("click", (e) => { const b = e.target.closest("button[data-id]"); if (!b || b.disabled) return; tr.toId = b.dataset.id; tr.gas = null; $("tr-msg").hidden = true; trRender(); });
+  $("tr-amount").addEventListener("input", () => { tr.gas = null; $("tr-msg").hidden = true; trRender(); });
+  $("tr-unit").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-unit]"); if (!b) return;
+    const next = b.dataset.unit === "usd" ? "usd" : "coin";
+    if (next === tr.unit) return;
+    const a = trAsset(); const raw = $("tr-amount").value.trim();
+    if (a && raw && Number(raw) > 0 && Number(a.priceUsd) > 0) {
+      if (next === "usd") $("tr-amount").value = (Number(raw) * Number(a.priceUsd)).toFixed(2);
+      else {
+        const coins = Number(raw) / Number(a.priceUsd);
+        const base = parseUnitsStr(coins.toFixed(Math.min(a.decimals, 12)), a.decimals) || 0n;
+        $("tr-amount").value = formatUnitsStr(base, a.decimals, a.decimals).replace(/,/g, "");
+      }
+    }
+    tr.unit = next;
+    for (const x of $("tr-unit").querySelectorAll("button")) { const on = (x.dataset.unit === "usd" ? "usd" : "coin") === tr.unit; x.classList.toggle("on", on); x.setAttribute("aria-pressed", String(on)); }
+    tr.gas = null; trRender();
+  });
+  $("tr-max").addEventListener("click", trMax);
+  $("tr-review").addEventListener("click", trReview);
+  $("tr-back").addEventListener("click", () => { tr.step = "form"; trShowStep(); });
+  $("tr-submit").addEventListener("click", trSubmit);
+  cancelWalletOrder($("tr-orders"));
+}
+
 function initSwapSend() {
   $("sw-close").addEventListener("click", closeSwap);
   $("sw").addEventListener("click", (e) => { if (e.target === $("sw")) closeSwap(); });
@@ -2446,7 +2747,7 @@ function initSwapSend() {
   $("sn-back").addEventListener("click", () => { sn.step = "form"; snShowStep(); });
   $("sn-submit").addEventListener("click", snSubmit);
   cancelWalletOrder($("sn-orders"));
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (sw.open) closeSwap(); else if (sn.open) closeSend(); } });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (sw.open) closeSwap(); else if (sn.open) closeSend(); else if (tr.open) closeTransfer(); } });
 }
 
 const WALLET_STATUS = {
@@ -2470,6 +2771,7 @@ async function loadWalletOrders() {
     renderWalletOrders();
     if (sw.open) renderSwapOrders();
     if (sn.open) renderSendOrders();
+    if (tr.open) renderTransferOrders();
   } catch { /* keep */ }
 }
 function renderWalletOrders() {
@@ -2522,7 +2824,7 @@ function renderWalletRecv(v) {
   box.hidden = false;
 }
 
-const TX_TYPE = { buy: "Buy", sell: "Sell", swap: "Swap", deposit: "Deposit", withdraw: "Withdraw" };
+const TX_TYPE = { buy: "Buy", sell: "Sell", swap: "Swap", deposit: "Deposit", withdraw: "Withdraw", transfer_to_robinhood: "Transfer to Robinhood" };
 const txCache = new Map();
 let txSeq = 0;
 function txStatusLabel(s) {
@@ -2805,6 +3107,7 @@ function initWallet() {
   initSwapSend();
   initReceive();
   initCoinbase({ API, authHeaders, openSheet, closeSheet });
+  initTransfer();
   loadWalletStars();
   $("wd-orders").addEventListener("click", async (e) => {
     const b = e.target.closest("button[data-wcancel]");
@@ -3404,7 +3707,7 @@ function apRows(venue, o) {
     rows.push(["Network", "Robinhood (no wallet)"]);
   } else {
     const nat = (CHAIN_INFO[o.chain] || {}).native || "";
-    const kind = o.side === "send" ? "Send" : o.kind === "swap" ? "Swap" : o.side === "buy" ? "Buy" : "Sell";
+    const kind = o.purpose === "transfer_to_robinhood" ? "Transfer to Robinhood" : o.side === "send" ? "Send" : o.kind === "swap" ? "Swap" : o.side === "buy" ? "Buy" : "Sell";
     rows.push(["Account", "Hot wallet"], ["Action", kind], ["Asset", o.kind === "swap" ? (o.side === "buy" ? `${nat} → ${o.symbol}` : `${o.symbol} → ${nat}`) : o.symbol]);
     rows.push([o.side === "send" ? "Amount" : "Quantity", o.side === "send" ? `${fmtCoins(o.amount)} ${o.symbol}` : o.amountType === "dollars" ? money(Number(o.amount)) + " worth" : `${fmtCoins(o.amount)} ${o.symbol}`]);
     rows.push(["Est. USD", o.usdEstimate != null ? "≈ " + money(Number(o.usdEstimate)) : "—"]);

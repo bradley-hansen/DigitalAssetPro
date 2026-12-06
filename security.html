@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=52" />
+  <link rel="stylesheet" href="styles.css?v=53" />
   <!-- Small QR code library (renders the authenticator-app QR locally, in the browser) -->
   <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
@@ -158,8 +158,10 @@
             <div class="field"><label for="allow-label">Label</label><input id="allow-label" type="text" maxlength="40" placeholder="Ledger, Coinbase, …" autocomplete="off" /></div>
             <div class="field"><label for="allow-chain">Network</label><select id="allow-chain"><option value="bsc">BSC</option><option value="eth">Ethereum</option><option value="base">Base</option><option value="solana">Solana</option></select></div>
             <div class="field"><label for="allow-addr">Full address</label><input id="allow-addr" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="0x…" /></div>
+            <label class="al-check" id="allow-rh-wrap" hidden><input id="allow-rh" type="checkbox" /> This is my Robinhood deposit address</label>
+            <p class="sub" id="allow-rh-hint" hidden>Marks it as a Robinhood MCP (••6892) deposit address for the Transfer button. You can flag more than one. Changing only this flag or the label does not restart the 48-hour hold. Changing the address starts a new hold.</p>
             <div id="allow-error" class="alert error" role="alert" hidden></div>
-            <div class="sec-actions"><button id="allow-add" class="btn-primary" type="button">Add to Allow list</button></div>
+            <div class="sec-actions"><button id="allow-add" class="btn-primary" type="button">Add to Allow list</button><button id="allow-cancel" class="btn-ghost" type="button" hidden>Cancel edit</button></div>
           </div>
         </div>
         <div id="panel-protect" role="tabpanel" aria-labelledby="tab-protect" hidden>
@@ -202,6 +204,6 @@
     </main>
   </div>
 
-  <script type="module" src="security.js?v=52"></script>
+  <script type="module" src="security.js?v=53"></script>
 </body>
 </html>
