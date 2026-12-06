@@ -581,5 +581,33 @@ export function createMfa(deps) {
     return json({ error: "mfa_required" }, 401, cors);
   }
 
-  return { handle, handlePublic, guard };
+  // Step-up for money-security changes (allowlist, transfer protection). Returns {ok:true, sess?} or {response}.
+  // Needs 2FA to be on; passes with a 2FA session / passkey sign-in < 15 min old, or a current code in body.code (+ body.method).
+  async function requireFresh(request, env, claims, body, cors) {
+    const uid = claims.sub;
+    const s = await load(env, uid);
+    if (!anyOn(s)) return { response: json({ error: "mfa_not_enabled" }, 403, cors) };
+    const a = await assess(request, env, uid, s, claims);
+    if (a.fresh) return { ok: true };
+    if (!body || !body.code) return { response: json({ error: "fresh_required" }, 401, cors) };
+    if (!(await rateLimit(env, "mfa-try:" + uid, 10, 900))) return { response: json({ error: "too_many_attempts" }, 429, cors) };
+    const method = ["totp", "sms", "recovery"].includes(body.method) ? body.method : "totp";
+    if (!(await checkCode(env, uid, s, method, body.code))) return { response: json({ error: "invalid_code" }, 400, cors) };
+    return { ok: true, sess: await signSession(env, uid) };
+  }
+
+  // Per-action approval: ALWAYS needs a current code (never satisfied by an existing session). The code goes straight to the owner
+  // (authenticator app, or the SMS Twilio sends to the enrolled phone); the bot has no route that can read or mint it.
+  async function requireCode(request, env, claims, body, cors) {
+    const uid = claims.sub;
+    const s = await load(env, uid);
+    if (!anyOn(s)) return { response: json({ error: "mfa_not_enabled" }, 403, cors) };
+    if (!body || !body.code) return { response: json({ error: "code_required" }, 401, cors) };
+    if (!(await rateLimit(env, "mfa-try:" + uid, 10, 900))) return { response: json({ error: "too_many_attempts" }, 429, cors) };
+    const method = ["totp", "sms", "recovery"].includes(body.method) ? body.method : "totp";
+    if (!(await checkCode(env, uid, s, method, body.code))) return { response: json({ error: "invalid_code" }, 400, cors) };
+    return { ok: true, method, sess: await signSession(env, uid) };
+  }
+
+  return { handle, handlePublic, guard, requireFresh, requireCode };
 }

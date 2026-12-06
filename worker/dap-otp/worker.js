@@ -53,6 +53,7 @@ import { createOrders, pickupWebhookSecret, notifyBalanceRefresh } from "./order
 import { createAi } from "./ai.js";
 import { createChart } from "./chart.js";
 import { createWallet, keyAddress } from "./wallet.js";
+import { createApprovals } from "./approvals.js";
 import { createActivity, mergeRhTransactions } from "./activity.js";
 export { GeminiGuard } from "./guard.js";
 
@@ -117,6 +118,12 @@ export default {
       } catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
     }
 
+    if (url.pathname.startsWith("/approvals/") || url.pathname === "/bot/approvals" || url.pathname.startsWith("/bot/approvals/")) {
+      if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
+      try { return await approvals.handle(request, url, env, ctx, cors, { user: (r) => ownerAuth(r, env, cors), bot: (r) => syncAuth(r, env), code: (r, claims, body) => mfa.requireCode(r, env, claims, body, cors) }); }
+      catch (err) { console.error("approvals route error", String(err && err.message || "error").slice(0, 120)); return json({ error: "server_error" }, 500, cors); }
+    }
+
     if (url.pathname === "/orders" || url.pathname.startsWith("/orders/") || url.pathname === "/bot/orders" || url.pathname.startsWith("/bot/orders/")) {
       if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
       try { return await orders.handle(request, url, env, ctx, cors, { user: (r) => ownerAuth(r, env, cors), bot: (r) => syncAuth(r, env) }); }
@@ -125,7 +132,7 @@ export default {
 
     if (url.pathname === "/wallet" || url.pathname.startsWith("/wallet/") || url.pathname === "/bot/wallet" || url.pathname.startsWith("/bot/wallet/")) {
       if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
-      try { return await wallet.handle(request, url, env, ctx, cors, { user: (r) => ownerAuth(r, env, cors), bot: (r) => syncAuth(r, env) }); }
+      try { return await wallet.handle(request, url, env, ctx, cors, { user: (r) => ownerAuth(r, env, cors), bot: (r) => syncAuth(r, env), fresh: (r, claims, body) => mfa.requireFresh(r, env, claims, body, cors) }); }
       catch (err) { console.error("wallet route error", String(err && err.message || "error").slice(0, 120)); return json({ error: "server_error" }, 500, cors); }
     }
 
@@ -815,6 +822,7 @@ const mfa = createMfa({ json, verifyIdToken: verifyIdTokenFromRequest, rateLimit
 const chart = createChart({ json });
 const activity = createActivity({ json });
 const wallet = createWallet({ json, rateLimit });
+const approvals = createApprovals({ json, rateLimit });
 let ai;
 const orders = createOrders({ json, rateLimit, onStatus: (env, o) => ai.onStatus(env, o) });
 ai = createAi({ json, rateLimit, enqueue: orders.enqueue, loadOrders: orders.loadList });

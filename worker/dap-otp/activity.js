@@ -213,11 +213,11 @@ function walletTxHash(o) {
 
 function mapWalletOrder(o) {
   if (!o || !o.symbol) return null;
-  const type = "swap";
+  const type = o.side === "send" ? "withdraw" : "swap";
   const at = o.executedAt || o.updatedAt || o.createdAt;
   if (!at) return null;
   const quote = (o.plan && o.plan.quote) || o.quote || {};
-  const qty = FINITE(o.filledQty != null ? o.filledQty : (o.side === "sell" ? quote.amountIn : quote.expectedOut));
+  const qty = FINITE(o.side === "send" ? o.amount : o.filledQty != null ? o.filledQty : (o.side === "sell" ? quote.amountIn : quote.expectedOut));
   const price = FINITE(quote.priceUsd);
   const value = FINITE(o.usdEstimate != null ? o.usdEstimate : (qty != null && price != null ? qty * price : null));
   const hash = walletTxHash(o);

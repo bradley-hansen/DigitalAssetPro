@@ -13,7 +13,9 @@
 // Owner (Firebase + 2FA, same gate as /orders):
 //   GET  /wallet                    setup state, balances per network, USD prices, caps
 //   GET  /wallet/orders             recent wallet orders
-//   POST /wallet/orders             {symbol: BABYDOGE|SHIB|PEPE, side: buy|sell, amountType: dollars|coins, amount}
+//   POST /wallet/orders             {symbol: BABYDOGE|SHIB|PEPE, side: buy|sell, amountType: dollars|coins, amount, kind?: "swap"}
+//                                   Send REQUEST (never executed by this Worker yet): {symbol: BNB|ETH|BABYDOGE|SHIB|PEPE, side: "send", chain: bsc|eth|base,
+//                                   to: 0x…, amountType: "coins", amount}. execute() answers 501 send_execution_not_enabled; assertAllowed has no transfer shape.
 //   POST /wallet/orders/:id/cancel  only while awaiting_approval
 // Bot (Bearer DAP_SYNC_TOKEN):
 //   GET  /bot/wallet                same as GET /wallet
@@ -28,6 +30,7 @@
 //   POST /bot/wallet/orders/:id/check   re-reads receipts for submitted txs
 import { Transaction, Interface, getAddress, computeAddress, SigningKey, secp256k1 } from "./ethers-lite.js";
 import { postSignedWebhook } from "./orders.js";
+import { approvalStatus, markApprovalUsed } from "./approval-core.js";
 
 // Small precompute window: keeps the first signature in a fresh isolate to a few ms of CPU.
 try { secp256k1.ProjectivePoint.BASE._setWindowSize(2); } catch { /* keep default */ }
@@ -356,10 +359,10 @@ export async function loadConfig(env) {
   try { c = JSON.parse((await env.OTP_KV.get(CFG_KEY)) || "{}") || {}; } catch { c = {}; }
   return { ...DEFAULT_CONFIG, ...c, costBasisUsd: { ...(c.costBasisUsd || {}) } };
 }
-async function loadList(env) {
+export async function loadList(env) {
   try { const l = JSON.parse((await env.OTP_KV.get(LIST_KEY)) || "[]"); return Array.isArray(l) ? l : []; } catch { return []; }
 }
-async function saveList(env, list) {
+export async function saveList(env, list) {
   list.sort((a, b) => (b.createdAt < a.createdAt ? -1 : b.createdAt > a.createdAt ? 1 : 0));
   await env.OTP_KV.put(LIST_KEY, JSON.stringify(list.slice(0, 200)));
 }
@@ -486,7 +489,8 @@ export async function walletView(env) {
   const spent = spentToday(list);
   const caps = { maxTradeUsd: cfg.maxTradeUsd, maxDailyUsd: cfg.maxDailyUsd, spentTodayUsd: spent, remainingTodayUsd: round(Math.max(0, cfg.maxDailyUsd - spent), 2),
     slippagePct: cfg.slippagePct, gasReserve: { BNB: cfg.gasReserveBnb, ETH: cfg.gasReserveEth } };
-  const base = { setup, caps, routers: { bsc: CHAINS.bsc.router, eth: CHAINS.eth.router } };
+  const sec = await securityState(env);
+  const base = { setup, caps, routers: { bsc: CHAINS.bsc.router, eth: CHAINS.eth.router }, allowlist: sec.allowlist, allowHoldHours: sec.allowHoldHours, protect: sec.protect, serverNow: sec.now };
   if (!cfg.address) return { ...base, address: null, solAddress: normalizeSolAddress(cfg.solAddress), totalUsd: null, natives: [], tokens: [] };
   const addr = cfg.address;
   const solAddr = normalizeSolAddress(cfg.solAddress);
@@ -558,6 +562,7 @@ export async function walletView(env) {
 /* ------------------------------ quotes and checks ------------------------------ */
 export function validateWalletOrder(b, cfg) {
   if (!b || typeof b !== "object") return { error: "bad_body" };
+  if (String(b.side || "").toLowerCase() === "send") return validateSendOrder(b, cfg);
   const symbol = String(b.symbol || "").trim().toUpperCase();
   const allowed = Object.keys(TOKENS).filter((s) => TOKENS[s].trade && CHAINS[TOKENS[s].trade] && !CHAINS[TOKENS[s].trade].readOnly);
   if (!allowed.includes(symbol)) return { error: "invalid_symbol", allowed };
@@ -574,7 +579,142 @@ export function validateWalletOrder(b, cfg) {
     if (!/^\d+(\.\d{1,2})?$/.test(String(b.amount))) return { error: "invalid_amount" };
   } else if (amount > 1e16) return { error: "amount_too_large" };
   const note = b.note ? String(b.note).replace(/[\u0000-\u001f]/g, " ").slice(0, 280) : "";
-  return { order: { symbol, side, amountType, amount, chain: TOKENS[symbol].trade, note } };
+  const kind = b.kind === "swap" ? "swap" : undefined;
+  return { order: { symbol, side, amountType, amount, chain: TOKENS[symbol].trade, note, ...(kind ? { kind } : {}) } };
+}
+
+/* ------------------------------ recipient allowlist + transfer protection ------------------------------ */
+// Both live in KV and are enforced here, not only in the UI. Changes need the owner's fresh 2FA (auth.fresh).
+const ALLOW_KEY = "wallet:allow", PROTECT_KEY = "wallet:protect";
+export const ALLOW_HOLD_MS = 48 * 3600 * 1000;               // a new address can't receive sends for 48h
+export const PROTECT_DELAYS = [6, 12, 24, 48];
+export const PROTECT_DEFAULT = { thresholdUsd: 5000, delayHours: 24 };
+const MAX_ALLOW = 25;
+async function loadAllow(env) {
+  try { const l = JSON.parse((await env.OTP_KV.get(ALLOW_KEY)) || "[]"); return Array.isArray(l) ? l : []; } catch { return []; }
+}
+const allowPublic = (l, now) => l.map((e) => ({ id: e.id, label: e.label, chain: e.chain, address: e.address, addedAt: e.addedAt,
+  usableAt: new Date(Date.parse(e.addedAt) + ALLOW_HOLD_MS).toISOString(), pending: now < Date.parse(e.addedAt) + ALLOW_HOLD_MS }));
+export function findAllowed(list, chain, address) {
+  return list.find((e) => e.chain === chain && lc(e.address) === lc(address)) || null;
+}
+// Settings in effect now. A loosening that was scheduled is applied (and saved) once its time has passed.
+export async function loadProtect(env, now = Date.now()) {
+  let p = {};
+  try { p = JSON.parse((await env.OTP_KV.get(PROTECT_KEY)) || "{}") || {}; } catch { p = {}; }
+  const out = { thresholdUsd: Number(p.thresholdUsd) > 0 ? Number(p.thresholdUsd) : PROTECT_DEFAULT.thresholdUsd,
+    delayHours: PROTECT_DELAYS.includes(Number(p.delayHours)) ? Number(p.delayHours) : PROTECT_DEFAULT.delayHours, pending: { ...(p.pending || {}) } };
+  let changed = false;
+  for (const k of ["thresholdUsd", "delayHours"]) {
+    const x = out.pending[k];
+    if (x && now >= Date.parse(x.effectiveAt)) { out[k] = x.value; delete out.pending[k]; changed = true; }
+  }
+  if (changed) await env.OTP_KV.put(PROTECT_KEY, JSON.stringify(out));
+  return out;
+}
+// Tightening (lower threshold, longer delay) is immediate. Loosening waits out the delay that is in effect now.
+export function changeProtect(cur, req, now = Date.now()) {
+  const out = { thresholdUsd: cur.thresholdUsd, delayHours: cur.delayHours, pending: { ...cur.pending } };
+  const waitMs = cur.delayHours * 3600 * 1000;
+  const set = (k, v, looser) => {
+    if (v === cur[k]) { delete out.pending[k]; return; }
+    if (!looser) { out[k] = v; delete out.pending[k]; return; }
+    const prev = out.pending[k];
+    out.pending[k] = prev && prev.value === v ? prev : { value: v, effectiveAt: new Date(now + waitMs).toISOString() };
+  };
+  if (req.thresholdUsd != null) set("thresholdUsd", req.thresholdUsd, req.thresholdUsd > cur.thresholdUsd);
+  if (req.delayHours != null) set("delayHours", req.delayHours, req.delayHours < cur.delayHours);
+  return out;
+}
+const SEND_DEAD = ["canceled", "canceled_by_user", "declined", "rejected", "failed"];
+export function rollingSendUsd(list, now = Date.now(), excludeId = null) {
+  return round(list.filter((o) => o.side === "send" && o.id !== excludeId && !SEND_DEAD.includes(o.status) && Date.parse(o.createdAt) > now - 24 * 3600 * 1000)
+    .reduce((s, o) => s + (Number(o.usdEstimate) || 0), 0), 2);
+}
+export const holdActive = (o, now = Date.now()) => !!(o && o.hold && now < Date.parse(o.hold.until));
+async function securityState(env, now = Date.now()) {
+  const [al, pr, list] = await Promise.all([loadAllow(env), loadProtect(env, now), loadList(env)]);
+  return { allowlist: allowPublic(al, now), allowHoldHours: ALLOW_HOLD_MS / 3600000, now: new Date(now).toISOString(),
+    protect: { thresholdUsd: pr.thresholdUsd, delayHours: pr.delayHours, pending: pr.pending, delays: PROTECT_DELAYS, rollingSendUsd: rollingSendUsd(list, now) } };
+}
+
+/* ------------------------------ send requests (request only) ------------------------------ */
+const SEND_CHAINS = ["bsc", "eth", "base"];
+function sendAsset(symbol, chain) {
+  const ch = CHAINS[chain];
+  if (!ch) return null;
+  if (symbol === ch.native && chain !== "base") return { native: true, decimals: 18 };
+  const t = TOKENS[symbol];
+  if (t && t.addrs && t.addrs[chain]) return { native: false, decimals: t.decimals, address: t.addrs[chain] };
+  return null;
+}
+// EVM recipient: 0x + 40 hex; mixed-case must pass the EIP-55 checksum (getAddress throws otherwise).
+export function parseRecipient(raw) {
+  const a = String(raw || "").trim();
+  if (!/^0x[0-9a-fA-F]{40}$/.test(a)) return { error: /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(a) ? "wrong_network_address" : "invalid_address" };
+  let c;
+  try { c = getAddress(a.toLowerCase() === a || a.toUpperCase().replace("0X", "0x") === a ? a.toLowerCase() : a); } catch { return { error: "bad_checksum" }; }
+  if (/^0x0{40}$/i.test(c)) return { error: "invalid_address" };
+  return { address: c };
+}
+function validateSendOrder(b, cfg) {
+  const symbol = String(b.symbol || "").trim().toUpperCase();
+  const chain = String(b.chain || "").toLowerCase();
+  if (!SEND_CHAINS.includes(chain)) return { error: "invalid_chain", allowed: SEND_CHAINS };
+  const asset = sendAsset(symbol, chain);
+  if (!asset) return { error: "invalid_symbol" };
+  const rcp = parseRecipient(b.to);
+  if (rcp.error) return { error: rcp.error };
+  if (cfg.address && lc(rcp.address) === lc(cfg.address)) return { error: "recipient_is_wallet" };
+  const blocked = [CHAINS[chain].router, CHAINS[chain].wrapped, ...Object.values(TOKENS).map((t) => t.addrs && t.addrs[chain]).filter(Boolean)].map(lc);
+  if (blocked.includes(lc(rcp.address))) return { error: "recipient_is_contract" };
+  const amount = Number(b.amount);
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 1e16) return { error: "invalid_amount" };
+  const note = b.note ? String(b.note).replace(/[\u0000-\u001f]/g, " ").slice(0, 280) : "";
+  return { order: { symbol, side: "send", kind: "send", amountType: "coins", amount, chain, to: rcp.address, note } };
+}
+const erc20TransferIface = new Interface(["function transfer(address to, uint256 amount) returns (bool)"]);
+// Quote-free plan for a send: price, balances, a real eth_estimateGas, caps and reserve. Sends nothing.
+export async function planSend(env, cfg, o, list) {
+  const ch = CHAINS[o.chain], addr = cfg.address;
+  const asset = sendAsset(o.symbol, o.chain);
+  const problems = [];
+  const allowed = findAllowed(await loadAllow(env), o.chain, o.to);
+  if (!allowed) problems.push({ error: "recipient_not_allowlisted", to: o.to, chain: o.chain });
+  else if (Date.now() < Date.parse(allowed.addedAt) + ALLOW_HOLD_MS) problems.push({ error: "recipient_pending", usableAt: new Date(Date.parse(allowed.addedAt) + ALLOW_HOLD_MS).toISOString(), label: allowed.label });
+  const [nPx, tPx, nBal, tBal, gp] = await Promise.all([
+    nativeUsd(ch.native), asset.native ? Promise.resolve(null) : tokenUsd(o.symbol),
+    nativeBalance(o.chain, addr), asset.native ? Promise.resolve(0n) : erc20Balance(o.chain, asset.address, addr), gasPriceWei(o.chain),
+  ]);
+  const px = asset.native ? nPx : tPx;
+  const amountBase = fromAmount(o.amount, asset.decimals);
+  const usd = round(o.amount * px, 2);
+  if (amountBase <= 0n) problems.push({ error: "amount_too_small" });
+  if (usd < 1) problems.push({ error: "amount_too_small", min: 1, usd });
+  if (usd > cfg.maxTradeUsd + 0.005) problems.push({ error: "exceeds_trade_cap", max: cfg.maxTradeUsd, usd });
+  const spent = spentToday(list.filter((x) => x.id !== o.id));
+  if (spent + usd > cfg.maxDailyUsd + 0.005) problems.push({ error: "exceeds_daily_cap", maxDailyUsd: cfg.maxDailyUsd, spentTodayUsd: spent, remainingTodayUsd: round(Math.max(0, cfg.maxDailyUsd - spent), 2) });
+  const tx = asset.native
+    ? { from: addr, to: o.to, value: "0x" + amountBase.toString(16) }
+    : { from: addr, to: asset.address, data: erc20TransferIface.encodeFunctionData("transfer", [o.to, amountBase]) };
+  let units = null;
+  try { units = BigInt(await rpc(o.chain, "eth_estimateGas", [tx])); } catch (e) { problems.push({ error: "gas_estimate_failed", message: String((e && e.message) || e).slice(0, 120) }); }
+  const priceWei = gp * 12n / 10n;
+  const gasWei = units ? units * priceWei : 0n;    // eth_estimateGas units x (gas price +20%), like the swaps
+  const reserve = fromAmount(o.chain === "bsc" ? cfg.gasReserveBnb : cfg.gasReserveEth, 18);
+  if (asset.native) {
+    if (nBal < amountBase + gasWei + reserve) problems.push({ error: "insufficient_native", need: toUnits(amountBase + gasWei + reserve, 18), have: toUnits(nBal, 18), symbol: ch.native, note: "amount + gas + gas reserve" });
+  } else {
+    if (tBal < amountBase) problems.push({ error: "insufficient_token", need: toUnits(amountBase, asset.decimals), have: toUnits(tBal, asset.decimals), symbol: o.symbol });
+    if (nBal < gasWei + reserve) problems.push({ error: "insufficient_gas", need: toUnits(gasWei + reserve, 18), have: toUnits(nBal, 18), symbol: ch.native });
+  }
+  const plan = {
+    chain: o.chain, kind: "send", to: o.to, asset: asset.native ? "native" : asset.address, amountBase: amountBase.toString(), usdEstimate: usd,
+    quote: { priceUsd: px, nativeUsd: nPx, nativeSymbol: ch.native, at: new Date().toISOString() },
+    gasEstimate: { units: units ? Number(units) : null, gasPriceGwei: round(Number(priceWei) / 1e9, 4), native: toUnits(gasWei, 18), usd: units ? round(toUnits(gasWei, 18) * nPx, 4) : null, symbol: ch.native, estimated: !!units },
+    balances: { native: toUnits(nBal, 18), token: asset.native ? null : toUnits(tBal, asset.decimals) },
+  };
+  return { ok: problems.length === 0, plan, problems };
 }
 
 // Fresh quote plus every money check. Never sends anything. Returns {ok, plan, checks, problems:[...]}.
@@ -812,16 +952,21 @@ export function createWallet({ json, rateLimit }) {
     const now = new Date().toISOString();
     const o = { id: newId(), venue: "hot_wallet", source, createdAt: now, updatedAt: now, assetClass: "crypto", orderType: "market", ...v.order, status: "awaiting_approval", history: [{ status: "awaiting_approval", at: now }], txs: [] };
     let pr;
-    try { pr = await planTrade(env, cfg, o, list); } catch (e) { return json({ error: "quote_unavailable" }, 502, cors); }
+    try { pr = o.side === "send" ? await planSend(env, cfg, o, list) : await planTrade(env, cfg, o, list); } catch (e) { return json({ error: "quote_unavailable" }, 502, cors); }
     if (!pr.ok) return json({ error: pr.problems[0].error, problems: pr.problems, quote: pr.plan.quote, gasEstimate: pr.plan.gasEstimate }, 400, cors);
     o.usdEstimate = pr.plan.usdEstimate; o.quote = pr.plan.quote; o.gasEstimate = pr.plan.gasEstimate;
+    if (o.side === "send") {
+      const prot = await loadProtect(env);
+      const rolling = round(rollingSendUsd(list) + o.usdEstimate, 2);
+      if (rolling > prot.thresholdUsd) o.hold = { until: new Date(Date.now() + prot.delayHours * 3600 * 1000).toISOString(), delayHours: prot.delayHours, thresholdUsd: prot.thresholdUsd, rollingUsd: rolling, reason: "daily_threshold" };
+    }
     list.unshift(o);
     await saveList(env, list);
     if (source === "dashboard" && env.DAP_ORDER_WEBHOOK_URL) {
       // Same signed order webhook and shape as Robinhood orders, plus venue/chain/gas fields.
       const p = postSignedWebhook(env, {
         event: "order.created", orderId: o.id, source, venue: "hot_wallet", chain: o.chain, assetClass: "crypto",
-        side: o.side, symbol: o.symbol, amount: o.amount, amountType: o.amountType,
+        side: o.side, kind: o.kind || null, to: o.to || null, hold: o.hold || null, symbol: o.symbol, amount: o.amount, amountType: o.amountType,
         amountUsd: o.usdEstimate, quantity: o.amountType === "coins" ? o.amount : null,
         orderType: "market", limitPrice: null, rationale: o.note || "", runId: null, model: null, timeInForce: null,
         quote: o.quote, gasEstimate: o.gasEstimate, status: o.status, createdAt: o.createdAt,
@@ -844,20 +989,24 @@ export function createWallet({ json, rateLimit }) {
     const list = await loadList(env);
     const o = list.find((x) => x.id === id);
     if (!o) return json({ error: "not_found" }, 404, cors);
-    const pr = await planTrade(env, cfg, o, list);
+    const pr = o.side === "send" ? await planSend(env, cfg, o, list) : await planTrade(env, cfg, o, list);
     return json({ ok: pr.ok, order: o, problems: pr.problems, quote: pr.plan.quote, gasEstimate: pr.plan.gasEstimate, usdEstimate: pr.plan.usdEstimate, balances: pr.plan.balances, caps: { maxTradeUsd: cfg.maxTradeUsd, maxDailyUsd: cfg.maxDailyUsd, spentTodayUsd: spentToday(list) } }, 200, cors);
   }
 
   async function execute(env, body, cors) {
     const id = String((body && body.orderId) || "");
     if (!id) return json({ error: "missing_order_id" }, 400, cors);
-    if (body.confirm !== "approved_in_chat") return json({ error: "confirm_required", hint: "send confirm:\"approved_in_chat\" only after Bradley said yes" }, 400, cors);
+    // Two approval paths: Bradley's yes in the Grok Bot chat, or a website approval (owner 2FA code) that is still valid for these exact fields.
+    const viaWeb = body.confirm === "approved_on_website";
+    if (body.confirm !== "approved_in_chat" && !viaWeb) return json({ error: "confirm_required", hint: "send confirm:\"approved_in_chat\" only after Bradley said yes in chat, or confirm:\"approved_on_website\" for a valid website approval" }, 400, cors);
     const cfg = await loadConfig(env);
     const setup = setupState(env, cfg);
     if (!setup.ready) return json({ error: "wallet_not_set_up", setup }, 409, cors);
     const list = await loadList(env);
     const o = list.find((x) => x.id === id);
     if (!o) return json({ error: "not_found" }, 404, cors);
+    if (o.side === "send" && holdActive(o)) return json({ error: "transfer_hold_active", until: o.hold.until, order: o }, 423, cors);
+    if (o.side === "send") return json({ error: "send_execution_not_enabled", hint: "Send requests are request-only: this Worker has no transfer signing path yet.", order: o }, 501, cors);
     if (o.status === "confirmed" || o.status === "failed") return json({ ok: o.status === "confirmed", idempotent: true, order: o }, 200, cors);
     const lockKey = "wallet:exec:" + id;
     if (ACTIVE.includes(o.status)) {
@@ -869,6 +1018,10 @@ export function createWallet({ json, rateLimit }) {
       finally { await env.OTP_KV.delete(lockKey); }
     }
     if (o.status !== "awaiting_approval" && o.status !== "approved") return json({ error: "not_executable", status: o.status }, 409, cors);
+    if (viaWeb) {
+      const ap = await approvalStatus("wallet", o);
+      if (!ap.valid) return json({ error: "approval_invalid", reason: ap.reason }, 403, cors);
+    }
     if (await env.OTP_KV.get(lockKey)) return json({ error: "in_progress" }, 409, cors);
     await env.OTP_KV.put(lockKey, "1", { expirationTtl: 90 });
     try {
@@ -880,7 +1033,8 @@ export function createWallet({ json, rateLimit }) {
       }
       o.plan = pr.plan; o.usdEstimate = pr.plan.usdEstimate; o.quote = pr.plan.quote; o.gasEstimate = pr.plan.gasEstimate;
       o.executedAt = new Date().toISOString();
-      setStatus(o, "executing", "Approved in chat");
+      markApprovalUsed(o, "execute");
+      setStatus(o, "executing", viaWeb ? "Approved on the website (2FA)" : "Approved in chat");
       await saveOrder(env, o);
       const r = await advance(env, cfg, o);
       return json({ ok: true, order: r }, 200, cors);
@@ -921,6 +1075,7 @@ export function createWallet({ json, rateLimit }) {
     const o = list.find((x) => x.id === id);
     if (!o) return json({ error: "not_found" }, 404, cors);
     if (o.status !== "awaiting_approval" && o.status !== "approved") return json({ error: "not_changeable", status: o.status }, 409, cors);
+    if (status === "approved" && holdActive(o)) return json({ error: "transfer_hold_active", until: o.hold.until }, 423, cors);
     setStatus(o, status, body && body.message);
     await saveList(env, list);
     return json({ ok: true, order: o }, 200, cors);
@@ -971,8 +1126,83 @@ export function createWallet({ json, rateLimit }) {
     return json({ ok: true, config: cfg, setup: setupState(env, cfg) }, 200, cors);
   }
 
+  async function security(request, url, env, cors, auth) {
+    const path = url.pathname;
+    if (path === "/bot/wallet/security" && request.method === "GET") {
+      if (!(await auth.bot(request))) return json({ error: "unauthorized" }, 401, cors);
+      return json(await securityState(env), 200, cors);
+    }
+    const m = /^\/wallet\/security\/(state|allow\/add|allow\/remove|protect|protect\/cancel)\/?$/.exec(path);
+    if (!m || request.method !== "POST") return json({ error: "not_found" }, 404, cors);
+    const a = await auth.user(request);
+    if (a.response) return a.response;
+    let body = {};
+    try { body = await request.json(); } catch { body = {}; }
+    const act = m[1];
+    if (act === "state") return json(await securityState(env), 200, cors);
+    if (!(await rateLimit(env, "wallet-sec:" + a.payload.sub, 30, 3600))) return json({ error: "rate_limited" }, 429, cors);
+    const f = await auth.fresh(request, a.payload, body);
+    if (f.response) return f.response;
+    const sess = f.sess || {};
+    const reply = async (extra) => json({ ok: true, ...extra, ...(await securityState(env)), ...sess }, 200, cors);
+    const now = Date.now();
+    if (act === "allow/add") {
+      const label = String(body.label || "").replace(/[\u0000-\u001f<>]/g, " ").trim().slice(0, 40);
+      if (!label) return json({ error: "label_required" }, 400, cors);
+      const chain = String(body.chain || "").toLowerCase();
+      if (!SEND_CHAINS.includes(chain)) return json({ error: "invalid_chain", allowed: SEND_CHAINS }, 400, cors);
+      const rcp = parseRecipient(body.address);
+      if (rcp.error) return json({ error: rcp.error }, 400, cors);
+      const cfg = await loadConfig(env);
+      if (cfg.address && lc(rcp.address) === lc(cfg.address)) return json({ error: "recipient_is_wallet" }, 400, cors);
+      const blocked = [CHAINS[chain].router, CHAINS[chain].wrapped, ...Object.values(TOKENS).map((t) => t.addrs && t.addrs[chain]).filter(Boolean)].map(lc);
+      if (blocked.includes(lc(rcp.address))) return json({ error: "recipient_is_contract" }, 400, cors);
+      const list = await loadAllow(env);
+      if (findAllowed(list, chain, rcp.address)) return json({ error: "already_allowlisted" }, 409, cors);
+      if (list.length >= MAX_ALLOW) return json({ error: "allowlist_full", max: MAX_ALLOW }, 409, cors);
+      const entry = { id: "al_" + newId().slice(3), label, chain, address: rcp.address, addedAt: new Date(now).toISOString() };
+      list.push(entry);
+      await env.OTP_KV.put(ALLOW_KEY, JSON.stringify(list));
+      return reply({ added: entry.id });
+    }
+    if (act === "allow/remove") {
+      const id = String(body.id || "");
+      const list = await loadAllow(env);
+      const next = list.filter((e) => e.id !== id);
+      if (next.length === list.length) return json({ error: "not_found" }, 404, cors);
+      await env.OTP_KV.put(ALLOW_KEY, JSON.stringify(next));      // removal is immediate
+      return reply({ removed: id });
+    }
+    if (act === "protect") {
+      const req = {};
+      if (body.thresholdUsd !== undefined) {
+        const n = Number(body.thresholdUsd);
+        if (!Number.isFinite(n) || n < 1 || n > 1000000) return json({ error: "invalid_threshold", min: 1, max: 1000000 }, 400, cors);
+        req.thresholdUsd = Math.round(n * 100) / 100;
+      }
+      if (body.delayHours !== undefined) {
+        const n = Number(body.delayHours);
+        if (!PROTECT_DELAYS.includes(n)) return json({ error: "invalid_delay", allowed: PROTECT_DELAYS }, 400, cors);
+        req.delayHours = n;
+      }
+      if (req.thresholdUsd === undefined && req.delayHours === undefined) return json({ error: "nothing_to_change" }, 400, cors);
+      const cur = await loadProtect(env, now);
+      const next = changeProtect(cur, req, now);
+      await env.OTP_KV.put(PROTECT_KEY, JSON.stringify(next));
+      return reply({});
+    }
+    if (act === "protect/cancel") {
+      const cur = await loadProtect(env, now);
+      cur.pending = {};
+      await env.OTP_KV.put(PROTECT_KEY, JSON.stringify(cur));
+      return reply({});
+    }
+    return json({ error: "not_found" }, 404, cors);
+  }
+
   async function handle(request, url, env, ctx, cors, auth) {
     const path = url.pathname;
+    if (path === "/bot/wallet/security" || path.startsWith("/wallet/security/")) return security(request, url, env, cors, auth);
     const m = /^\/(bot\/)?wallet(?:\/(orders|config|precheck|execute)(?:\/([A-Za-z0-9_]{4,64})\/(cancel|status|check))?)?\/?$/.exec(path);
     if (!m) return json({ error: "not_found" }, 404, cors);
     const isBot = !!m[1], sub = m[2] || "", id = m[3], action = m[4];

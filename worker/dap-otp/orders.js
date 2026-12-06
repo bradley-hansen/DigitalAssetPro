@@ -1,4 +1,5 @@
 // Order queue for DigitalAssetPro (KV only). Nothing here talks to Robinhood.
+// Approval paths: a chat yes (the bot sets status), or a website approval with the owner's 2FA code (approvals.js writes order.approval).
 // Orders wait as "awaiting_approval" until Bradley approves them in the Grok Bot chat;
 // the bot then places them through the Robinhood MCP and reports status back here.
 //
@@ -12,6 +13,8 @@
 //   POST /bot/orders/:id/status      {status, robinhoodOrderId?, filledQty?, avgPrice?, message?}
 // Optional secrets: DAP_ORDER_WEBHOOK_URL, DAP_ORDER_WEBHOOK_SECRET (best-effort POST on dashboard + gemini orders).
 //   GET  /bot/webhook-secret        one-time plaintext pickup of DAP_ORDER_WEBHOOK_SECRET (then 410)
+
+import { markApprovalUsed } from "./approval-core.js";
 
 const LIST_KEY = "orders:list";
 const MAX_KEEP = 200;
@@ -35,7 +38,7 @@ export function maxBuyUsd(buyingPower, assetClass) {
   return floorCents(bp);
 }
 
-async function buyingPowerFromSnap(env) {
+export async function buyingPowerFromSnap(env) {
   try {
     const snap = JSON.parse((await env.OTP_KV.get(RH_SNAP_KEY, { cacheTtl: 30 })) || "null");
     if (!snap || !Number.isFinite(Number(snap.buyingPower))) return null;
@@ -96,11 +99,11 @@ function newId() {
   return "ord_" + Date.now().toString(36) + [...a].map((x) => x.toString(16).padStart(2, "0")).join("");
 }
 
-async function loadList(env) {
+export async function loadList(env) {
   const raw = await env.OTP_KV.get(LIST_KEY);
   try { const l = raw ? JSON.parse(raw) : []; return Array.isArray(l) ? l : []; } catch { return []; }
 }
-async function saveList(env, list) {
+export async function saveList(env, list) {
   // keep newest first; drop oldest finished orders beyond MAX_KEEP
   list.sort((a, b) => (b.createdAt < a.createdAt ? -1 : b.createdAt > a.createdAt ? 1 : 0));
   await env.OTP_KV.put(LIST_KEY, JSON.stringify(list.slice(0, MAX_KEEP)));
@@ -254,6 +257,7 @@ export function createOrders(deps) {
     const message = body.message != null ? String(body.message).replace(/[\u0000-\u001f]/g, " ").slice(0, 300) : "";
     if (body.message != null) o.message = message;
     o.history = [...(o.history || []), { status, at: now, ...(message ? { message } : {}) }].slice(-20);
+    if (["placed", "filled", "partially_filled", "awaiting_robinhood_app"].includes(status)) markApprovalUsed(o, "status:" + status);   // a website approval is single-use
     await saveList(env, l);
     if (onStatus) await onStatus(env, o);
     return json({ ok: true, order: publicOrder(o) }, 200, cors);
