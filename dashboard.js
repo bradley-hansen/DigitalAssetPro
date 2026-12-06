@@ -3,8 +3,8 @@
 // The Balance Growth chart plots real synced Robinhood MCP balance history. Crypto watchlist prices are live
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
-import { watchUser, signOutUser } from "./auth.js?v=35";
-import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=35";
+import { watchUser, signOutUser } from "./auth.js?v=36";
+import { requireSecondFactor, mfaHeaders, bounceAllowed } from "./twofa.js?v=36";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -1169,6 +1169,7 @@ function setAcctMode(mode, { save = true } = {}) {
     if (btn) { btn.setAttribute("aria-label", "Refresh balance"); btn.title = "Refresh balance"; }
     $("balance-source").textContent = "Robinhood MCP account";
     $("avail-label").textContent = "Buying power";
+    const recv = $("wallet-recv"); if (recv) recv.hidden = true;
     if (lastRhArgs) applyBalanceData(...lastRhArgs);
     else loadBalance();
   }
@@ -1183,6 +1184,7 @@ function showWalletLoading() {
   $("available").textContent = "—";
   $("holdings").hidden = true; $("holdings").replaceChildren();
   $("balance-updated").textContent = "";
+  const recv = $("wallet-recv"); if (recv) recv.hidden = true;
 }
 
 function mergeNum(prev, next) {
@@ -1280,9 +1282,11 @@ function renderWalletBalance(v) {
     $("available").textContent = "—";
     list.hidden = true;
     $("balance-updated").textContent = "";
+    renderWalletRecv(null);
     return;
   }
   $("balance").textContent = v.totalUsd == null ? "—" : money(v.totalUsd);
+  renderWalletRecv(v);
   status.textContent = v.setup && v.setup.ready ? "Wallet account" : "Wallet account · " + ((v.setup && v.setup.message) || "trading not set up yet");
   const bnb = (v.natives || []).find((n) => n.symbol === "BNB");
   $("available").textContent = bnb && bnb.qty != null ? `${coinQty(bnb.qty, true)} BNB` + (bnb.value != null ? ` (${money(bnb.value)})` : "") : "—";
@@ -1326,6 +1330,7 @@ function openWalletDetail(sym) {
   wd.opener = document.activeElement;
   $("wd-close").focus({ preventScroll: true });
   loadWalletOrders();
+  loadTxHistory("wd", sym);
 }
 function closeWalletDetail() {
   if (!wd.open) return;
@@ -1481,6 +1486,96 @@ async function copyText(t) {
   try { const ta = document.createElement("textarea"); ta.value = t; ta.style.position = "fixed"; ta.style.opacity = "0"; document.body.append(ta); ta.select(); const ok = document.execCommand("copy"); ta.remove(); return ok; } catch { return false; }
 }
 
+
+function renderWalletRecv(v) {
+  const box = $("wallet-recv");
+  if (!box) return;
+  const addr = v && v.address;
+  if (acctMode !== "wallet" || !addr) { box.hidden = true; return; }
+  const code = $("wallet-recv-addr");
+  if (code) { code.textContent = addr; code.title = addr; }
+  box.hidden = false;
+}
+
+const TX_TYPE = { buy: "Buy", sell: "Sell", swap: "Swap", deposit: "Deposit", withdraw: "Withdraw" };
+const txCache = new Map();
+let txSeq = 0;
+function txStatusLabel(s) {
+  const x = String(s || "").replace(/_/g, " ").trim();
+  return x ? x.replace(/\b[a-z]/g, (c) => c.toUpperCase()) : "";
+}
+function mergeTxLists(prev, next) {
+  if (!next) return prev || [];
+  if (!prev || !prev.length) return next;
+  const byId = new Map();
+  for (const t of prev) if (t && t.id) byId.set(t.id, t);
+  for (const t of next) if (t && t.id) byId.set(t.id, t);
+  return [...byId.values()].sort((a, b) => (b.at < a.at ? -1 : b.at > a.at ? 1 : 0));
+}
+function txRow(t) {
+  const li = document.createElement("li");
+  const left = document.createElement("div");
+  left.append(el("div", "tx-type", TX_TYPE[t.type] || t.type || "Transfer"), el("div", "tx-when", formatEtDateTime(t.at)));
+  const right = document.createElement("div");
+  const native = t.symbol === "ETH" || t.symbol === "BNB" || t.symbol === "BTC";
+  const qty = t.qty == null ? "—" : `${coinQty(t.qty, native)} ${t.symbol}`;
+  right.append(el("div", "tx-amt", qty));
+  const bits = [];
+  if (t.value != null && Number.isFinite(Number(t.value))) bits.push(money(t.value));
+  if (t.price != null && Number.isFinite(Number(t.price))) bits.push((Number(t.price) < 1 ? chartMoney(t.price) : money(t.price)) + "/" + t.symbol);
+  if (bits.length) right.append(el("div", "tx-usd", bits.join(" · ")));
+  li.append(left, right);
+  const foot = el("div", "tx-foot");
+  const st = txStatusLabel(t.status) + (t.stale ? " · last good" : "");
+  foot.append(el("span", "tx-status", st));
+  if (t.explorerUrl) {
+    const a = document.createElement("a");
+    a.href = t.explorerUrl; a.target = "_blank"; a.rel = "noopener noreferrer";
+    a.textContent = (t.chain === "bsc" ? "BscScan" : t.chain === "base" ? "BaseScan" : "Etherscan") + " ↗";
+    foot.append(a);
+  }
+  li.append(foot);
+  return li;
+}
+function renderTxList(prefix, payload) {
+  const list = $(prefix + "-tx-list"), empty = $(prefix + "-tx-empty");
+  if (!list || !empty) return;
+  const txs = payload && Array.isArray(payload.txs) ? payload.txs : [];
+  if (!txs.length) {
+    list.hidden = true; list.replaceChildren();
+    empty.hidden = false;
+    empty.textContent = payload && payload.error ? "Couldn't load transactions. Try again in a moment." : "No transactions yet.";
+    return;
+  }
+  list.replaceChildren(...txs.map(txRow));
+  list.hidden = false;
+  empty.hidden = true;
+}
+async function loadTxHistory(prefix, symbol) {
+  symbol = String(symbol || "").toUpperCase();
+  const seq = ++txSeq;
+  const cached = txCache.get(symbol);
+  if (cached && cached.txs && cached.txs.length) renderTxList(prefix, cached);
+  else {
+    const empty = $(prefix + "-tx-empty"), list = $(prefix + "-tx-list");
+    if (empty) { empty.hidden = false; empty.textContent = "Loading transactions…"; }
+    if (list) list.hidden = true;
+  }
+  try {
+    const r = await fetch(API + "/activity?symbol=" + encodeURIComponent(symbol) + "&t=" + Date.now(), { headers: await authHeaders(), cache: "no-store" });
+    const d = await r.json().catch(() => ({}));
+    if (seq !== txSeq) return;
+    if (!r.ok) throw new Error(d.error || String(r.status));
+    const merged = { ...d, txs: mergeTxLists(cached && cached.txs, d.txs) };
+    txCache.set(symbol, merged);
+    renderTxList(prefix, merged);
+  } catch {
+    if (seq !== txSeq) return;
+    if (cached && cached.txs && cached.txs.length) renderTxList(prefix, { ...cached, stale: true });
+    else renderTxList(prefix, { txs: [], error: true });
+  }
+}
+
 function initWallet() {
   const tabs = $("acct-tabs");
   if (!tabs) return;
@@ -1509,6 +1604,13 @@ function initWallet() {
     const ok = await copyText(b.dataset.copy);
     b.textContent = ok ? "Copied" : "Copy failed";
     setTimeout(() => { b.textContent = "Copy"; }, 1500);
+  });
+  const recvCopy = $("wallet-recv-copy");
+  if (recvCopy) recvCopy.addEventListener("click", async () => {
+    const addr = ($("wallet-recv-addr") && $("wallet-recv-addr").textContent) || "";
+    const ok = await copyText(addr);
+    recvCopy.textContent = ok ? "Copied" : "Copy failed";
+    setTimeout(() => { recvCopy.textContent = "Copy"; }, 1500);
   });
   $("wd-buy").addEventListener("click", () => submitWalletOrder("buy"));
   $("wd-sell").addEventListener("click", () => submitWalletOrder("sell"));
@@ -2645,6 +2747,7 @@ function openChart(sym, asset, opts = {}) {
   cm.opener = document.activeElement;
   $("cm-close").focus({ preventScroll: true });
   cmLoad();
+  loadTxHistory("cm", sym);
 }
 function closeChart() {
   if (!cm.open) return;

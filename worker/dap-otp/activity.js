@@ -1,0 +1,325 @@
+// Transaction history for the asset detail modal.
+//   GET /activity?symbol=ETH
+// Auth (worker.js): signed-in owner (Firebase + 2FA) or the bot Bearer sync token.
+// Sources, merged newest first:
+//   1. Robinhood MCP ••6892 fills stored from POST /rh/snapshot {transactions:[...]} (KV rh:transactions).
+//      The hourly sync may include this array; omitting it never wipes last-good fills.
+//      Also the DAP /orders queue for that symbol (dashboard / Gemini / bot). Never talks to Robinhood itself.
+//   2. Hot-wallet /wallet/orders and on-chain history for the configured 0x address
+//      (native transfers in/out, ERC-20 transfers, via a free explorer API; last-good in KV if the explorer flakes).
+// Nothing here places, previews, or cancels an order, and nothing calls get_accounts.
+
+import { TOKENS, CHAINS, loadConfig } from "./wallet.js";
+
+const RH_TX_KEY = "rh:transactions";
+const RH_TX_MAX = 500;
+const WALLET_LIST_KEY = "wallet:orders";
+const DAP_LIST_KEY = "orders:list";
+const CHAIN_CACHE_KEY = (chain, addr) => "activity:chain:" + chain + ":" + String(addr).toLowerCase();
+const LAST_KEY = (symbol) => "activity:lastgood:" + String(symbol || "").toUpperCase();
+const CACHE_TTL_MS = 5 * 60 * 1000;
+const UA = "dap-otp-activity/1.0 (+https://digitalassetpro.io)";
+
+export const EXPLORER_TX = { eth: "https://etherscan.io/tx/", bsc: "https://bscscan.com/tx/", base: "https://basescan.org/tx/" };
+// Free etherscan-compatible explorers. ETH (incl. internal transfers) is served by Routescan without a key.
+const EXPLORERS = {
+  eth: ["https://api.routescan.io/v2/network/mainnet/evm/1/etherscan/api"],
+  bsc: ["https://api.routescan.io/v2/network/bnb/mainnet/evm/56/etherscan/api", "https://api.routescan.io/v2/network/mainnet/evm/56/etherscan/api"],
+  base: ["https://api.routescan.io/v2/network/mainnet/evm/8453/etherscan/api"],
+};
+
+const lc = (a) => String(a || "").toLowerCase();
+const round = (n, dp) => { const f = 10 ** dp; return Math.round(Number(n) * f) / f; };
+const FINITE = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; };
+
+export function normalizeRhTx(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const symbol = String(raw.symbol || "").trim().toUpperCase().slice(0, 16);
+  if (!/^[A-Z0-9.-]{1,16}$/.test(symbol)) return null;
+  let type = String(raw.type || raw.side || raw.action || "").toLowerCase();
+  if (type === "buy" || type === "bid") type = "buy";
+  else if (type === "sell" || type === "ask") type = "sell";
+  else if (type === "swap") type = "swap";
+  else if (/deposit|receive|transfer_?in|credit/i.test(type)) type = "deposit";
+  else if (/withdraw|send|transfer_?out|debit/i.test(type)) type = "withdraw";
+  else return null;
+  const atRaw = raw.at || raw.createdAt || raw.updatedAt || raw.time || raw.timestamp || raw.filledAt;
+  const at = new Date(typeof atRaw === "number" && atRaw < 1e12 ? atRaw * 1000 : atRaw);
+  if (Number.isNaN(at.getTime())) return null;
+  const qty = FINITE(raw.qty != null ? raw.qty : (raw.filledQty != null ? raw.filledQty : raw.quantity));
+  const price = FINITE(raw.price != null ? raw.price : (raw.avgPrice != null ? raw.avgPrice : raw.averagePrice));
+  let value = FINITE(raw.value != null ? raw.value : (raw.usd != null ? raw.usd : raw.amountUsd));
+  if (value == null && qty != null && price != null) value = round(qty * price, 2);
+  const status = String(raw.status || "filled").replace(/[\u0000-\u001f]/g, " ").slice(0, 40) || "filled";
+  const rhId = raw.robinhoodOrderId != null ? String(raw.robinhoodOrderId).slice(0, 80) : null;
+  const id = String(raw.id || rhId || `rh:${symbol}:${at.toISOString()}:${type}:${qty}`).slice(0, 96);
+  return { id, symbol, type, at: at.toISOString(), qty, price, value, status, venue: "robinhood", source: "snapshot", robinhoodOrderId: rhId };
+}
+
+export async function loadRhTransactions(env) {
+  try {
+    const l = JSON.parse((await env.OTP_KV.get(RH_TX_KEY)) || "[]");
+    return Array.isArray(l) ? l : [];
+  } catch { return []; }
+}
+
+export async function mergeRhTransactions(env, incoming) {
+  const add = (Array.isArray(incoming) ? incoming : []).map(normalizeRhTx).filter(Boolean);
+  if (!add.length) return loadRhTransactions(env);
+  const prev = await loadRhTransactions(env);
+  const byId = new Map(prev.map((t) => [t.id, t]));
+  for (const t of add) byId.set(t.id, t);
+  const next = [...byId.values()].sort((a, b) => (b.at < a.at ? -1 : b.at > a.at ? 1 : 0)).slice(0, RH_TX_MAX);
+  await env.OTP_KV.put(RH_TX_KEY, JSON.stringify(next));
+  return next;
+}
+
+function mapDapOrder(o) {
+  if (!o || !o.symbol) return null;
+  const type = o.side === "sell" ? "sell" : "buy";
+  const at = o.executedAt || ((o.status === "filled" || o.status === "partially_filled") ? o.updatedAt : null) || o.createdAt;
+  if (!at) return null;
+  const qty = FINITE(o.filledQty != null ? o.filledQty : (o.amountType === "coins" ? o.amount : null));
+  const price = FINITE(o.avgPrice != null ? o.avgPrice : o.limitPrice);
+  let value = null;
+  if (o.amountType === "dollars") value = FINITE(o.amount);
+  else if (qty != null && price != null) value = round(qty * price, 2);
+  return {
+    id: "dap:" + o.id, symbol: String(o.symbol).toUpperCase(), type, at, qty, price, value,
+    status: o.status || "unknown", venue: "robinhood", source: "dap_order", robinhoodOrderId: o.robinhoodOrderId || null,
+  };
+}
+
+function walletTxHash(o) {
+  const swap = (o.txs || []).find((x) => x && x.kind === "swap" && x.hash);
+  const any = (o.txs || []).find((x) => x && x.hash);
+  return (swap || any || {}).hash || null;
+}
+
+function mapWalletOrder(o) {
+  if (!o || !o.symbol) return null;
+  const type = "swap";
+  const at = o.executedAt || o.updatedAt || o.createdAt;
+  if (!at) return null;
+  const quote = (o.plan && o.plan.quote) || o.quote || {};
+  const qty = FINITE(o.filledQty != null ? o.filledQty : (o.side === "sell" ? quote.amountIn : quote.expectedOut));
+  const price = FINITE(quote.priceUsd);
+  const value = FINITE(o.usdEstimate != null ? o.usdEstimate : (qty != null && price != null ? qty * price : null));
+  const hash = walletTxHash(o);
+  const chain = o.chain || (TOKENS[o.symbol] && TOKENS[o.symbol].trade) || null;
+  return {
+    id: "wo:" + o.id, symbol: String(o.symbol).toUpperCase(), type, at, qty, price, value: value != null ? round(value, 2) : null,
+    status: o.status || "unknown", venue: "hot_wallet", source: "wallet_order", chain,
+    txHash: hash || null, explorerUrl: hash && chain && EXPLORER_TX[chain] ? EXPLORER_TX[chain] + hash : null,
+  };
+}
+
+async function loadJsonList(env, key) {
+  try { const l = JSON.parse((await env.OTP_KV.get(key)) || "[]"); return Array.isArray(l) ? l : []; } catch { return []; }
+}
+
+async function etherscanAccount(base, action, address) {
+  const qs = new URLSearchParams({ module: "account", action, address, sort: "desc", page: "1", offset: "80" });
+  const r = await fetch(base + "?" + qs, { headers: { Accept: "application/json", "User-Agent": UA } });
+  const text = await r.text();
+  let d;
+  try { d = JSON.parse(text); } catch { const e = new Error("explorer_non_json"); e.status = r.status; throw e; }
+  if (!r.ok) { const e = new Error("explorer_http_" + r.status); e.status = r.status; throw e; }
+  if (String(d.status) === "0" && !Array.isArray(d.result)) {
+    const msg = String(d.result || d.message || "error");
+    if (/no transaction|not found|empty/i.test(msg)) return [];
+    const e = new Error("explorer_" + msg.slice(0, 80)); throw e;
+  }
+  return Array.isArray(d.result) ? d.result : [];
+}
+
+async function fetchExplorerRows(chain, address) {
+  const bases = EXPLORERS[chain] || [];
+  let lastErr;
+  for (const base of bases) {
+    try {
+      const [ext, intern, token] = await Promise.all([
+        etherscanAccount(base, "txlist", address),
+        etherscanAccount(base, "txlistinternal", address),
+        etherscanAccount(base, "tokentx", address),
+      ]);
+      return { ext, intern, token, source: base };
+    } catch (e) { lastErr = e; }
+  }
+  throw lastErr || new Error("no_explorer");
+}
+
+function tokenByAddress(chain, contract) {
+  const want = lc(contract);
+  for (const [sym, t] of Object.entries(TOKENS)) {
+    if (t.addrs && t.addrs[chain] && lc(t.addrs[chain]) === want) return { symbol: sym, decimals: t.decimals };
+  }
+  return null;
+}
+
+export function rowsFromExplorer({ chain, address, ext = [], intern = [], token = [], prices = {} }) {
+  const me = lc(address);
+  const out = [];
+  const nativeSym = (CHAINS[chain] && CHAINS[chain].native) || (chain === "bsc" ? "BNB" : "ETH");
+  const nativePrice = prices[nativeSym];
+  const pushNative = (row, kind) => {
+    if (!row || String(row.isError) === "1") return;
+    const valueWei = BigInt(String(row.value || "0"));
+    if (valueWei <= 0n) return;
+    const from = lc(row.from), to = lc(row.to);
+    if (from !== me && to !== me) return;
+    const type = to === me ? "deposit" : "withdraw";
+    const qty = Number(valueWei) / 1e18;
+    const price = FINITE(nativePrice);
+    const hash = row.hash;
+    const ts = Number(row.timeStamp);
+    if (!hash || !Number.isFinite(ts)) return;
+    out.push({
+      id: "onchain:" + chain + ":" + hash + ":" + type + ":" + kind,
+      symbol: nativeSym, type, at: new Date(ts * 1000).toISOString(), qty, price,
+      value: price != null ? round(qty * price, 2) : null,
+      status: "confirmed", venue: "hot_wallet", source: "onchain", chain,
+      txHash: hash, explorerUrl: EXPLORER_TX[chain] + hash,
+    });
+  };
+  for (const r of ext) pushNative(r, "tx");
+  for (const r of intern) pushNative(r, "int");
+  for (const r of token) {
+    const meta = tokenByAddress(chain, r.contractAddress);
+    if (!meta) continue;
+    const from = lc(r.from), to = lc(r.to);
+    if (from !== me && to !== me) continue;
+    const dec = Number(r.tokenDecimal);
+    const decimals = Number.isFinite(dec) ? dec : meta.decimals;
+    const raw = BigInt(String(r.value || "0"));
+    if (raw <= 0n) continue;
+    const qty = Number(raw) / 10 ** decimals;
+    const price = FINITE(prices[meta.symbol]);
+    const hash = r.hash;
+    const ts = Number(r.timeStamp);
+    if (!hash || !Number.isFinite(ts)) continue;
+    out.push({
+      id: "onchain:" + chain + ":" + hash + ":" + (to === me ? "in" : "out") + ":" + meta.symbol,
+      symbol: meta.symbol, type: to === me ? "deposit" : "withdraw",
+      at: new Date(ts * 1000).toISOString(), qty, price,
+      value: price != null ? round(qty * price, 2) : null,
+      status: "confirmed", venue: "hot_wallet", source: "onchain", chain,
+      txHash: hash, explorerUrl: EXPLORER_TX[chain] + hash,
+    });
+  }
+  return out;
+}
+
+async function loadChainActivity(env, chain, address, prices) {
+  const key = CHAIN_CACHE_KEY(chain, address);
+  let cached = null;
+  try { cached = JSON.parse((await env.OTP_KV.get(key)) || "null"); } catch { cached = null; }
+  const fresh = cached && Date.now() - Date.parse(cached.at || 0) < CACHE_TTL_MS && Array.isArray(cached.rows);
+  if (fresh) return { rows: cached.rows, stale: false, error: null };
+  try {
+    const pack = await fetchExplorerRows(chain, address);
+    const rows = rowsFromExplorer({ chain, address, ext: pack.ext, intern: pack.intern, token: pack.token, prices });
+    const rec = { at: new Date().toISOString(), rows };
+    try { await env.OTP_KV.put(key, JSON.stringify(rec), { expirationTtl: 7 * 86400 }); } catch { /* best effort */ }
+    return { rows, stale: false, error: null };
+  } catch (e) {
+    if (cached && Array.isArray(cached.rows) && cached.rows.length) {
+      return { rows: cached.rows.map((r) => ({ ...r, stale: true })), stale: true, error: String(e && e.message || e).slice(0, 80) };
+    }
+    return { rows: [], stale: false, error: String(e && e.message || e).slice(0, 80) };
+  }
+}
+
+async function spotPrices() {
+  const out = {};
+  try {
+    const r = await fetch("https://api.exchange.coinbase.com/products/ETH-USD/ticker", { headers: { Accept: "application/json", "User-Agent": UA } });
+    if (r.ok) { const p = Number((await r.json()).price); if (p > 0) out.ETH = p; }
+  } catch { /* next */ }
+  try {
+    const r = await fetch("https://api.exchange.coinbase.com/products/BNB-USD/ticker", { headers: { Accept: "application/json", "User-Agent": UA } });
+    if (r.ok) { const p = Number((await r.json()).price); if (p > 0) out.BNB = p; }
+  } catch { /* next */ }
+  return out;
+}
+
+export function mergeActivity(rows) {
+  const byId = new Map();
+  const byHash = new Map();
+  for (const t of rows) {
+    if (!t || !t.id) continue;
+    // Prefer a wallet-order row over a raw on-chain transfer with the same hash (same swap).
+    if (t.txHash) {
+      const prev = byHash.get(lc(t.txHash) + ":" + t.symbol);
+      if (prev && prev.source === "wallet_order" && t.source === "onchain") continue;
+      if (prev && prev.source === "onchain" && t.source === "wallet_order") {
+        byId.delete(prev.id);
+      }
+    }
+    byId.set(t.id, t);
+    if (t.txHash) byHash.set(lc(t.txHash) + ":" + t.symbol, t);
+  }
+  return [...byId.values()].sort((a, b) => (b.at < a.at ? -1 : b.at > a.at ? 1 : 0));
+}
+
+export async function buildActivity(env, symbol) {
+  const sym = String(symbol || "").trim().toUpperCase();
+  const errors = [];
+  const [rhTx, dapOrders, walletOrders, cfg] = await Promise.all([
+    loadRhTransactions(env),
+    loadJsonList(env, DAP_LIST_KEY),
+    loadJsonList(env, WALLET_LIST_KEY),
+    loadConfig(env),
+  ]);
+  const fromRh = rhTx.filter((t) => t.symbol === sym);
+  const fromDap = dapOrders.map(mapDapOrder).filter((t) => t && t.symbol === sym);
+  const fromWallet = walletOrders.map(mapWalletOrder).filter((t) => t && t.symbol === sym);
+  const prices = await spotPrices();
+  const addr = cfg && cfg.address;
+  const chainRows = [];
+  let chainStale = false;
+  if (addr) {
+    const wantChains = [];
+    if (sym === "ETH" || (TOKENS[sym] && TOKENS[sym].addrs && TOKENS[sym].addrs.eth)) wantChains.push("eth");
+    if (sym === "BNB" || (TOKENS[sym] && TOKENS[sym].addrs && TOKENS[sym].addrs.bsc)) wantChains.push("bsc");
+    if (TOKENS[sym] && TOKENS[sym].addrs && TOKENS[sym].addrs.base) wantChains.push("base");
+    // Native ETH also appears on Base; include Base reads for ETH.
+    if (sym === "ETH" && !wantChains.includes("base")) wantChains.push("base");
+    const packs = await Promise.all(wantChains.map((c) => loadChainActivity(env, c, addr, prices)));
+    for (const p of packs) {
+      if (p.error) errors.push(p.error);
+      if (p.stale) chainStale = true;
+      for (const row of p.rows) if (row.symbol === sym) chainRows.push(row);
+    }
+  }
+  let txs = mergeActivity([...fromRh, ...fromDap, ...fromWallet, ...chainRows]);
+  const stale = chainStale;
+  if (!txs.length || stale) {
+    try {
+      const last = JSON.parse((await env.OTP_KV.get(LAST_KEY(sym))) || "null");
+      if (last && Array.isArray(last.txs) && last.txs.length) {
+        if (!txs.length) { txs = last.txs.map((t) => ({ ...t, stale: true })); }
+        else {
+          const have = new Set(txs.map((t) => t.id));
+          for (const t of last.txs) if (!have.has(t.id)) txs.push({ ...t, stale: true });
+          txs = mergeActivity(txs);
+        }
+      }
+    } catch { /* none */ }
+  }
+  if (txs.length && !stale) {
+    try { await env.OTP_KV.put(LAST_KEY(sym), JSON.stringify({ at: new Date().toISOString(), txs }), { expirationTtl: 30 * 86400 }); } catch { /* best effort */ }
+  }
+  return { symbol: sym, asOf: new Date().toISOString(), txs, stale, errors, address: addr || null };
+}
+
+export function createActivity({ json }) {
+  async function handle(request, url, env, cors) {
+    if (request.method !== "GET") return json({ error: "not_found" }, 404, cors);
+    const symbol = String(url.searchParams.get("symbol") || "").trim().toUpperCase();
+    if (!/^[A-Z0-9.-]{1,16}$/.test(symbol)) return json({ error: "invalid_symbol" }, 400, cors);
+    const body = await buildActivity(env, symbol);
+    return json(body, 200, { ...cors, "Cache-Control": "private, no-store, no-cache" });
+  }
+  return { handle };
+}

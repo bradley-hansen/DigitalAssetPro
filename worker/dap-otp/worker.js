@@ -17,7 +17,7 @@
 //
 // Robinhood snapshot (MCP account only):
 //   POST /rh/snapshot   Authorization: Bearer DAP_SYNC_TOKEN
-//                       {total, buyingPower, holdings:[{symbol, qty, value, assetClass?, averageCost?, costBasis?, dayChange?}], asOf, requestId?}
+//                       {total, buyingPower, holdings:[...], asOf, requestId?, transactions?:[{symbol, type|side, qty, price?, value?, status?, at, id?}]}
 //   GET  /chart?symbol=STRK&range=1d|7d|1m|1y|all[&asset=stock]   price history (public market data via chart.js;
 //                       owner + 2FA like /recs, or the bot Bearer token)
 //   GET  /quotes?symbols=STRK:crypto,KO:stock   live prices (same sources and auth as /chart)
@@ -33,6 +33,11 @@
 //                       Returns {ok, requestId, cooldownSec}. 429 {error:"cooldown", retryAfterSec, cooldownSec}.
 //   GET  /rh/history    same gate as /rh/balance; ?range=1w|1m|3m|6m|1y|all
 //                       Each accepted POST /rh/snapshot also appends to KV rh:history.
+//   GET  /activity?symbol=ETH
+//                       Same gate as /wallet (owner + 2FA, or bot token). Transaction history for one
+//                       asset: Robinhood MCP ••6892 fills from snapshot.transactions + the DAP /orders
+//                       queue, plus hot-wallet orders and on-chain transfers for the configured 0x
+//                       address. Never talks to Robinhood and never places an order.
 //                       Snapshot reads use KV cacheTtl 30s (the minimum): KV always caches at the edge
 //                       (default 60s), so a colo that already served the previous snap can lag a write.
 //                       If the bot includes requestId on the snapshot, it is stored and returned on GET /rh/balance.
@@ -48,6 +53,7 @@ import { createOrders, pickupWebhookSecret, notifyBalanceRefresh } from "./order
 import { createAi } from "./ai.js";
 import { createChart } from "./chart.js";
 import { createWallet, keyAddress } from "./wallet.js";
+import { createActivity, mergeRhTransactions } from "./activity.js";
 export { GeminiGuard } from "./guard.js";
 
 const ALLOWED_ORIGINS = ["https://digitalassetpro.io", "https://www.digitalassetpro.io"];
@@ -169,6 +175,17 @@ export default {
       if (request.method !== "POST") return json({ error: "not_found" }, 404, cors);
       try { return await handleRhRefresh(request, env, ctx, cors, { user: (r) => ownerAuth(r, env, cors) }); }
       catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
+    }
+
+    if (url.pathname === "/activity") {
+      if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
+      try {
+        if (!(await syncAuth(request, env))) {
+          const a = await ownerAuth(request, env, cors);
+          if (a.response) return a.response;
+        }
+        return await activity.handle(request, url, env, cors);
+      } catch (err) { console.error("activity route error", String(err && err.message || "error").slice(0, 120)); return json({ error: "server_error" }, 500, cors); }
     }
 
     if (request.method !== "POST") return json({ error: "not_found" }, 404, cors);
@@ -632,7 +649,14 @@ export async function rhSnapshot(request, body, env, cors) {
   }
   await env.OTP_KV.put(RH_KV_KEY, JSON.stringify(snap));
   await appendHistory(env, { t: snap.asOf, total, buyingPower });
-  return json({ ok: true, asOf: snap.asOf, requestId: snap.requestId || null }, 200, cors);
+  // Optional fills from the hourly MCP sync (account ••6892 only). Omitting the field keeps last-good history.
+  let txCount = null;
+  if (Array.isArray(body.transactions) || Array.isArray(body.fills) || Array.isArray(body.orders)) {
+    const incoming = body.transactions || body.fills || body.orders;
+    const stored = await mergeRhTransactions(env, incoming);
+    txCount = stored.length;
+  }
+  return json({ ok: true, asOf: snap.asOf, requestId: snap.requestId || null, transactions: txCount }, 200, cors);
 }
 
 
@@ -789,6 +813,7 @@ async function verifyIdTokenFromRequest(request, env) {
 }
 const mfa = createMfa({ json, verifyIdToken: verifyIdTokenFromRequest, rateLimit, sha256, pepper, twilioSend, twilioCheck });
 const chart = createChart({ json });
+const activity = createActivity({ json });
 const wallet = createWallet({ json, rateLimit });
 let ai;
 const orders = createOrders({ json, rateLimit, onStatus: (env, o) => ai.onStatus(env, o) });

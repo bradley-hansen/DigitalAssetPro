@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=35" />
+  <link rel="stylesheet" href="styles.css?v=36" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -56,6 +56,14 @@
               <button type="button" data-acct="wallet" aria-pressed="false">Wallet</button>
             </div>
             <div class="amount" id="balance">—</div>
+            <div id="wallet-recv" class="wallet-recv" hidden>
+              <div class="wallet-recv-row">
+                <code id="wallet-recv-addr"></code>
+                <span class="wallet-recv-net">Ethereum</span>
+                <button type="button" id="wallet-recv-copy">Copy</button>
+              </div>
+              <p class="muted small" id="wallet-recv-note">BNB Smart Chain and Base use the same address. Don't send Solana, TON, or Bitcoin here.</p>
+            </div>
             <div id="balance-status" class="muted">Loading…</div>
             <div class="avail"><span id="avail-label">Buying power</span><div id="available">—</div></div>
             <ul id="holdings" class="holdings" hidden></ul>
@@ -233,6 +241,11 @@
         <button type="button" class="buy" id="cm-buy">Buy</button>
         <button type="button" class="sell" id="cm-sell" hidden>Sell</button>
       </div>
+      <div class="cm-pos cm-tx" id="cm-tx">
+        <h4>Transaction History</h4>
+        <p class="muted small cm-tx-empty" id="cm-tx-empty">Loading transactions…</p>
+        <ul class="tx-list" id="cm-tx-list" hidden></ul>
+      </div>
     </div>
   </div>
 
@@ -264,10 +277,15 @@
         <h4>Wallet orders</h4>
         <ul class="orders" id="wd-orders"></ul>
       </div>
+      <div class="cm-pos cm-tx" id="wd-tx">
+        <h4>Transaction History</h4>
+        <p class="muted small cm-tx-empty" id="wd-tx-empty">Loading transactions…</p>
+        <ul class="tx-list" id="wd-tx-list" hidden></ul>
+      </div>
     </div>
   </div>
 
   <div class="toast" id="toast" role="status" hidden></div>
-  <script type="module" src="dashboard.js?v=35"></script>
+  <script type="module" src="dashboard.js?v=36"></script>
 </body>
 </html>
