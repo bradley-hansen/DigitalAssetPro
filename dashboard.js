@@ -5315,7 +5315,7 @@ async function cmCoinbaseDirect(product, range) {
   return { source: "coinbase", points: out, candles };
 }
 
-const CM_GECKO = { BTC: "bitcoin", ETH: "ethereum", SOL: "solana", ZEC: "zcash", XRP: "ripple", DOGE: "dogecoin", ADA: "cardano", LINK: "chainlink", STRK: "starknet", BABYDOGE: "baby-doge-coin", SHIB: "shiba-inu", PEPE: "pepe", BNB: "binancecoin" };
+const CM_GECKO = { BTC: "bitcoin", ETH: "ethereum", SOL: "solana", ZEC: "zcash", XRP: "ripple", DOGE: "dogecoin", ADA: "cardano", LINK: "chainlink", STRK: "starknet", BABYDOGE: "baby-doge-coin", SHIB: "shiba-inu", PEPE: "pepe", BNB: "binancecoin", CBBTC: "coinbase-wrapped-btc" };
 const CM_CG_DAYS = { "1d": "1", "7d": "7", "1m": "30", "1y": "365", all: "365" };
 const CM_DEX = {
   BABYDOGE: { network: "bsc", address: "0xc748673057861a797275cd8a068abb95a902e8de", pool: "0xc736ca3d9b1e90af4230bd8f9626528b3d4e0ee0" },
@@ -5683,10 +5683,10 @@ function openChart(sym, asset, opts = {}) {
   const rec = recFor(sym);
   const h = lastHoldings.get(sym);
   asset = asset === "stock" ? "stock" : "crypto";
-  Object.assign(cm, { open: true, sym, asset, name: opts.name || (rec && rec.name) || (COINS.find((c) => c.sym === sym) || {}).name || "", product: (rec && rec.coinbaseProduct) || sym, range: cm.range || "7d" });
+  Object.assign(cm, { open: true, sym, asset, name: opts.name || (rec && rec.name) || (COINS.find((c) => c.sym === sym) || {}).name || "", product: (rec && rec.coinbaseProduct) || (sym === "CBBTC" ? "BTC" : sym), range: cm.range || "7d" });
   if (!CM_RANGES[cm.range]) cm.range = "7d";
-  $("cm-ico").textContent = sym.slice(0, 2);
-  $("cm-title").textContent = cm.name ? `${cm.name} (${sym})` : sym;
+  $("cm-ico").textContent = sym === "CBBTC" ? "CB" : sym.slice(0, 2);   // cbBTC, not "CB" from CBBTC
+  $("cm-title").textContent = cm.name ? `${cm.name} (${symLabel(sym)})` : symLabel(sym);
   $("cm-sub").textContent = asset === "crypto" ? "Crypto · USD" : "Stock · USD";
   $("cm-buy").dataset.sym = sym; $("cm-buy").dataset.asset = asset;
   $("cm-sell").dataset.sym = sym; $("cm-sell").dataset.asset = asset;
