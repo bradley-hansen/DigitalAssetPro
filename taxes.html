@@ -39,16 +39,17 @@
       <div class="alert info" id="tax-rh-note" role="note"></div>
 
       <section class="card sec-card" id="tax-forms">
-        <h2 id="tax-forms-title">Forms for 2025</h2>
+        <h2 id="tax-forms-title">Forms for 2026</h2>
         <div class="tax-form-row">
-          <div class="tax-form-badge" aria-hidden="true">1099-DA</div>
+          <div class="tax-form-badge" aria-hidden="true">TurboTax</div>
           <div class="tax-form-copy">
-            <div class="tax-form-name">2025 tax summary</div>
+            <div class="tax-form-name">2026 TurboTax export</div>
             <p class="muted-s" id="tax-form-disclaimer"></p>
           </div>
           <div class="tax-form-actions">
-            <button id="tax-csv" class="btn-ghost" type="button">Download CSV</button>
+            <button id="tax-tt-csv" class="btn-ghost" type="button">Download for TurboTax</button>
             <button id="tax-print" class="btn-ghost" type="button">Print / PDF</button>
+            <button id="tax-csv" class="btn-ghost" type="button">Download summary CSV</button>
           </div>
         </div>
       </section>
@@ -56,7 +57,7 @@
       <section class="card sec-card" id="tax-activity">
         <div class="tax-toolbar">
           <h2>Taxable activity</h2>
-          <div class="seg tax-years" id="tax-years" role="group" aria-label="Tax period"></div>
+          <div id="tax-years" aria-label="Tax period"></div>
         </div>
         <p class="muted-s" id="tax-method-line"></p>
 
@@ -135,6 +136,6 @@
     </main>
   </div>
 
-  <script type="module" src="taxes.js?v=56"></script>
+  <script type="module" src="taxes.js?v=58"></script>
 </body>
 </html>

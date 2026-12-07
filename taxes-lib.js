@@ -69,17 +69,14 @@ export function etWallToUtcMs(year, month, day, hour = 0, minute = 0, second = 0
 }
 
 export function formsYear(now) {
+  // Current tax year (YTD). The Wallet has no 2025/2024 activity, so forms and exports use this year.
   const d = now instanceof Date ? now : (now ? new Date(now) : new Date());
-  return etYear(null, d) - 1;
+  return etYear(null, d);
 }
 
 export function periodOptions(now) {
   const y = etYear(null, now instanceof Date ? now : (now ? new Date(now) : new Date()));
-  return [
-    { id: "ytd", label: "YTD", year: y },
-    { id: String(y - 1), label: String(y - 1), year: y - 1 },
-    { id: String(y - 2), label: String(y - 2), year: y - 2 },
-  ];
+  return [{ id: "ytd", label: "YTD", year: y }];
 }
 
 export function periodBounds(period, now) {
@@ -307,6 +304,15 @@ export function eventsFromCoinTracker(parsedRows) {
   return (parsedRows || []).map((r) => fixIncome(classifyCoinTracker(r)));
 }
 
+
+function walletOrderHash(o) {
+  if (o && o.txHash) return String(o.txHash);
+  const txs = (o && o.txs) || [];
+  const pref = txs.find((x) => x && x.hash && (x.kind === "swap" || x.kind === "send"));
+  const any = pref || txs.find((x) => x && x.hash);
+  return any && any.hash ? String(any.hash) : null;
+}
+
 export function eventsFromWalletOrders(orders) {
   const out = [];
   for (const o of (orders || [])) {
@@ -314,20 +320,24 @@ export function eventsFromWalletOrders(orders) {
     const at = atOf(o);
     if (!at) continue;
     const base = { id: o.id ? "wo:" + o.id : "wo:" + at, at, source: "wallet", chain: o.chain || null, orderId: o.id || null };
+    const quote = (o.plan && o.plan.quote) || o.quote || {};
+    const hash = walletOrderHash(o);
     if (o.purpose === "transfer_to_robinhood") {
-      out.push({ ...base, kind: "transfer", asset: symbolOf(o), amount: saleQty(o), proceedsUsd: null });
+      out.push({ ...base, kind: "transfer", asset: symbolOf(o), amount: saleQty(o), proceedsUsd: null, txHash: hash });
       continue;
     }
     if (o.side === "buy") {
-      out.push({ ...base, kind: "buy", asset: symbolOf(o), amount: buyQty(o), proceedsUsd: null, costUsd: recordedUsd(o) });
+      out.push({ ...base, kind: "buy", asset: symbolOf(o), amount: buyQty(o), proceedsUsd: null, costUsd: recordedUsd(o), receivedAsset: symbolOf(o), receivedQty: buyQty(o), txHash: hash });
       continue;
     }
     if (o.side === "sell") {
-      out.push({ ...base, kind: "converted", asset: symbolOf(o), amount: saleQty(o), proceedsUsd: recordedUsd(o) });
+      const recvQty = FINITE(o.filledNative != null ? o.filledNative : quote.expectedOut);
+      const recvAsset = quote.outSymbol || quote.nativeSymbol || null;
+      out.push({ ...base, kind: "converted", asset: symbolOf(o), amount: saleQty(o), proceedsUsd: recordedUsd(o), receivedAsset: recvAsset, receivedQty: recvQty, txHash: hash });
       continue;
     }
     if (o.side === "send") {
-      out.push({ ...base, kind: "spent", asset: symbolOf(o), amount: saleQty(o), proceedsUsd: recordedUsd(o) });
+      out.push({ ...base, kind: "spent", asset: symbolOf(o), amount: saleQty(o), proceedsUsd: recordedUsd(o), txHash: hash });
       continue;
     }
   }
@@ -632,4 +642,133 @@ export function printSummaryHtml(report) {
     + "</tbody></table>"
     + "<p class='note'>" + RH_NOTE + "<br>" + NOT_TAX_ADVICE + "</p>"
     + "</body></html>";
+}
+
+
+/* ---------- TurboTax universal CSV (raw transactions, not a gain/loss file) ----------
+ * Official template and column instructions:
+ *   https://ttlc.intuit.com/turbotax-support/en-us/help-article/cryptocurrency/create-csv-file-unsupported-source/L1yhp71Nt_US_en_US
+ *   https://digitalasset.intuit.com/DOCUMENT/A4mYnsoLl/TurboTax_Universal_CSV_Template.csv
+ * Types: https://ttlc.intuit.com/turbotax-support/en-us/help-article/cryptocurrency/crypto-transaction-types-turbotax-support/L3c0kqr16_US_en_US
+ * Date is UTC, YYYY-MM-DD HH:mm:ss. No negative numbers. At most 8 decimal places.
+ * If market value is unknown, leave it blank (TurboTax may look up a price). Do not invent it.
+ */
+export const TT_HEADERS = ["Date", "Type", "Sent Asset", "Sent Amount", "Received Asset", "Received Amount", "Fee Asset", "Fee Amount", "Market Value Currency", "Market Value", "Description", "Transaction Hash", "Transaction ID"];
+export const TT_FORM_SUBTITLE = "Upload this CSV in TurboTax under crypto (Other / CSV). Wallet only. Robinhood MCP (••6892) sales come on Robinhood's 1099-DA.";
+export const TT_UNKNOWN_MARKET = "Market value unknown; left blank per TurboTax guidance so TurboTax can look up a price.";
+
+export function utcTtDate(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const p = (n) => String(n).padStart(2, "0");
+  return d.getUTCFullYear() + "-" + p(d.getUTCMonth() + 1) + "-" + p(d.getUTCDate()) + " " + p(d.getUTCHours()) + ":" + p(d.getUTCMinutes()) + ":" + p(d.getUTCSeconds());
+}
+
+export function ttAmount(n) {
+  if (n == null || n === "") return "";
+  const x = Number(n);
+  if (!Number.isFinite(x) || x < 0) return "";
+  let s = x.toFixed(8);
+  if (s.indexOf(".") !== -1) s = s.replace(/0+$/, "").replace(/\.$/, "");
+  return s;
+}
+
+function ttType(ev) {
+  switch (ev && ev.kind) {
+    case "buy": return "Buy";
+    case "sold": return "Sale";
+    case "converted": return "Convert";
+    case "spent": return "Withdrawal";
+    case "transfer": return "Withdrawal";
+    case "deposit": return "Deposit";
+    case "airdrop": return "Airdrop";
+    case "reward": return ev.tag === "staking" ? "Staking" : "Income";
+    case "fork": return "Forking";
+    case "other": return "Other";
+    default: return null;
+  }
+}
+
+function ttMarketValue(ev) {
+  if (!ev) return null;
+  if (ev.kind === "buy") return ev.costUsd;
+  if (ev.kind === "sold" || ev.kind === "converted" || ev.kind === "spent") return ev.proceedsUsd;
+  if (ev.kind === "airdrop" || ev.kind === "reward" || ev.kind === "fork") return ev.incomeUsd;
+  return null;
+}
+
+function ttLegs(ev) {
+  if (ev.kind === "buy") {
+    return { sentAsset: ev.costUsd != null ? "USD" : "", sentAmount: ev.costUsd, recvAsset: ev.asset || ev.receivedAsset || "", recvAmount: ev.amount != null ? ev.amount : ev.receivedQty };
+  }
+  if (ev.kind === "sold") {
+    const recvAsset = ev.receivedAsset || (ev.proceedsUsd != null ? "USD" : "");
+    const recvAmount = ev.receivedQty != null ? ev.receivedQty : (recvAsset === "USD" ? ev.proceedsUsd : null);
+    return { sentAsset: ev.asset || "", sentAmount: ev.amount, recvAsset, recvAmount };
+  }
+  if (ev.kind === "converted") {
+    return { sentAsset: ev.asset || "", sentAmount: ev.amount, recvAsset: ev.receivedAsset || "", recvAmount: ev.receivedQty };
+  }
+  if (ev.kind === "spent" || ev.kind === "transfer" || ev.kind === "other") {
+    return { sentAsset: ev.asset || ev.sentCur || "", sentAmount: ev.amount != null ? ev.amount : ev.sentQty, recvAsset: ev.receivedAsset || "", recvAmount: ev.receivedQty };
+  }
+  return { sentAsset: ev.sentCur || "", sentAmount: ev.sentQty, recvAsset: ev.asset || ev.recvCur || ev.receivedAsset || "", recvAmount: ev.amount != null ? ev.amount : ev.receivedQty };
+}
+
+function ttDescription(ev, mv) {
+  const parts = [];
+  if (ev.source === "imported") parts.push("Imported from CoinTracker.");
+  else parts.push("DigitalAssetPro Wallet.");
+  if (ev.kind === "transfer") parts.push("Withdrawal to your own Robinhood MCP account (••6892). Entered as Withdrawal (not Transfer) so TurboTax can link a deposit and withdrawal; the matching deposit is on Robinhood, not in this Wallet file.");
+  if (ev.kind === "converted" && ev.receivedQty == null) parts.push("Received quantity was not recorded on this Wallet swap.");
+  if (mv == null && ev.kind !== "deposit" && ev.kind !== "transfer") parts.push(TT_UNKNOWN_MARKET);
+  return parts.join(" ");
+}
+
+function csvEsc(v) {
+  const s = v == null ? "" : String(v);
+  if (/[",\n]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
+  return s;
+}
+
+export function turboTaxRowsFromReport(report) {
+  const rows = [];
+  const list = ((report && report.rows) || []).filter((r) => r && !r.skipped && r.kind !== "derivatives").slice();
+  list.sort((a, b) => String(a.at || "") < String(b.at || "") ? -1 : 1);
+  for (const ev of list) {
+    const type = ttType(ev);
+    const date = ev.at ? utcTtDate(ev.at) : "";
+    if (!type || !date) continue;
+    const legs = ttLegs(ev);
+    const sentAmt = ttAmount(legs.sentAmount);
+    const recvAmt = ttAmount(legs.recvAmount);
+    if (!sentAmt && !recvAmt) continue;
+    const mv = ttMarketValue(ev);
+    const mvText = ttAmount(mv);
+    const feeAmt = ttAmount(ev.feeQty);
+    const feeAsset = feeAmt && ev.feeCur ? ev.feeCur : "";
+    rows.push({
+      Date: date,
+      Type: type,
+      "Sent Asset": sentAmt ? (legs.sentAsset || "") : "",
+      "Sent Amount": sentAmt,
+      "Received Asset": recvAmt ? (legs.recvAsset || "") : "",
+      "Received Amount": recvAmt,
+      "Fee Asset": feeAsset,
+      "Fee Amount": feeAsset ? feeAmt : "",
+      "Market Value Currency": mvText ? "USD" : "",
+      "Market Value": mvText,
+      Description: ttDescription(ev, mvText ? mv : null),
+      "Transaction Hash": ev.txHash || "",
+      "Transaction ID": ev.orderId || ev.id || "",
+    });
+  }
+  return rows;
+}
+
+export function turboTaxCsvFromReport(report) {
+  const rows = turboTaxRowsFromReport(report);
+  const lines = [TT_HEADERS.join(",")];
+  for (const r of rows) lines.push(TT_HEADERS.map((h) => csvEsc(r[h])).join(","));
+  return lines.join("\n") + "\n";
 }

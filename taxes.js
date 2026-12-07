@@ -4,9 +4,9 @@ import { watchUser, signOutUser } from "./auth.js?v=56";
 import { requireSecondFactor, mfaHeaders, mfaMessage, API } from "./twofa.js?v=56";
 import {
   buildTaxReport, csvFromReport, printSummaryHtml, parseCoinTrackerCsv,
-  RH_NOTE, FORM_DISCLAIMER, NOT_TAX_ADVICE, METHODS, DEFAULT_METHOD, canonMethod,
-  periodOptions, formsYear,
-} from "./taxes-lib.js?v=56";
+  turboTaxCsvFromReport, RH_NOTE, TT_FORM_SUBTITLE, NOT_TAX_ADVICE, METHODS, DEFAULT_METHOD, canonMethod,
+  formsYear,
+} from "./taxes-lib.js?v=58";
 
 const $ = (id) => document.getElementById(id);
 const LS_SETTINGS = "dap.taxSettings";
@@ -56,7 +56,7 @@ watchUser(async (u) => {
   $("user-email").textContent = u.email || "";
   $("tax-rh-note").textContent = RH_NOTE;
   $("tax-advice").textContent = NOT_TAX_ADVICE;
-  $("tax-form-disclaimer").textContent = FORM_DISCLAIMER;
+  $("tax-form-disclaimer").textContent = TT_FORM_SUBTITLE;
   const local = readLocal(LS_SETTINGS, {});
   method = canonMethod(local.costBasisMethod);
   paperless = !!local.paperless;
@@ -84,23 +84,19 @@ function fillMethodSelect() {
 function fillYearSwitcher() {
   const box = $("tax-years");
   box.textContent = "";
-  for (const p of periodOptions(new Date())) {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.dataset.period = p.id;
-    b.textContent = p.label;
-    b.setAttribute("aria-pressed", p.id === period ? "true" : "false");
-    if (p.id === period) b.classList.add("on");
-    b.addEventListener("click", () => { period = p.id; fillYearSwitcher(); render(); });
-    box.appendChild(b);
-  }
+  const y = formsYear(new Date());
+  const label = document.createElement("span");
+  label.className = "muted-s";
+  label.id = "tax-ytd";
+  label.textContent = "YTD " + y;
+  box.appendChild(label);
 }
 
 function updateFormsTitle() {
   const y = formsYear(new Date());
   $("tax-forms-title").textContent = "Forms for " + y;
   const name = document.querySelector(".tax-form-name");
-  if (name) name.textContent = y + " tax summary";
+  if (name) name.textContent = y + " TurboTax export";
 }
 
 function updatePaperlessHint() {
@@ -119,21 +115,28 @@ $("tax-paperless").addEventListener("change", async () => {
   await saveSettings();
 });
 
+$("tax-tt-csv").addEventListener("click", () => downloadTurboTax(formsReport || report));
 $("tax-csv").addEventListener("click", () => downloadCsv(formsReport || report, true));
 $("tax-print").addEventListener("click", () => printReport(formsReport || report));
 
-function downloadCsv(rep, isForm) {
-  if (!rep) return;
-  const csv = csvFromReport(rep);
+function saveCsv(csv, filename) {
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
-  const label = isForm ? String(rep.year) : (rep.period === "ytd" ? "ytd-" + rep.year : String(rep.year));
-  a.download = "digitalassetpro-wallet-tax-summary-" + label + ".csv";
+  a.download = filename;
   document.body.appendChild(a);
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+function downloadCsv(rep, isForm) {
+  if (!rep) return;
+  const label = isForm ? String(rep.year) : (rep.period === "ytd" ? "ytd-" + rep.year : String(rep.year));
+  saveCsv(csvFromReport(rep), "digitalassetpro-wallet-tax-summary-" + label + ".csv");
+}
+function downloadTurboTax(rep) {
+  if (!rep) return;
+  saveCsv(turboTaxCsvFromReport(rep), "digitalassetpro-wallet-turbotax-" + rep.year + ".csv");
 }
 
 function printReport(rep) {
@@ -278,7 +281,7 @@ function valueClass(text, usd) {
 function render() {
   const now = new Date();
   report = buildTaxReport({ orders, imports, method, period, now });
-  formsReport = buildTaxReport({ orders, imports, method, period: String(formsYear(now)), now });
+  formsReport = buildTaxReport({ orders, imports, method, period: "ytd", now });
   $("tax-method-line").textContent = "Cost basis method in use: " + report.methodLabel + ".";
   const g = report.gain, inc = report.income;
   $("tax-gain-total").textContent = g.totalText;
