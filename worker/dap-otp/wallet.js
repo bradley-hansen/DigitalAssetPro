@@ -24,6 +24,9 @@
 //   POST /wallet/sol-quote          {symbol, to, amount} review numbers for a Solana send (fee, token-account rent, USD). Creates nothing.
 //   POST /wallet/orders/:id/check   settle a submitted Solana send (re-broadcasts the same signed tx; never re-signs)
 //   POST /wallet/orders/:id/cancel  only while awaiting_approval
+//   GET/POST /wallet/taxes/settings  {costBasisMethod: fifo|hifo|lifo, paperless}  persisted in OTP_KV
+//   GET/POST /wallet/taxes/imports   CoinTracker rows the owner uploaded for review
+//   POST /wallet/taxes/email         {year, period, csv} emails the summary to the signed-in owner's email; never a client-supplied address. No schedule.
 // Bot (Bearer DAP_SYNC_TOKEN):
 //   GET  /bot/wallet                same as GET /wallet
 //   POST /bot/wallet/config         {address?, solAddress?, maxTradeUsd?, maxDailyUsd?, slippagePct?, gasReserveBnb?, gasReserveEth?, costBasisUsd?}
@@ -38,6 +41,7 @@
 import { Transaction, Interface, getAddress, computeAddress, SigningKey, secp256k1 } from "./ethers-lite.js";
 import { postSignedWebhook } from "./orders.js";
 import { approvalStatus, markApprovalUsed } from "./approval-core.js";
+import { createTaxRoutes } from "./tax-settings.js";
 import { validateSolSendOrder, planSolSend, executeSolSend, checkSolSend, solSendSetup, solSendQuote, parseSolRecipient, findSolAllowed, solKeyCheck } from "./solsend.js";
 
 // Small precompute window: keeps the first signature in a fresh isolate to a few ms of CPU.
@@ -1689,8 +1693,12 @@ export function createWallet({ json, rateLimit }) {
     return json({ ok: true, ...out }, 200, cors);
   }
 
+  const taxRoutes = createTaxRoutes({ json, rateLimit });
   async function handle(request, url, env, ctx, cors, auth) {
     const path = url.pathname;
+    if (path === "/wallet/taxes/settings" || path === "/wallet/taxes/imports" || path === "/wallet/taxes/email") {
+      return taxRoutes.handle(request, url, env, cors, auth);
+    }
     if (path === "/wallet/watchlist" || path === "/wallet/watchlist/") return watchlist(request, url, env, cors, auth);
     if (path === "/bot/wallet/sol-diag" && request.method === "GET") {
       if (!(await auth.bot(request))) return json({ error: "unauthorized" }, 401, cors);

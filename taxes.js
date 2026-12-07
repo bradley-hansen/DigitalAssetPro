@@ -1,0 +1,328 @@
+// Taxes page: Wallet sales, swaps-out, and reviewed CoinTracker imports only.
+// Robinhood MCP sales are not included. Nothing here is tax advice or an IRS form.
+import { watchUser, signOutUser } from "./auth.js?v=56";
+import { requireSecondFactor, mfaHeaders, mfaMessage, API } from "./twofa.js?v=56";
+import {
+  buildTaxReport, csvFromReport, printSummaryHtml, parseCoinTrackerCsv,
+  RH_NOTE, FORM_DISCLAIMER, NOT_TAX_ADVICE, METHODS, DEFAULT_METHOD, canonMethod,
+  periodOptions, formsYear,
+} from "./taxes-lib.js?v=56";
+
+const $ = (id) => document.getElementById(id);
+const LS_SETTINGS = "dap.taxSettings";
+const LS_IMPORTS = "dap.taxImports";
+
+let user = null;
+let started = false;
+let orders = [];
+let imports = [];
+let method = DEFAULT_METHOD;
+let paperless = false;
+let period = "ytd";
+let report = null;
+let formsReport = null;
+
+function show(id, msg) { const b = $(id); if (!b) return; b.textContent = msg || ""; b.hidden = !msg; }
+
+async function authHeaders() {
+  return mfaHeaders(user.uid, await user.getIdToken());
+}
+
+function readLocal(key, fallback) {
+  try {
+    const v = JSON.parse(localStorage.getItem(key) || "null");
+    return v == null ? fallback : v;
+  } catch { return fallback; }
+}
+function writeLocal(key, v) {
+  try { localStorage.setItem(key, JSON.stringify(v)); } catch { /* ignore */ }
+}
+
+watchUser(async (u) => {
+  if (!u) { window.location.replace("signin.html"); return; }
+  user = u;
+  if (!started) {
+    try {
+      const st = await requireSecondFactor(u, "taxes.html");
+      if (!st) return;
+    } catch (err) {
+      $("loading").textContent = "Couldn't check your two-factor status (" + (err.code || "network") + "). Reload the page to try again.";
+      return;
+    }
+    started = true;
+  }
+  $("loading").hidden = true;
+  $("app").hidden = false;
+  $("user-email").textContent = u.email || "";
+  $("tax-rh-note").textContent = RH_NOTE;
+  $("tax-advice").textContent = NOT_TAX_ADVICE;
+  $("tax-form-disclaimer").textContent = FORM_DISCLAIMER;
+  const local = readLocal(LS_SETTINGS, {});
+  method = canonMethod(local.costBasisMethod);
+  paperless = !!local.paperless;
+  imports = readLocal(LS_IMPORTS, []);
+  if (!Array.isArray(imports)) imports = [];
+  fillMethodSelect();
+  $("tax-paperless").checked = paperless;
+  updatePaperlessHint();
+  fillYearSwitcher();
+  updateFormsTitle();
+  await Promise.all([loadOrders(), loadRemoteSettings(), loadRemoteImports()]);
+  render();
+});
+
+$("signout").addEventListener("click", async () => {
+  try { await signOutUser(); } catch (_) {}
+  window.location.replace("signin.html");
+});
+
+function fillMethodSelect() {
+  const sel = $("tax-method");
+  sel.innerHTML = METHODS.map((m) => "<option value=\"" + m.id + "\"" + (m.id === method ? " selected" : "") + ">" + m.long + "</option>").join("");
+}
+
+function fillYearSwitcher() {
+  const box = $("tax-years");
+  box.textContent = "";
+  for (const p of periodOptions(new Date())) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.dataset.period = p.id;
+    b.textContent = p.label;
+    b.setAttribute("aria-pressed", p.id === period ? "true" : "false");
+    if (p.id === period) b.classList.add("on");
+    b.addEventListener("click", () => { period = p.id; fillYearSwitcher(); render(); });
+    box.appendChild(b);
+  }
+}
+
+function updateFormsTitle() {
+  const y = formsYear(new Date());
+  $("tax-forms-title").textContent = "Forms for " + y;
+  const name = document.querySelector(".tax-form-name");
+  if (name) name.textContent = y + " tax summary";
+}
+
+function updatePaperlessHint() {
+  const email = (user && user.email) || "the email on your account";
+  $("tax-paperless-hint").textContent = "Email the yearly tax summary to " + email + " when you ask for it. Nothing is sent on a schedule.";
+}
+
+$("tax-method").addEventListener("change", async () => {
+  method = canonMethod($("tax-method").value);
+  await saveSettings();
+  render();
+});
+
+$("tax-paperless").addEventListener("change", async () => {
+  paperless = $("tax-paperless").checked;
+  await saveSettings();
+});
+
+$("tax-csv").addEventListener("click", () => downloadCsv(formsReport || report, true));
+$("tax-print").addEventListener("click", () => printReport(formsReport || report));
+
+function downloadCsv(rep, isForm) {
+  if (!rep) return;
+  const csv = csvFromReport(rep);
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  const label = isForm ? String(rep.year) : (rep.period === "ytd" ? "ytd-" + rep.year : String(rep.year));
+  a.download = "digitalassetpro-wallet-tax-summary-" + label + ".csv";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function printReport(rep) {
+  if (!rep) return;
+  const w = window.open("", "_blank");
+  if (!w) { show("tax-error", "Allow pop-ups to print or save the summary as a PDF."); return; }
+  w.document.open();
+  w.document.write(printSummaryHtml(rep));
+  w.document.close();
+  w.focus();
+  setTimeout(() => { try { w.print(); } catch (_) {} }, 300);
+}
+
+$("tax-import").addEventListener("change", async (e) => {
+  const file = e.target.files && e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  show("tax-error", "");
+  show("tax-info", "");
+  let text;
+  try { text = await file.text(); } catch { show("tax-error", "Couldn't read that file."); return; }
+  const parsed = parseCoinTrackerCsv(text);
+  if (!parsed.rows.length) {
+    show("tax-error", parsed.errors[0] || "No transactions were found in that file.");
+    return;
+  }
+  imports = parsed.rows;
+  writeLocal(LS_IMPORTS, imports);
+  await saveRemoteImports(imports);
+  const extra = parsed.errors.length ? " " + parsed.errors.length + " row(s) were skipped." : "";
+  show("tax-info", "Imported " + parsed.rows.length + " CoinTracker transaction(s) for review." + extra);
+  render();
+});
+
+$("tax-import-clear").addEventListener("click", async () => {
+  imports = [];
+  writeLocal(LS_IMPORTS, imports);
+  await saveRemoteImports([]);
+  show("tax-info", "Removed the CoinTracker import.");
+  render();
+});
+
+$("tax-email").addEventListener("click", sendSummaryEmail);
+
+async function api(path, opts = {}) {
+  const headers = await authHeaders();
+  const r = await fetch(API + path, { cache: "no-store", ...opts, headers: { ...headers, ...(opts.headers || {}) } });
+  const data = await r.json().catch(() => ({}));
+  return { ok: r.ok, status: r.status, data };
+}
+
+async function loadOrders() {
+  show("tax-error", "");
+  try {
+    const r = await api("/wallet/orders?t=" + Date.now());
+    if (r.status === 401) { show("tax-error", mfaMessage("mfa_required")); return; }
+    if (!r.ok) { show("tax-error", "Couldn't load Wallet orders. Reload the page to try again."); return; }
+    orders = Array.isArray(r.data.orders) ? r.data.orders : [];
+  } catch (_) {
+    show("tax-error", "Couldn't load Wallet orders. Reload the page to try again.");
+  }
+}
+
+async function loadRemoteSettings() {
+  try {
+    const r = await api("/wallet/taxes/settings");
+    if (!r.ok) return;
+    if (r.data.costBasisMethod) method = canonMethod(r.data.costBasisMethod);
+    if (typeof r.data.paperless === "boolean") paperless = r.data.paperless;
+    $("tax-method").value = method;
+    $("tax-paperless").checked = paperless;
+    writeLocal(LS_SETTINGS, { costBasisMethod: method, paperless });
+  } catch { /* keep local */ }
+}
+
+async function loadRemoteImports() {
+  try {
+    const r = await api("/wallet/taxes/imports");
+    if (!r.ok || !Array.isArray(r.data.rows)) return;
+    imports = r.data.rows;
+    writeLocal(LS_IMPORTS, imports);
+  } catch { /* keep local */ }
+}
+
+async function saveSettings() {
+  writeLocal(LS_SETTINGS, { costBasisMethod: method, paperless });
+  try {
+    await api("/wallet/taxes/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ costBasisMethod: method, paperless }) });
+  } catch { /* local copy kept */ }
+}
+
+async function saveRemoteImports(rows) {
+  try {
+    await api("/wallet/taxes/imports", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ rows }) });
+  } catch { /* local copy kept */ }
+}
+
+async function sendSummaryEmail() {
+  const btn = $("tax-email");
+  const rep = formsReport || report;
+  if (!rep) return;
+  btn.disabled = true;
+  $("tax-email-status").textContent = "Sending…";
+  try {
+    const r = await api("/wallet/taxes/email", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ year: rep.year, period: rep.period, csv: csvFromReport(rep), method: rep.method }),
+    });
+    if (r.ok) $("tax-email-status").textContent = "Sent to " + ((r.data && r.data.to) || (user && user.email) || "your email") + ".";
+    else $("tax-email-status").textContent = r.data && r.data.error === "rate_limited"
+      ? "Too many emails. Try again later."
+      : (r.data && r.data.error === "email_setup" ? "Email isn't set up on the server yet." : "Couldn't send the summary. Try again.");
+  } catch {
+    $("tax-email-status").textContent = "Couldn't send the summary. Try again.";
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function renderBreakdown(el, rows) {
+  el.textContent = "";
+  for (const row of rows) {
+    const d = document.createElement("div");
+    const dt = document.createElement("dt");
+    dt.textContent = row.label;
+    const dd = document.createElement("dd");
+    dd.textContent = row.text;
+    if (row.cls) dd.className = row.cls;
+    d.appendChild(dt); d.appendChild(dd);
+    el.appendChild(d);
+  }
+}
+
+function valueClass(text, usd) {
+  if (text === "unknown" || text === "Not supported") return "na";
+  if (usd > 0) return "up";
+  if (usd < 0) return "down";
+  return "";
+}
+
+function render() {
+  const now = new Date();
+  report = buildTaxReport({ orders, imports, method, period, now });
+  formsReport = buildTaxReport({ orders, imports, method, period: String(formsYear(now)), now });
+  $("tax-method-line").textContent = "Cost basis method in use: " + report.methodLabel + ".";
+  const g = report.gain, inc = report.income;
+  $("tax-gain-total").textContent = g.totalText;
+  $("tax-gain-total").className = "tax-summary-total " + valueClass(g.totalText, g.totalUsd);
+  $("tax-income-total").textContent = inc.totalText;
+  $("tax-income-total").className = "tax-summary-total " + valueClass(inc.totalText, inc.totalUsd);
+  renderBreakdown($("tax-gain-rows"), [
+    { label: "Converted crypto", text: g.converted.text, cls: valueClass(g.converted.text, g.converted.usd) },
+    { label: "Sold crypto", text: g.sold.text, cls: valueClass(g.sold.text, g.sold.usd) },
+    { label: "Spent crypto", text: g.spent.text, cls: valueClass(g.spent.text, g.spent.usd) },
+    { label: "Derivatives", text: g.derivatives.text, cls: "na" },
+    { label: "Other", text: g.other.text, cls: valueClass(g.other.text, g.other.usd) },
+  ]);
+  renderBreakdown($("tax-income-rows"), [
+    { label: "Airdrops", text: inc.airdrops.text, cls: valueClass(inc.airdrops.text, inc.airdrops.usd) },
+    { label: "Rewards", text: inc.rewards.text, cls: valueClass(inc.rewards.text, inc.rewards.usd) },
+    { label: "Forks", text: inc.forks.text, cls: valueClass(inc.forks.text, inc.forks.usd) },
+  ]);
+
+  const listed = report.rows.filter((r) => !r.skipped || r.source === "imported");
+  $("tax-empty").hidden = listed.length > 0;
+  $("tax-table-wrap").hidden = listed.length === 0;
+  const body = $("tax-body");
+  body.textContent = "";
+  let incomplete = false;
+  for (const r of listed) {
+    const tr = document.createElement("tr");
+    if (r.source === "imported") tr.classList.add("tax-imported");
+    if (r.skipped) tr.classList.add("tax-dup");
+    const src = r.source === "imported" ? (r.skipped ? "Imported (already in Wallet)" : "Imported from CoinTracker") : "Wallet";
+    const cells = [r.dateEt, r.typeLabel, r.amountText, r.proceedsText, r.costBasisText, r.gainText, src];
+    cells.forEach((text, i) => {
+      const td = document.createElement("td");
+      td.textContent = text;
+      if (i === 5) td.className = valueClass(text, r.gainUsd != null ? r.gainUsd : r.incomeUsd);
+      else if ((i === 3 || i === 4) && text === "unknown") td.className = "na";
+      tr.appendChild(td);
+    });
+    if (r.proceedsText === "unknown" || r.costBasisText === "unknown" || r.gainText === "unknown") incomplete = true;
+    body.appendChild(tr);
+  }
+  $("tax-incomplete").hidden = !incomplete || listed.length === 0;
+  const nImp = imports.length;
+  $("tax-import-clear").hidden = nImp === 0;
+  $("tax-import-status").textContent = nImp ? (nImp + " CoinTracker transaction(s) are included and labeled as imported.") : "You can import a CoinTracker CSV (Date, Received Quantity, Received Currency, Sent Quantity, Sent Currency, Fee Amount, Fee Currency, Tag). It's parsed here and kept for review.";
+}
+

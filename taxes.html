@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Taxes · AI Invest · DigitalAssetPro.io</title>
+  <meta name="robots" content="noindex" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css?v=56" />
+  <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
+  <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=1" />
+  <meta name="theme-color" content="#0a101d" />
+</head>
+<body>
+  <div id="loading" class="loading">Checking your session…</div>
+
+  <div id="app" hidden>
+    <header class="topbar">
+      <a class="logo" href="dashboard.html"><img class="logo-mark" src="apple-touch-icon.png?v=1" width="36" height="36" alt="DigitalAssetPro" /><span>AI <b>Invest</b></span></a>
+      <div class="spacer"></div>
+      <div class="user">
+        <a class="btn-ghost" href="dashboard.html" style="text-decoration:none">← Dashboard</a>
+        <span class="email" id="user-email"></span>
+        <button id="signout" class="btn-ghost" type="button">Sign out</button>
+      </div>
+    </header>
+
+    <main class="sec-wrap tax-wrap">
+      <h1>Taxes</h1>
+      <p class="sub">Wallet activity only (BNB Smart Chain, Ethereum, Base, and Solana). Robinhood MCP sales are not included.</p>
+      <p class="muted-s" id="tax-advice"></p>
+
+      <div id="tax-error" class="alert error" role="alert" hidden></div>
+      <div id="tax-info" class="alert info" role="status" hidden></div>
+      <div class="alert info" id="tax-rh-note" role="note"></div>
+
+      <section class="card sec-card" id="tax-forms">
+        <h2 id="tax-forms-title">Forms for 2025</h2>
+        <div class="tax-form-row">
+          <div class="tax-form-badge" aria-hidden="true">1099-DA</div>
+          <div class="tax-form-copy">
+            <div class="tax-form-name">2025 tax summary</div>
+            <p class="muted-s" id="tax-form-disclaimer"></p>
+          </div>
+          <div class="tax-form-actions">
+            <button id="tax-csv" class="btn-ghost" type="button">Download CSV</button>
+            <button id="tax-print" class="btn-ghost" type="button">Print / PDF</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="card sec-card" id="tax-activity">
+        <div class="tax-toolbar">
+          <h2>Taxable activity</h2>
+          <div class="seg tax-years" id="tax-years" role="group" aria-label="Tax period"></div>
+        </div>
+        <p class="muted-s" id="tax-method-line"></p>
+
+        <div class="tax-summary-block">
+          <div class="tax-summary-head">
+            <h3>Estimated realized gain</h3>
+            <div class="tax-summary-total" id="tax-gain-total">—</div>
+          </div>
+          <dl class="tax-breakdown" id="tax-gain-rows"></dl>
+        </div>
+
+        <div class="tax-summary-block">
+          <div class="tax-summary-head">
+            <h3>Estimated misc income</h3>
+            <div class="tax-summary-total" id="tax-income-total">—</div>
+          </div>
+          <dl class="tax-breakdown" id="tax-income-rows"></dl>
+        </div>
+      </section>
+
+      <section class="card sec-card" id="tax-review">
+        <div class="tax-toolbar">
+          <h2>Review transactions</h2>
+          <div class="tax-form-actions">
+            <label class="btn-ghost tax-import-btn">Import from CoinTracker
+              <input id="tax-import" class="sr-only" type="file" accept=".csv,text/csv" />
+            </label>
+            <button id="tax-import-clear" class="btn-ghost" type="button" hidden>Remove import</button>
+          </div>
+        </div>
+        <p class="muted-s" id="tax-import-status"></p>
+        <p class="sub" id="tax-empty" hidden>No Wallet sales, swaps-out, or imported activity in this period.</p>
+        <div id="tax-table-wrap" hidden>
+          <div class="tax-scroll">
+            <table class="tax-table" id="tax-table">
+              <thead>
+                <tr>
+                  <th scope="col">Date (ET)</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Amount</th>
+                  <th scope="col">Proceeds or income</th>
+                  <th scope="col">Cost basis</th>
+                  <th scope="col">Gain or income</th>
+                  <th scope="col">Source</th>
+                </tr>
+              </thead>
+              <tbody id="tax-body"></tbody>
+            </table>
+          </div>
+          <p class="muted-s" id="tax-incomplete" hidden>Some rows are missing a recorded proceeds, income, or cost-basis figure, so those cells say unknown. Missing figures are not estimated.</p>
+        </div>
+      </section>
+
+      <section class="card sec-card" id="tax-settings">
+        <h2>Settings</h2>
+        <div class="tax-setting">
+          <label class="tax-year-label" for="tax-method">Cost basis method</label>
+          <select id="tax-method" aria-label="Cost basis method"></select>
+          <p class="muted-s">FIFO is the default. Changing the method recalculates Wallet and imported disposals from recorded buys; it does not invent a basis.</p>
+        </div>
+        <div class="tax-setting tax-paperless">
+          <label class="tgl">
+            <input id="tax-paperless" type="checkbox" />
+            <span class="slider"></span>
+          </label>
+          <div>
+            <div class="tax-setting-name">Paperless delivery</div>
+            <p class="muted-s" id="tax-paperless-hint">Email the yearly tax summary to the email on your account when you ask for it. Nothing is sent on a schedule.</p>
+          </div>
+        </div>
+        <div class="sec-actions">
+          <button id="tax-email" class="btn-primary" type="button">Email me my summary</button>
+        </div>
+        <p class="muted-s" id="tax-email-status"></p>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="taxes.js?v=56"></script>
+</body>
+</html>
