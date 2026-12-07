@@ -4,7 +4,7 @@
 // Changing the address or the "Held at" label needs a fresh 2FA check (auth.fresh), like the Bitcoin address.
 // This module is never connected to any XRP account until the owner pastes an address. No default address.
 
-import { readBtcXrpBalances, normalizeManualAmount, isCoinbaseHeld, usesLedgerBalance, MAX_WALLET_ADDRS } from "./coinbase.js";
+import { readBtcXrpBalances, normalizeManualAmount, isCoinbaseHeld, usesLedgerBalance, MAX_WALLET_ADDRS, publicCoinbaseView } from "./coinbase.js";
 
 const CFG_KEY = "wallet:xrp-config";
 const LAST_KEY = "wallet:xrp-last";
@@ -376,7 +376,7 @@ async function readView(env, cfg) {
     try { pack = await readBtcXrpBalances(env); } catch { pack = { ok: false, error: "coinbase_unreachable", xrp: null }; }
   }
   const cbAmt = pack.ok && pack.xrp && Number.isFinite(pack.xrp.amount) ? pack.xrp.amount : null;
-  const coinbase = wantCb ? { ok: !!pack.ok, error: pack.ok ? ((cbAmt != null) ? null : "no_account") : (pack.error || "coinbase_error") } : null;
+  const coinbase = wantCb ? publicCoinbaseView(pack, "xrp") : null;
 
   let price = null;
   const rows = [];

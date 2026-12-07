@@ -3,7 +3,7 @@
 // There is NO key, NO signing and NO send path here. The Worker never sees or stores a private key or seed phrase.
 // Reads: owner session (same gate as GET /wallet). Changing the address needs a fresh 2FA check (auth.fresh), like the Allow list.
 
-import { readBtcXrpBalances, normalizeManualAmount, isCoinbaseHeld, usesLedgerBalance, MAX_WALLET_ADDRS } from "./coinbase.js";
+import { readBtcXrpBalances, normalizeManualAmount, isCoinbaseHeld, usesLedgerBalance, MAX_WALLET_ADDRS, publicCoinbaseView } from "./coinbase.js";
 
 const CFG_KEY = "wallet:btc-config";
 const LAST_KEY = "wallet:btc-last";
@@ -317,7 +317,7 @@ async function readAll(env, cfg) {
     try { pack = await readBtcXrpBalances(env); } catch { pack = { ok: false, error: "coinbase_unreachable", btc: null }; }
   }
   const cbAmt = pack.ok && pack.btc && Number.isFinite(pack.btc.amount) ? pack.btc.amount : null;
-  const coinbase = wantCb ? { ok: !!pack.ok, error: pack.ok ? ((cbAmt != null) ? null : "no_account") : (pack.error || "coinbase_error") } : null;
+  const coinbase = wantCb ? publicCoinbaseView(pack, "btc") : null;
 
   const rows = [];
   const allTxs = [];

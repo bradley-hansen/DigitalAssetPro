@@ -3025,6 +3025,20 @@ function coinConfigured(v) {
   return !!(v && v.configured && (v.address || (v.addresses && v.addresses.length)));
 }
 
+function coinbaseCardNote(v) {
+  const reason = v && v.coinbase && v.coinbase.reason;
+  if (reason) return reason;
+  if (v && v.balanceNote) return v.balanceNote;
+  const place = (v && v.heldAt && String(v.heldAt).trim()) || "Coinbase";
+  return "Balance held at " + place + "; view it there";
+}
+function paintCoinbaseNote(id, v, hasAmt, elsewhere) {
+  const note = $(id);
+  if (!note) return;
+  const text = hasAmt ? "" : ((v && v.coinbase && v.coinbase.reason) || (elsewhere ? coinbaseCardNote(v) : ""));
+  if (text) { note.hidden = false; note.textContent = text; }
+  else { note.hidden = true; note.textContent = ""; }
+}
 function renderBtcCard() {
   const card = $("btc-card");
   if (!card) return;
@@ -3039,6 +3053,7 @@ function renderBtcCard() {
   $("btc-usd").textContent = v.valueUsd != null ? money(v.valueUsd) : (btcHas && v.balance.btc === 0 ? "$0.00" : "");
   const btcSrc = $("btc-bal-src");
   if (btcSrc) { btcSrc.hidden = !v.balanceLabel; btcSrc.textContent = v.balanceLabel || ""; }
+  paintCoinbaseNote("btc-bal-note", v, btcHas, !!(v.balanceHeldElsewhere));
   const btcSet = $("btc-set"); if (btcSet) btcSet.hidden = true;
   paintCoinBreakdown("btc", v);
   const code = $("btc-addr");
@@ -3111,7 +3126,6 @@ function renderXrpCard() {
   if (!configured) return;
   const shared = !!(v.memo);
   const place = (v.heldAt && String(v.heldAt).trim()) || "Coinbase";
-  const note = $("xrp-bal-note");
   const qty = v.balance && (v.balance.xrp != null ? v.balance.xrp : v.balance.btc);
   const hasAmt = qty != null;
   if (hasAmt) {
@@ -3120,22 +3134,20 @@ function renderXrpCard() {
     $("xrp-usd").hidden = false;
     $("xrp-bal").textContent = `${xrpFmt(qty)} XRP`;
     $("xrp-usd").textContent = v.valueUsd != null ? money(v.valueUsd) : (qty === 0 ? "$0.00" : "");
-    if (note) { note.hidden = true; note.textContent = ""; }
   } else if (shared) {
     if ($("xrp-amt")) $("xrp-amt").hidden = true;
     $("xrp-bal").hidden = true;
     $("xrp-usd").hidden = true;
     $("xrp-bal").textContent = "";
     $("xrp-usd").textContent = "";
-    if (note) { note.hidden = false; note.textContent = v.balanceNote || ("Balance held at " + place + "; view it there"); }
   } else {
     if ($("xrp-amt")) $("xrp-amt").hidden = false;
     $("xrp-bal").hidden = false;
     $("xrp-usd").hidden = false;
     $("xrp-bal").textContent = "— XRP";
     $("xrp-usd").textContent = "";
-    if (note) { note.hidden = true; note.textContent = ""; }
   }
+  paintCoinbaseNote("xrp-bal-note", v, hasAmt, !!(shared || v.balanceHeldElsewhere));
   const xrpSrc = $("xrp-bal-src");
   if (xrpSrc) { xrpSrc.hidden = !v.balanceLabel; xrpSrc.textContent = v.balanceLabel || ""; }
   const xrpSet = $("xrp-set"); if (xrpSet) xrpSet.hidden = true;

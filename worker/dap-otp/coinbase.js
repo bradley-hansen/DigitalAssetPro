@@ -4,9 +4,11 @@
 //   GET  /coinbase/key-permissions  owner + signed-in. Signs a CDP JWT and calls Coinbase
 //                                   GET /api/v3/brokerage/key_permissions. Returns ONLY
 //                                   {can_view, can_trade, can_transfer} and any error code.
-//                                   If can_view is true, also reads GET /v2/accounts (BTC and XRP
-//                                   only) and GET /v2/accounts/:id/addresses and returns those
-//                                   public deposit addresses + network (+ XRP destination tag).
+//                                   If can_view is true, also paginates GET /v2/accounts (cap 10 pages)
+//                                   for BTC and XRP only, falling back to GET /api/v3/brokerage/accounts
+//                                   if neither appears, then GET /v2/accounts/:id/addresses. JWT uris
+//                                   claims omit the query string. Returns those public deposit addresses
+//                                   + network (+ XRP destination tag) and safe page diagnostics.
 //                                   Never calls trade or transfer endpoints. Does not save addresses.
 //   POST /coinbase/session   owner + 2FA, browser origin must be digitalassetpro.io.
 //                            {mode:"deposit"|"buy", option:"ETH-base", amountUsd?} -> {ok, url, expiresInSec, destination}
@@ -97,8 +99,10 @@ export async function loadSigningKey(secretRaw) {
 
 export async function buildCdpJwt(keyId, secret, method, host, path, nowSec = Math.floor(Date.now() / 1000)) {
   const k = await loadSigningKey(secret);
+  // CDP requires the uris claim to be "{METHOD} {host}{path}" with no query string, even when the request has one.
+  const pathOnly = String(path || "").split("?")[0];
   const header = { alg: k.alg, kid: keyId, typ: "JWT", nonce: hex(crypto.getRandomValues(new Uint8Array(16))) };
-  const claims = { sub: keyId, iss: "cdp", uris: [`${method} ${host}${path}`], iat: nowSec, nbf: nowSec, exp: nowSec + 120 };
+  const claims = { sub: keyId, iss: "cdp", uris: [`${method} ${host}${pathOnly}`], iat: nowSec, nbf: nowSec, exp: nowSec + 120 };
   const input = b64url(enc.encode(JSON.stringify(header))) + "." + b64url(enc.encode(JSON.stringify(claims)));
   return input + "." + b64url(await k.sign(enc.encode(input)));
 }
@@ -107,7 +111,9 @@ export async function buildCdpJwt(keyId, secret, method, host, path, nowSec = Ma
 const ADV_HOST = "api.coinbase.com";
 const KEY_PERM_PATH = "/api/v3/brokerage/key_permissions";
 const V2_ACCOUNTS = "/v2/accounts";
+const V3_ACCOUNTS = "/api/v3/brokerage/accounts";
 const V2_VERSION = "2022-01-07";
+const MAX_ACCOUNT_PAGES = 10;
 
 function boolOrNull(v) {
   return v === true ? true : v === false ? false : null;
@@ -140,25 +146,196 @@ export function normalizeManualAmount(raw) {
 let balCache = { at: 0, v: null };
 export function resetCoinbaseBalMemo() { balCache = { at: 0, v: null }; }
 
-/** Read-only GET /v2/accounts. Never calls trade or transfer endpoints. */
+function coinbaseErrCode(data, status) {
+  return String((data && (data.error || data.code || data.error_details || data.message)) || status || "").slice(0, 80);
+}
+
+function accountCurrency(acct) {
+  return String((acct && (acct.currency || (acct.balance && acct.balance.currency) || (acct.available_balance && acct.available_balance.currency))) || "").toUpperCase();
+}
+
+function foundBtcXrp(accounts) {
+  let xrpFound = false, btcFound = false;
+  for (const acct of accounts || []) {
+    const c = accountCurrency(acct);
+    if (c === "XRP") xrpFound = true;
+    if (c === "BTC") btcFound = true;
+  }
+  return { xrpFound, btcFound };
+}
+
+/** Owner-only diagnostics. No secrets, no other coin balances. */
+export function publicCoinbaseDiag(pack) {
+  if (!pack) return { pagesRead: 0, accountsSeen: 0, xrpFound: false, btcFound: false, lastStatus: null, lastCode: null };
+  return {
+    pagesRead: Number(pack.pagesRead) || 0,
+    accountsSeen: Number(pack.accountsSeen) || 0,
+    xrpFound: !!pack.xrpFound,
+    btcFound: !!pack.btcFound,
+    lastStatus: pack.lastStatus == null || pack.lastStatus === "" ? null : (Number(pack.lastStatus) || pack.lastStatus),
+    lastCode: pack.lastCode ? String(pack.lastCode).slice(0, 80) : null,
+    source: pack.source === "v3" || pack.source === "v2" ? pack.source : null,
+  };
+}
+
+/** Short card line when a Coinbase read fails or the asset isn't in the wallets we could read. */
+export function coinbaseCardReason(pack, kind) {
+  if (!pack) return null;
+  const asset = kind === "btc" ? "BTC" : "XRP";
+  const code = String(pack.lastCode || pack.code || "").toLowerCase();
+  const status = Number(pack.lastStatus);
+  if (pack.ok) {
+    const amt = pack[kind] && Number.isFinite(pack[kind].amount) ? pack[kind].amount : null;
+    if (amt != null) return null;
+    const found = kind === "btc" ? pack.btcFound : pack.xrpFound;
+    return found ? null : ("Coinbase: no " + asset + " wallet found");
+  }
+  if (status === 401 || code.includes("unauthorized")) return "Coinbase: unauthorized";
+  if (status === 403 || code.includes("forbidden")) return "Coinbase: forbidden";
+  if (pack.error === "coinbase_not_configured") return "Coinbase: not configured";
+  if (pack.error === "coinbase_key_invalid") return "Coinbase: key invalid";
+  if (pack.error === "coinbase_unreachable") return "Coinbase: unreachable";
+  if (pack.error === "rate_limited") return "Coinbase: rate limited";
+  const raw = String(pack.lastCode || pack.code || "").slice(0, 80);
+  if (raw && raw !== "coinbase_error" && !/^\d+$/.test(raw)) return "Coinbase: " + raw;
+  if (status) return "Coinbase: HTTP " + status;
+  return "Coinbase: error";
+}
+
+export function publicCoinbaseView(pack, kind) {
+  if (!pack) return null;
+  const amt = pack.ok && pack[kind] && Number.isFinite(pack[kind].amount) ? pack[kind].amount : null;
+  return {
+    ok: !!pack.ok,
+    error: pack.ok ? ((amt != null) ? null : "no_account") : (pack.error || "coinbase_error"),
+    reason: coinbaseCardReason(pack, kind),
+    ...publicCoinbaseDiag(pack),
+  };
+}
+
+/** Only follow Coinbase's own /v2/accounts list pagination, never an arbitrary URL. */
+export function safeV2AccountsPath(next) {
+  if (!next || typeof next !== "string") return null;
+  let p = next.trim();
+  if (/^https:\/\/api\.coinbase\.com\//i.test(p)) {
+    try {
+      const u = new URL(p);
+      if (u.hostname !== "api.coinbase.com") return null;
+      p = u.pathname + u.search;
+    } catch { return null; }
+  }
+  if (!p.startsWith("/v2/accounts")) return null;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(p) || p.includes("\\") || /[\s]/.test(p)) return null;
+  const pathOnly = p.split("?")[0];
+  if (pathOnly !== "/v2/accounts") return null;
+  return p;
+}
+
+function shapeBrokerageAccounts(accounts) {
+  return (accounts || []).map((a) => ({
+    id: (a && (a.uuid || a.id)) || null,
+    currency: a && a.currency,
+    balance: {
+      amount: a && a.available_balance && a.available_balance.value,
+      currency: (a && a.available_balance && a.available_balance.currency) || (a && a.currency) || "",
+    },
+  }));
+}
+
+async function pageV2Accounts(env) {
+  const accounts = [];
+  let pagesRead = 0, lastStatus = null, lastCode = null, ok = true;
+  let path = V2_ACCOUNTS + "?limit=100";
+  const seenPaths = new Set();
+  for (let i = 0; i < MAX_ACCOUNT_PAGES; i++) {
+    if (seenPaths.has(path)) break;
+    seenPaths.add(path);
+    const acc = await cdpFetch(env, "GET", ADV_HOST, path, { headers: { "CB-VERSION": V2_VERSION } });
+    pagesRead++;
+    lastStatus = acc.res.status;
+    if (!acc.res.ok) {
+      lastCode = coinbaseErrCode(acc.data, acc.res.status);
+      ok = false;
+      break;
+    }
+    const page = (acc.data && acc.data.data) || [];
+    if (Array.isArray(page)) accounts.push(...page);
+    const next = safeV2AccountsPath(acc.data && acc.data.pagination && acc.data.pagination.next_uri);
+    if (next) { path = next; continue; }
+    if (page.length >= 100 && page[page.length - 1] && page[page.length - 1].id) {
+      path = V2_ACCOUNTS + "?limit=100&starting_after=" + encodeURIComponent(String(page[page.length - 1].id));
+      continue;
+    }
+    break;
+  }
+  const flags = foundBtcXrp(accounts);
+  return { ok, accounts, pagesRead, accountsSeen: accounts.length, lastStatus, lastCode, source: "v2", ...flags };
+}
+
+async function pageV3Accounts(env) {
+  const raw = [];
+  let pagesRead = 0, lastStatus = null, lastCode = null, ok = true;
+  let cursor = "";
+  for (let i = 0; i < MAX_ACCOUNT_PAGES; i++) {
+    let path = V3_ACCOUNTS + "?limit=250";
+    if (cursor) path += "&cursor=" + encodeURIComponent(cursor);
+    const acc = await cdpFetch(env, "GET", ADV_HOST, path);
+    pagesRead++;
+    lastStatus = acc.res.status;
+    if (!acc.res.ok) {
+      lastCode = coinbaseErrCode(acc.data, acc.res.status);
+      ok = false;
+      break;
+    }
+    const page = (acc.data && acc.data.accounts) || [];
+    if (Array.isArray(page)) raw.push(...page);
+    const hasNext = !!(acc.data && acc.data.has_next);
+    const nextCursor = acc.data && acc.data.cursor != null ? String(acc.data.cursor) : "";
+    if (!hasNext || !nextCursor || nextCursor === cursor) break;
+    cursor = nextCursor;
+  }
+  const accounts = shapeBrokerageAccounts(raw);
+  const flags = foundBtcXrp(accounts);
+  return { ok, accounts, pagesRead, accountsSeen: accounts.length, lastStatus, lastCode, source: "v3", ...flags };
+}
+
+/** Paginate Coinbase App GET /v2/accounts; fall back to Advanced Trade GET /api/v3/brokerage/accounts if no BTC/XRP. Read-only. */
+export async function listBtcXrpAccounts(env) {
+  const v2 = await pageV2Accounts(env);
+  const needFallback = !v2.ok || (!v2.xrpFound && !v2.btcFound);
+  if (!needFallback) return v2;
+  const v3 = await pageV3Accounts(env);
+  const merged = {
+    pagesRead: (v2.pagesRead || 0) + (v3.pagesRead || 0),
+    accountsSeen: (v2.accountsSeen || 0) + (v3.accountsSeen || 0),
+    xrpFound: !!(v2.xrpFound || v3.xrpFound),
+    btcFound: !!(v2.btcFound || v3.btcFound),
+    lastStatus: v3.lastStatus != null ? v3.lastStatus : v2.lastStatus,
+    lastCode: v3.lastCode || v2.lastCode,
+    source: (v3.ok && (v3.xrpFound || v3.btcFound)) ? "v3" : "v2",
+  };
+  if (v3.ok && (v3.xrpFound || v3.btcFound)) return { ok: true, accounts: v3.accounts, ...merged };
+  if (v2.ok) return { ok: true, accounts: v2.accounts, ...merged };
+  return { ok: false, accounts: [], ...merged, error: "coinbase_error", code: merged.lastCode };
+}
+
+/** Read-only paginated account balances for BTC and XRP only. Never calls trade or transfer endpoints. */
 export async function readBtcXrpBalances(env) {
-  if (!cdpConfigured(env)) return { ok: false, error: "coinbase_not_configured", btc: null, xrp: null };
+  if (!cdpConfigured(env)) return { ok: false, error: "coinbase_not_configured", btc: null, xrp: null, pagesRead: 0, accountsSeen: 0, xrpFound: false, btcFound: false, lastStatus: null, lastCode: null };
   if (balCache.v && Date.now() - balCache.at < 20000) return balCache.v;
   try {
-    const acc = await cdpFetch(env, "GET", ADV_HOST, V2_ACCOUNTS + "?limit=100", { headers: { "CB-VERSION": V2_VERSION } });
-    if (!acc.res.ok) {
-      const code = String((acc.data && (acc.data.error || acc.data.code || acc.data.message)) || acc.res.status).slice(0, 80);
-      const v = { ok: false, error: "coinbase_error", code, btc: null, xrp: null };
-      return v;
+    const listed = await listBtcXrpAccounts(env);
+    const diag = publicCoinbaseDiag(listed);
+    if (!listed.ok) {
+      return { ok: false, error: "coinbase_error", code: listed.lastCode || listed.code || "coinbase_error", btc: null, xrp: null, ...diag };
     }
-    const all = (acc.data && acc.data.data) || [];
-    const bal = btcXrpAccountBalances(all);
-    const v = { ok: true, error: null, btc: bal.btc, xrp: bal.xrp };
+    const bal = btcXrpAccountBalances(listed.accounts);
+    const v = { ok: true, error: null, btc: bal.btc, xrp: bal.xrp, ...diag };
     balCache = { at: Date.now(), v };
     return v;
   } catch (e) {
-    if (e && e.message === "invalid_key_format") return { ok: false, error: "coinbase_key_invalid", btc: null, xrp: null };
-    return { ok: false, error: "coinbase_unreachable", btc: null, xrp: null };
+    if (e && e.message === "invalid_key_format") return { ok: false, error: "coinbase_key_invalid", btc: null, xrp: null, pagesRead: 0, accountsSeen: 0, xrpFound: false, btcFound: false, lastStatus: null, lastCode: null };
+    return { ok: false, error: "coinbase_unreachable", btc: null, xrp: null, pagesRead: 0, accountsSeen: 0, xrpFound: false, btcFound: false, lastStatus: null, lastCode: null };
   }
 }
 
@@ -313,16 +490,16 @@ export function createCoinbase({ json, rateLimit, loadConfig, normalizeSolAddres
     const body = { can_view, can_trade, can_transfer };
     if (can_view !== true) return json(body, 200, cors);
 
-    // View-only follow-up: BTC and XRP public deposit addresses. No other currencies, no balances, no saves.
+    // View-only follow-up: paginated BTC and XRP public deposit addresses. No other currencies, no balances, no saves.
     try {
-      const acc = await cdpFetch(env, "GET", ADV_HOST, V2_ACCOUNTS + "?limit=100", { headers: { "CB-VERSION": V2_VERSION } });
-      if (!acc.res.ok) {
-        body.addresses_error = String((acc.data && (acc.data.error || acc.data.code || acc.data.message)) || acc.res.status).slice(0, 80);
+      const listed = await listBtcXrpAccounts(env);
+      Object.assign(body, publicCoinbaseDiag(listed));
+      if (!listed.ok && !(listed.accounts && listed.accounts.length)) {
+        body.addresses_error = listed.lastCode || listed.code || "coinbase_error";
         return json(body, 200, cors);
       }
-      const all = (acc.data && acc.data.data) || [];
-      const wanted = all.filter((a) => {
-        const c = String((a && (a.currency || (a.balance && a.balance.currency))) || "").toUpperCase();
+      const wanted = (listed.accounts || []).filter((row) => {
+        const c = accountCurrency(row);
         return c === "BTC" || c === "XRP";
       });
       const lists = {};
