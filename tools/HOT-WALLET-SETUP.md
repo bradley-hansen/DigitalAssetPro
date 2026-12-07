@@ -56,3 +56,24 @@ on it; there is no Solana trading route, so **do not** put a Solana key in Cloud
 6. Receive USDAILY on Solana at that address (mint `CvbjdTr2JncrzyQG9i6wcFmwWRQZmjkZX6Tap6Mpmoon`).
    Don't send ETH, BNB, or Bitcoin there. The dashboard network picker has a Solana option
    for this address. Buy / Sell / Swap / Send stay disabled on Solana (no trading route yet).
+
+## 6. Bitcoin wallet (view-only on the dashboard)
+
+This is a **separate** Bitcoin wallet from the 0x EVM one and the Solana one. The dashboard Bitcoin card is **view-only**: it can show your balance and activity once you send Grok Bot the public `bc1q` address. Sends are not enabled yet.
+
+1. In the same folder (`%USERPROFILE%\hot-wallet`), install the pinned packages (needs the internet just for this):
+   ```
+   cd %USERPROFILE%\hot-wallet
+   npm install bip39@3.1.2 bip32@5.0.1 @bitcoinerlab/secp256k1@1.2.0 bitcoinjs-lib@7.0.5
+   ```
+2. Save `tools/new-btc-wallet.js` from the repo into that folder as `new-btc-wallet.js`.
+3. Turn Wi-Fi off (recommended), then run: `node new-btc-wallet.js`
+   Do not run `--test-vector` for a real wallet; that flag only checks a published test mnemonic.
+4. **Write the 12 words on paper**, in order. No photos, no files, no email, no chat.
+5. Add the **WIF** private key to Cloudflare yourself:
+   **Workers & Pages** → **dap-otp** → **Settings** → **Variables and Secrets** → **+ Add**.
+   Type: **Secret**. Name: **`BITCOIN_WALLET_PK`**. Value: the WIF line. Then **Deploy**.
+   Do not change or remove any other variable on that page.
+6. Send Grok Bot **only** the public Bitcoin address (starts with `bc1q`, under **PUBLIC BITCOIN ADDRESS**).
+   Never send the 12 words or the private key.
+7. Don't send ETH, BNB, Solana, or other coins to this Bitcoin address.
