@@ -1354,24 +1354,42 @@ function assetValueOnChain(a, chain, qty) {
   const n = (a.networks || []).find((x) => x.chain === chain);
   return n && n.value != null ? n.value : null;
 }
-function badgeChainsFor(a) {
-  const held = [];
-  if (a.native && a.perChain) {
-    for (const [c, x] of Object.entries(a.perChain)) if (x.qty != null && Number(x.qty) > 0) held.push(c);
-  } else if (a.native) {
-    if (a.qty != null && Number(a.qty) > 0 && a.chain) held.push(a.chain);
-  } else {
-    for (const n of a.networks || []) {
-      if (n.chain === "ton") continue;
-      if (n.supported && n.qty != null && Number(n.qty) > 0) held.push(n.chain);
-    }
-  }
-  const home = (a.native && a.perChain) ? [] : (HOME_CHAINS[a.symbol] || []);        // ETH: badge only the network(s) it is on
+function badgeChainsFor(a) { return badgeInfoFor(a).chains; }
+// Rule (Bradley, 2026-12-07): a row's tags = the networks where the wallet actually holds qty > 0 of that coin.
+// Held nowhere -> the networks DAP supports for it, shown dimmed/outline (see appendChainBadges).
+function supportedChainsFor(a) {
   const out = [];
-  for (const c of (a.native && a.perChain && a.perChain[walletChain]) ? [walletChain] : [...held, ...home]) if (!out.includes(c)) out.push(c);
-  if (!out.length && a.native && a.perChain) out.push("eth");
-  if (walletChain === "solana" && (a.networks || []).some((n) => n.chain === "solana" && n.address) && !out.includes("solana")) out.push("solana");
+  const add = (c) => { if (c && !out.includes(c) && c !== "ton") out.push(c); };
+  if (a.btcMerge) { add("bitcoin"); add("base"); return out; }
+  if (a.native && a.perChain) { for (const c of Object.keys(a.perChain)) add(c); return out; }
+  if (a.native) { add(a.chain === "btc" ? "bitcoin" : a.chain); for (const c of HOME_CHAINS[a.symbol] || []) add(c); return out; }
+  for (const n of a.networks || []) if (n.supported !== false) add(n.chain);
+  if (!out.length) for (const c of HOME_CHAINS[a.symbol] || []) add(c);
   return out;
+}
+function badgeInfoFor(a) {
+  const held = [];
+  const has = (q) => q != null && Number(q) > 0;
+  if (a.btcMerge) {
+    if (has(a.btcMerge.btc.qty)) held.push("bitcoin");
+    if (has(a.btcMerge.cb.qty)) held.push("base");
+  } else if (a.native && a.perChain) {
+    for (const [c, x] of Object.entries(a.perChain)) if (has(x.qty)) held.push(c);
+  } else if (a.native) {
+    if (has(a.qty) && a.chain) held.push(a.chain === "btc" ? "bitcoin" : a.chain);
+  } else {
+    for (const n of a.networks || []) if (n.chain !== "ton" && n.supported && has(n.qty)) held.push(n.chain);
+  }
+  if (held.length) return { chains: held, empty: false };
+  return { chains: supportedChainsFor(a), empty: true };
+}
+function appendChainBadges(badges, a) {
+  const info = badgeInfoFor(a);
+  for (const c of info.chains) {
+    const b = document.createElement("span"); b.className = "chain-badge" + (info.empty ? " empty" : ""); b.textContent = CHAIN_BADGE[c] || c;
+    if (info.empty) b.title = "Not held on this network";
+    badges.append(b);
+  }
 }
 
 function isExchangeHeldEntry(e) {
@@ -1416,6 +1434,18 @@ function walletAssets(v) {
   for (const t of v.tokens || []) out.push({ symbol: t.symbol, native: false, qty: t.qty, value: t.value, costBasis: t.costBasis, name: t.name, title: t.title, networks: t.networks, tradeChain: t.tradeChain, priceUsd: t.priceUsd });
   const btc = selfCustodyBtcAsset();
   if (btc && !out.some((a) => a.symbol === "BTC")) out.push(btc);
+  if (walletChain === "all") {
+    const cb = out.find((a) => a.symbol === "CBBTC");
+    if (cb) {                                   // All networks: one BTC row (self-custody Bitcoin + cbBTC on Base)
+      out.splice(out.indexOf(cb), 1);
+      const cbPart = { symbol: "CBBTC", chain: "base", qty: cb.qty, value: cb.value, priceUsd: cb.priceUsd, networks: cb.networks };
+      let b = out.find((a) => a.symbol === "BTC");
+      if (!b) { b = { symbol: "BTC", native: true, qty: 0, value: 0, costBasis: null, chain: "bitcoin", name: "Bitcoin", priceUsd: cb.priceUsd }; out.push(b); }
+      b.btcMerge = { btc: { qty: b.qty, value: b.value }, cb: cbPart };
+      b.qty = addN(b.qty, cb.qty);
+      b.value = b.value == null && cb.value == null ? null : Math.round(addN(b.value, cb.value) * 100) / 100;
+    }
+  }
   return out.sort((a, b) => WALLET_ORDER_ROW.indexOf(a.symbol) - WALLET_ORDER_ROW.indexOf(b.symbol));
 }
 
@@ -1557,10 +1587,7 @@ function walletWatchRow(a) {
     left.append(qty);
   }
   const badges = document.createElement("div"); badges.className = "chain-badges";
-  for (const c of badgeChainsFor(a)) {
-    const b = document.createElement("span"); b.className = "chain-badge"; b.textContent = CHAIN_BADGE[c] || c;
-    badges.append(b);
-  }
+  appendChainBadges(badges, a);
   if (badges.childNodes.length) left.append(badges);
   const right = document.createElement("span"); right.className = "r";
   const px = document.createElement("span"); px.className = "px"; px.textContent = priceN != null ? moneyCrypto(priceN) : "—";
@@ -1581,7 +1608,9 @@ function walletWatchRow(a) {
 function renderWalletWatchlist(list, v) {
   const empty = $("watchlist-empty");
   const assets = walletAssets(v);
-  const rows = walletStars
+  const stars = walletChain === "all" && assets.some((a) => a.btcMerge)        // All networks: BTC and cbBTC share one BTC row
+    ? [...new Set(walletStars.map((x) => (x === "CBBTC" ? "BTC" : x)))] : walletStars;
+  const rows = stars
     .slice()
     .sort((a, b) => WALLET_ORDER_ROW.indexOf(a) - WALLET_ORDER_ROW.indexOf(b))
     .map((sym) => assets.find((a) => a.symbol === sym) || { symbol: sym, native: ["BNB", "ETH", "SOL"].includes(sym), qty: null, value: null, priceUsd: null, networks: [] });
@@ -1723,10 +1752,7 @@ function renderWalletBalance(v) {
     sym.append(tick);
     const qty = document.createElement("span"); qty.className = "qty"; qty.textContent = ` ${qtyN == null ? "—" : coinQty(qtyN, a.native, a.symbol === "CBBTC" ? 8 : 0)} coins`;
     const badges = document.createElement("div"); badges.className = "chain-badges";
-    for (const c of badgeChainsFor(a)) {
-      const b = document.createElement("span"); b.className = "chain-badge"; b.textContent = CHAIN_BADGE[c] || c;
-      badges.append(b);
-    }
+    appendChainBadges(badges, a);
     left.append(sym, qty, badges);
     const right = document.createElement("span");
     const val = document.createElement("span"); val.textContent = valN != null ? moneySmall(valN) : "—"; // holding value only (qty × price); never the per-coin price
@@ -1800,10 +1826,15 @@ function renderWalletDetail() {
   const ge = $("wd-gain"); ge.className = g.cls; ge.textContent = a.native ? `${coinQty(a.qty, true)} ${a.symbol}` : `${coinQty(a.qty, false, a.symbol === "CBBTC" ? 8 : 0)} ${a.symbol === "CBBTC" ? "cbBTC" : "coins"} ·${g.text}`;
   // Network chips + per-network rows
   const NATIVE_NET_LABEL = { eth: "Ethereum", base: "Base" };
-  const nets = a.native && a.perChain ? Object.entries(a.perChain).map(([c, x]) => ({ chain: c, label: NATIVE_NET_LABEL[c] || c, qty: x.qty, value: x.value, supported: true }))
+  const nets = a.btcMerge ? [
+      { chain: "bitcoin", label: "Bitcoin (self-custody)", qty: a.btcMerge.btc.qty, value: a.btcMerge.btc.value, supported: true },
+      { chain: "base", label: "Base · cbBTC (Coinbase Wrapped BTC, a token)", qty: a.btcMerge.cb.qty, value: a.btcMerge.cb.value, supported: true },
+    ]
+    : a.native && a.perChain ? Object.entries(a.perChain).map(([c, x]) => ({ chain: c, label: NATIVE_NET_LABEL[c] || c, qty: x.qty, value: x.value, supported: true }))
     : a.native ? [{ chain: a.chain, label: a.chain === "bsc" ? "BSC (BEP-20)" : a.chain === "solana" ? "Solana" : a.chain === "bitcoin" || a.chain === "btc" ? "Bitcoin" : "ETH (ERC-20)", qty: a.qty, value: a.value, supported: true }] : a.networks || [];
   const CHIP = { bsc: "BSC", eth: "ETH", base: "BASE", solana: "SOLANA", bitcoin: "BTC", btc: "BTC" };
   const chips = $("wd-chips"); chips.replaceChildren();
+  chips.hidden = !!a.btcMerge;
   const chipNets = a.symbol === "BABYDOGE" ? ["bsc", "eth", "base", "solana"] : nets.map((n) => n.chain);
   for (const c of chipNets) {
     const b = document.createElement("button"); b.type = "button"; b.dataset.net = c; b.textContent = CHIP[c] || c.toUpperCase();
