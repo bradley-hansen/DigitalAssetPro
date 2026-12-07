@@ -47,7 +47,7 @@
 // Recommendations: POST /bot/recs (Bearer DAP_SYNC_TOKEN) stores the value engine's JSON;
 //   GET /recs (owner + 2FA, same gate as /orders) returns it.
 // Order queue (approval-based, KV only): see orders.js for /orders, /bot/orders, and GET /bot/webhook-secret.
-// Coinbase Onramp (Deposit + Buy & Sell buttons): see coinbase.js for GET /coinbase/status and POST /coinbase/session.
+// Coinbase Onramp (Deposit + Buy & Sell buttons): see coinbase.js for GET /coinbase/status, GET /coinbase/key-permissions, and POST /coinbase/session.
 //   Secrets CDP_API_KEY_ID and CDP_API_KEY_SECRET (Bradley adds them); until then it answers coinbase_not_configured.
 // Hot wallet (BSC BABYDOGE, Ethereum SHIB/PEPE, read-only Solana via solAddress; secret HOT_WALLET_PK, address in KV): see wallet.js for /wallet and /bot/wallet/*.
 
@@ -135,7 +135,7 @@ export default {
       catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
     }
 
-    if (url.pathname === "/coinbase/status" || url.pathname === "/coinbase/session") {
+    if (url.pathname === "/coinbase/status" || url.pathname === "/coinbase/session" || url.pathname === "/coinbase/key-permissions") {
       // CDP security requirements: browser calls only from digitalassetpro.io (no "*" CORS), owner + 2FA only.
       if (!ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
       try { return await coinbase.handle(request, url, env, cors, { user: (r) => ownerAuth(r, env, cors) }); }
