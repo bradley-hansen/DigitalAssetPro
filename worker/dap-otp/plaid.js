@@ -17,38 +17,58 @@ const LAST_KEY = "cash:plaid-last";
 const PENDING_KEY = "cash:link-pending";
 const HOSTS = { sandbox: "sandbox.plaid.com", production: "production.plaid.com" };
 
+// Never log or return the raw PLAID_ENV value. Health only exposes length + whether it names a known env.
+const KNOWN_PLAID_ENV = new Set(["sandbox", "production", "development"]);
+function normalizePlaidEnvToken(raw) {
+  let v = String(raw ?? "").replace(/^﻿/, "").replace(/[\u200B-\u200D\uFEFF\u00A0]/g, " ").trim();
+  v = v.replace(/^['"`]+|['"`]+$/g, "").trim();
+  const m = /^(?:plaid[_-]?env)\s*=\s*(.+)$/i.exec(v);
+  if (m) v = m[1].trim().replace(/^['"`]+|['"`]+$/g, "").trim();
+  return v.toLowerCase();
+}
 export function plaidEnv(env) {
-  // tolerant of stray quotes, spaces or a pasted "PLAID_ENV=sandbox"; anything that does not name sandbox is production
-  const v = String((env && env.PLAID_ENV) || "").toLowerCase();
-  return /sandbox/.test(v) ? "sandbox" : "production";
+  const t = normalizePlaidEnvToken((env && env.PLAID_ENV) || "");
+  if (t === "sandbox" || t.includes("sandbox")) return "sandbox";
+  return "production";
+}
+export function plaidEnvLen(env) {
+  return String((env && env.PLAID_ENV) != null ? env.PLAID_ENV : "").length;
+}
+export function plaidEnvKnown(env) {
+  return KNOWN_PLAID_ENV.has(normalizePlaidEnvToken((env && env.PLAID_ENV) || ""));
 }
 export function plaidConfigured(env) {
   return !!(env && String(env.PLAID_CLIENT_ID || "").trim() && String(env.PLAID_SECRET || "").trim());
 }
 
+const KEY_MSG = "Plaid rejected the keys. Check PLAID_CLIENT_ID, PLAID_SECRET and PLAID_ENV in Cloudflare (a sandbox secret only works with sandbox).";
 const ERR = {
-  ITEM_LOGIN_REQUIRED: { message: "TD Bank needs you to sign in again.", reconnect: true },
-  INVALID_API_KEYS: { message: "Plaid rejected the keys. Check PLAID_CLIENT_ID, PLAID_SECRET and PLAID_ENV in Cloudflare (a sandbox secret only works with sandbox)." },
-  INVALID_CLIENT_ID: { message: "Plaid rejected the keys. Check PLAID_CLIENT_ID, PLAID_SECRET and PLAID_ENV in Cloudflare (a sandbox secret only works with sandbox)." },
-  INVALID_SECRET: { message: "Plaid rejected the keys. Check PLAID_CLIENT_ID, PLAID_SECRET and PLAID_ENV in Cloudflare (a sandbox secret only works with sandbox)." },
-  INSTITUTION_DOWN: { message: "TD Bank isn't responding through Plaid right now. Try again later." },
-  INSTITUTION_NOT_RESPONDING: { message: "TD Bank isn't responding through Plaid right now. Try again later." },
-  INSTITUTION_NOT_AVAILABLE: { message: "TD Bank isn't available through Plaid right now. Try again later." },
-  RATE_LIMIT_EXCEEDED: { message: "Plaid says too many requests. Wait a minute and try again." },
+  ITEM_LOGIN_REQUIRED: { short: "TD Bank needs you to sign in again (%c).", message: "TD Bank needs you to sign in again.", reconnect: true },
+  INVALID_API_KEYS: { short: "Plaid keys rejected (%c). Check PLAID_ENV.", message: KEY_MSG },
+  INVALID_CLIENT_ID: { short: "Plaid keys rejected (%c). Check PLAID_ENV.", message: KEY_MSG },
+  INVALID_SECRET: { short: "Plaid keys rejected (%c). Check PLAID_ENV.", message: KEY_MSG },
+  INSTITUTION_DOWN: { short: "TD Bank isn't responding (%c).", message: "TD Bank isn't responding through Plaid right now. Try again later." },
+  INSTITUTION_NOT_RESPONDING: { short: "TD Bank isn't responding (%c).", message: "TD Bank isn't responding through Plaid right now. Try again later." },
+  INSTITUTION_NOT_AVAILABLE: { short: "TD Bank isn't available (%c).", message: "TD Bank isn't available through Plaid right now. Try again later." },
+  RATE_LIMIT_EXCEEDED: { short: "Too many requests (%c). Try again in a minute.", message: "Plaid says too many requests. Wait a minute and try again." },
 };
 const PROD_NOT_APPROVED = new Set(["UNAUTHORIZED_ENVIRONMENT", "INVALID_PRODUCT", "PRODUCT_NOT_ENABLED", "ADDITIONAL_CONSENT_REQUIRED", "ACCESS_NOT_GRANTED"]);
 
 /** Plain-English error from a Plaid error body. Only ever reads error_code / error_type. */
 export function describePlaidError(data, env = "production") {
   const code = String((data && data.error_code) || "").toUpperCase().replace(/[^A-Z_]/g, "").slice(0, 60) || "UNKNOWN";
+  const sub = (t) => String(t || "").replace(/%c/g, code);
   if (PROD_NOT_APPROVED.has(code)) {
-    return { code, reconnect: false, message: env === "production"
-      ? "Plaid hasn't approved production access for this on your account yet. Finish Plaid's production request, or set PLAID_ENV to sandbox."
-      : "Plaid says this product isn't enabled for your account (" + code + ")." };
+    return { code, reconnect: false,
+      short: "Production access not approved (" + code + "). Check PLAID_ENV.",
+      message: env === "production"
+        ? "Plaid hasn't approved production access for this on your account yet. Finish Plaid's production request, or set PLAID_ENV to sandbox."
+        : "Plaid says this product isn't enabled for your account (" + code + ")." };
   }
   const m = ERR[code];
-  if (m) return { code, reconnect: !!m.reconnect, message: m.message };
-  return { code, reconnect: false, message: "Plaid returned an error (" + code + ")." };
+  if (m) return { code, reconnect: !!m.reconnect, short: sub(m.short), message: m.message };
+  const fallback = "Plaid returned an error (" + code + ").";
+  return { code, reconnect: false, short: fallback, message: fallback };
 }
 
 async function sha256Hex(s) {
@@ -131,7 +151,7 @@ export function createPlaidRoutes({ json, rateLimit }) {
     return { snap };
   }
 
-  const fail = (d, cors, status = 502) => json({ error: "plaid_error", code: d.code, message: d.message, reconnect: !!d.reconnect }, status, cors);
+  const fail = (d, cors, status = 502) => json({ error: "plaid_error", code: d.code, short: d.short || d.message, message: d.message, reconnect: !!d.reconnect }, status, cors);
 
   async function handle(request, url, env, cors, auth) {
     const a = await auth.user(request);

@@ -3101,14 +3101,39 @@ function initCoinCards() {
 
 /* ------------------------------ Cash card (TD Bank via Plaid, read only) ------------------------------ */
 let cashView = null, cashBusy = false, cashSeq = 0;
-function cashErr(msg) { const e = $("cash-err"); if (!e) return; e.textContent = msg || ""; e.hidden = !msg; }
+let cashErrState = { short: "", full: "" };
+function cashErr(msg, full) {
+  const e = $("cash-err"); if (!e) return;
+  const short = msg || "";
+  const detail = full || short;
+  cashErrState = { short, full: detail };
+  e.textContent = short;
+  e.hidden = !short;
+  e.classList.remove("is-open");
+  if (short && detail && detail !== short) {
+    e.title = "Tap to see the full message";
+    e.tabIndex = 0;
+  } else {
+    e.removeAttribute("title");
+    e.removeAttribute("tabIndex");
+  }
+}
+function cashErrToggle() {
+  const e = $("cash-err");
+  if (!e || e.hidden || !cashErrState.full || cashErrState.full === cashErrState.short) return;
+  const open = e.classList.toggle("is-open");
+  e.textContent = open ? cashErrState.full : cashErrState.short;
+}
+
 const CASH_ERR = {
   plaid_not_configured: "Add your Plaid keys in Cloudflare first.", fresh_required: "Confirm with a code to continue.", invalid_code: "That code didn't work. Try again.",
   too_many_attempts: "Too many tries. Wait a bit and try again.", rate_limited: "Too many requests. Try again in a bit.", mfa_not_enabled: "Turn on 2FA in Security first.",
   not_connected: "TD Bank isn't connected.", no_link_in_progress: "That link expired. Tap Connect TD Bank again.", bad_public_token: "Plaid sent something unexpected. Tap Connect TD Bank again.",
   network: "Network error. Try again.", plaid_script: "Couldn't load Plaid Link. Check your connection and try again.",
 };
-const cashMsg = (d) => (d && d.message) || CASH_ERR[d && d.error] || "Something went wrong (" + ((d && (d.code || d.error)) || "error") + ").";
+const cashMsg = (d) => (d && (d.short || d.message)) || CASH_ERR[d && d.error] || "Something went wrong (" + ((d && (d.code || d.error)) || "error") + ").";
+const cashMsgFull = (d) => (d && d.message) || cashMsg(d);
+const showCashErr = (d) => cashErr(cashMsg(d), cashMsgFull(d));
 function renderCashCard() {
   const card = $("cash-card"); if (!card) return;
   const v = cashView || { configured: false };
@@ -3121,9 +3146,17 @@ function renderCashCard() {
     const btn = $("cash-connect");
     btn.disabled = !v.configured || cashBusy;
     btn.textContent = "Connect TD Bank";
-    $("cash-hint").textContent = !cashView ? "Loading…" : !v.configured ? "Add your Plaid keys in Cloudflare first" : v.envMismatch ? "Your earlier connection was made in a different Plaid mode. Connect TD Bank again." : "Read only. Shows your checking and savings balances.";
+    const hint = $("cash-hint");
+    const ro = $("cash-readonly");
+    if (ro) ro.hidden = !v.configured;
+    if (!cashView) { hint.hidden = false; hint.textContent = "Loading…"; }
+    else if (!v.configured) { hint.hidden = false; hint.textContent = "Add your Plaid keys in Cloudflare first"; }
+    else if (v.envMismatch) { hint.hidden = false; hint.textContent = "Different Plaid mode. Connect TD Bank again."; }
+    else { hint.hidden = true; hint.textContent = ""; }
     return;
   }
+  const ro = $("cash-readonly");
+  if (ro) ro.hidden = !v.configured;
   const reconnect = !!v.needsReconnect;
   $("cash-reconnect").hidden = !reconnect;
   $("cash-total").textContent = v.totalAvailable != null ? money(v.totalAvailable) : "—";
@@ -3202,7 +3235,7 @@ async function cashConnect(mode) {
   try {
     const r = await cashFresh("/cash/link-token", mode === "update" ? { mode: "update" } : {});
     if (!r) return finish();
-    if (!r.ok) { cashErr(cashMsg(r.data)); return finish(); }
+    if (!r.ok) { showCashErr(r.data); return finish(); }
     try { await loadPlaidLink(); } catch { cashErr(CASH_ERR.plaid_script); return finish(); }
     const handler = window.Plaid.create({
       token: r.data.link_token,
@@ -3213,8 +3246,8 @@ async function cashConnect(mode) {
           const inst = meta && meta.institution && meta.institution.name;
           const x = await cashFresh("/cash/exchange", { public_token: publicToken, institution: inst || "TD Bank" });
           if (!x) { cashErr("Cancelled. Tap Connect TD Bank to try again."); return; }
-          if (!x.ok) { cashErr(cashMsg(x.data)); return; }
-          cashView = x.data; cashErr(x.data.balanceError ? cashMsg(x.data.balanceError) : "");
+          if (!x.ok) { showCashErr(x.data); return; }
+          cashView = x.data; x.data.balanceError ? showCashErr(x.data.balanceError) : cashErr("");
           toast("TD Bank connected.");
         } finally { cashBusy = false; renderCashCard(); }
       },
@@ -3230,9 +3263,8 @@ async function cashRefresh(keepBusy) {
     const r = await mfaApi(currentUser, "/cash/refresh", {});
     if (r.ok) { cashView = r.data; }
     else {
-      const msg = cashMsg(r.data);
       if (r.data && r.data.reconnect) await loadCash();
-      cashErr(msg);
+      showCashErr(r.data);
     }
   } finally { cashBusy = false; renderCashCard(); }
 }
@@ -3243,7 +3275,7 @@ async function cashDisconnect() {
   try {
     const r = await cashFresh("/cash/disconnect", {});
     if (!r) return;
-    if (!r.ok) { cashErr(cashMsg(r.data)); return; }
+    if (!r.ok) { showCashErr(r.data); return; }
     cashView = r.data; toast("TD Bank disconnected.");
   } finally { cashBusy = false; renderCashCard(); }
 }
@@ -3253,6 +3285,11 @@ function initCashCard() {
   on("cash-reconnect", () => cashConnect("update"));
   on("cash-refresh", () => cashRefresh());
   on("cash-disconnect", cashDisconnect);
+  const errEl = $("cash-err");
+  if (errEl) {
+    errEl.addEventListener("click", cashErrToggle);
+    errEl.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); cashErrToggle(); } });
+  }
   $("cc") && $("cc").addEventListener("click", (e) => { if (e.target === $("cc")) $("cc-cancel").click(); });
 }
 

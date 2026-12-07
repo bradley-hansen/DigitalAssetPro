@@ -57,7 +57,7 @@ import { createAi } from "./ai.js";
 import { createChart } from "./chart.js";
 import { createWallet, keyAddress, loadConfig as loadWalletConfig, normalizeSolAddress } from "./wallet.js";
 import { createCoinbase, cdpConfigured } from "./coinbase.js";
-import { createPlaidRoutes, plaidConfigured, plaidEnv } from "./plaid.js";
+import { createPlaidRoutes, plaidConfigured, plaidEnv, plaidEnvLen, plaidEnvKnown } from "./plaid.js";
 import { createApprovals } from "./approvals.js";
 import { createActivity, mergeRhTransactions } from "./activity.js";
 import { createAvatar } from "./avatar.js";
@@ -75,7 +75,7 @@ export default {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/health") {
-      return json({ ok: true, phone: !!(env.DAP_TWILIO_ACCOUNT_SID && env.DAP_TWILIO_AUTH_TOKEN), email: !!env.DAP_RESEND_API_KEY, admin: !!env.DAP_FIREBASE_SERVICE_ACCOUNT, snapshot: !!env.DAP_SYNC_TOKEN, mfa: !!(env.DAP_MFA_KEY || env.DAP_OTP_PEPPER || env.DAP_SYNC_TOKEN), orders: true, recs: true, ai: !!env.GEMINI_API_KEY, aiGuard: !!env.GEMINI_GUARD, orderWebhook: !!env.DAP_ORDER_WEBHOOK_URL, walletKey: !!keyAddress(env) && keyAddress(env) !== "invalid", coinbase: cdpConfigured(env), plaid: plaidConfigured(env), plaidEnv: plaidEnv(env), plaidEnvSet: !!String((env && env.PLAID_ENV) || "").trim(), mfaKey: env.DAP_MFA_KEY ? "dedicated" : env.DAP_OTP_PEPPER ? "pepper" : env.DAP_SYNC_TOKEN ? "sync" : "none" }, 200, cors);
+      return json({ ok: true, phone: !!(env.DAP_TWILIO_ACCOUNT_SID && env.DAP_TWILIO_AUTH_TOKEN), email: !!env.DAP_RESEND_API_KEY, admin: !!env.DAP_FIREBASE_SERVICE_ACCOUNT, snapshot: !!env.DAP_SYNC_TOKEN, mfa: !!(env.DAP_MFA_KEY || env.DAP_OTP_PEPPER || env.DAP_SYNC_TOKEN), orders: true, recs: true, ai: !!env.GEMINI_API_KEY, aiGuard: !!env.GEMINI_GUARD, orderWebhook: !!env.DAP_ORDER_WEBHOOK_URL, walletKey: !!keyAddress(env) && keyAddress(env) !== "invalid", coinbase: cdpConfigured(env), plaid: plaidConfigured(env), plaidEnv: plaidEnv(env), plaidEnvSet: !!String((env && env.PLAID_ENV) || "").trim(), plaidEnvLen: plaidEnvLen(env), plaidEnvKnown: plaidEnvKnown(env), mfaKey: env.DAP_MFA_KEY ? "dedicated" : env.DAP_OTP_PEPPER ? "pepper" : env.DAP_SYNC_TOKEN ? "sync" : "none" }, 200, cors);
     }
 
     if (url.pathname.startsWith("/passkey/")) {
