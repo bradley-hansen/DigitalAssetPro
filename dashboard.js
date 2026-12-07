@@ -1277,6 +1277,8 @@ async function loadWallet() {
     if (sw.open) swRender();
     if (sn.open) snRender();
     if (tr.open) trRender();
+    if (tb.open) tbRender();
+    { const bb = $("btc-buy"); if (bb && !bb.hidden) { const rt = thorBuyRoute(); bb.disabled = !rt.ok; bb.title = rt.ok ? "" : rt.reason; } }
     if (acctMode === "wallet") renderWalletBalance(walletView);
     if (wd.open) renderWalletDetail();
     // A new deposit shows up in the balance first; refetch history for any coin whose qty changed.
@@ -1802,15 +1804,18 @@ function renderWalletDetail() {
   if (direct) {
     const onChain = a.tradeChain === "bsc" ? "BSC" : "Ethereum";
     $("wd-trade-title").textContent = `Trade on ${onChain} (${a.tradeChain === "bsc" ? "PancakeSwap" : "Uniswap"})`;
-  } else $("wd-trade-title").textContent = swapOnly ? `Trade ${a.symbol} (${a.chain === "bsc" ? "PancakeSwap on BSC" : "Uniswap on Ethereum"})` : "Trade";
+  } else $("wd-trade-title").textContent = isBtcAsset(a) ? "Buy BTC with BNB or ETH (THORChain)" : swapOnly ? `Trade ${a.symbol} (${a.chain === "bsc" ? "PancakeSwap on BSC" : "Uniswap on Ethereum"})` : "Trade";
   const caps = v.caps || {};
   if (direct) {
     const gasCoin = a.tradeChain === "bsc" ? "BNB" : "ETH";
     $("wd-caps").textContent = `Max ${money(caps.maxTradeUsd || 25)} per trade · ${money(caps.remainingTodayUsd ?? caps.maxDailyUsd ?? 50)} left today of ${money(caps.maxDailyUsd || 50)} · gas paid in ${gasCoin} · each trade waits for your approval (2FA on the website, or yes in chat)`;
   } else if (swapOnly) {
     $("wd-caps").textContent = `Max ${money(caps.maxTradeUsd || 25)} per swap · ${money(caps.remainingTodayUsd ?? caps.maxDailyUsd ?? 50)} left today of ${money(caps.maxDailyUsd || 50)} · each swap waits for your approval (2FA on the website, or yes in chat)`;
+  } else if (isBtcAsset(a) && routes.buy.ok) {
+    $("wd-caps").textContent = `Max ${money(caps.maxTradeUsd || 25)} per trade · ${money(caps.remainingTodayUsd ?? caps.maxDailyUsd ?? 50)} left today of ${money(caps.maxDailyUsd || 50)} · BTC goes only to your own Bitcoin wallet · each buy waits for your approval (2FA on the website, or yes in chat)`;
   } else $("wd-caps").textContent = "";
   $("wd-caps").hidden = !$("wd-caps").textContent;
+  $("wd-buy").textContent = isBtcAsset(a) ? "Buy BTC (THORChain)" : "Buy";
   setActBtn($("wd-buy"), routes.buy, wd.busy);
   setActBtn($("wd-sell"), routes.sell, wd.busy);
   setActBtn($("wd-swap"), routes.swap, wd.busy);
@@ -1841,6 +1846,13 @@ const WALLET_ERR = {
   not_robinhood_destination: "That address isn't a Robinhood MCP deposit address.",
   send_execution_not_enabled: "Sending on that network isn't available yet.",
   invalid_purpose: "That transfer type isn't supported.",
+  below_thor_minimum: "That's below THORChain's minimum for this swap.", thor_fees_too_high: "Fees would eat most of this amount. Try a bigger amount.",
+  thor_chain_halted: "THORChain has paused trading on that network right now.", thor_btc_halted: "THORChain has paused Bitcoin trading right now.",
+  btc_destination_not_set: "Add your own Bitcoin wallet address in Security first.", btc_destination_mismatch: "Your saved Bitcoin wallet doesn't match the locked address. Nothing was created.",
+  btc_destination_changed: "Your Bitcoin wallet address changed. Create a new request.", thor_quote_error: "THORChain couldn't quote this swap right now.",
+  thor_status_unavailable: "Couldn't check THORChain right now. Try again.", thor_router_unknown: "THORChain's router changed. Buying is paused until it's reviewed.",
+  thor_router_mismatch: "THORChain's router changed. Buying is paused until it's reviewed.", thor_memo_rejected: "THORChain's quote didn't match your wallet. Nothing was created.",
+  thor_quote_expired: "The quote expired. Try again.", invalid_chain: "Pick BNB or ETH.",
 };
 function solProblemText(p) {
   if (!p) return "";
@@ -1961,7 +1973,7 @@ function walletRoutes(a, chain) {
     return { buy: no(m), sell: no(m), swap: no(m), send: solNet && a.tradeChain === "solana" ? solSendRoute(a.symbol, solNet.qty) : no(m), receive: recvFor(recvChain === "solana" ? "solana" : "evm") };
   }
   if (a.native) {
-    if (a.chain === "bitcoin" || a.chain === "btc") { const m = no("Bitcoin sends coming after you add your key"); return { buy: m, sell: m, swap: m, send: m, receive: recvFor("bitcoin") }; }
+    if (a.chain === "bitcoin" || a.chain === "btc") { const m = no("Bitcoin sends coming after you add your key"); return { buy: thorBuyRoute(), sell: m, swap: m, send: m, receive: recvFor("bitcoin") }; }
     if (a.chain !== "bsc" && a.chain !== "eth") { const m = no(SOL_NO_ROUTE); return { buy: m, sell: m, swap: m, send: m, receive: recvFor(a.chain) }; }
     const ci = CHAIN_INFO[a.chain];
     const partners = swapAssetList().filter((x) => !x.native && x.chain === a.chain).map((x) => x.symbol);
@@ -2101,6 +2113,7 @@ function orderTitle(o) {
   if (o.purpose === "transfer_to_robinhood") return `Transfer to Robinhood: ${fmtCoins(o.amount)} ${o.symbol}`;
   if (o.side === "send") return `Send ${fmtCoins(o.amount)} ${o.symbol} to ${shortAddr(o.to)}`;
   const nat = (CHAIN_INFO[o.chain] || {}).native || "";
+  if (o.kind === "thorchain") return `Buy ${money(Number(o.usdEstimate) || Number(o.amount) || 0)} BTC with ${nat} · THORChain`;
   if (o.kind === "swap") return o.side === "buy" ? `Swap ${nat} → ${o.symbol}` : `Swap ${o.symbol} → ${nat}`;
   return `${o.side === "buy" ? "Buy" : "Sell"} ${money(Number(o.usdEstimate) || Number(o.amount) || 0)} ${o.symbol}`;
 }
@@ -2124,13 +2137,28 @@ function fillOrderList(ul, orders) {
     const bits = [formatEt(o.createdAt).replace(/^Updated /, "")];
     if (o.status === "awaiting_approval") { const t = apNote(o); if (t) bits.push(t); }
     if (o.side === "send" && o.usdEstimate != null) bits.push(`≈ ${money(o.usdEstimate)}`);
-    if (o.gasEstimate && o.gasEstimate.usd != null) bits.push(`est. gas ${money(o.gasEstimate.usd)}`);
+    if (o.gasEstimate && o.gasEstimate.usd != null) bits.push(`est. gas ${o.kind === "thorchain" ? feeUsd(o.gasEstimate.usd) : money(o.gasEstimate.usd)}`);
     if (held) bits.push(`over your ${money(o.hold.thresholdUsd)} daily threshold; can't be approved until ${formatEt(o.hold.until).replace(/^Updated /, "")}`);
     const swap = (o.txs || []).find((t) => t.kind === "swap");
     if (swap) bits.push("tx " + shortAddr(swap.hash));
     const sent = (o.txs || []).find((t) => t.kind === "send" && t.hash);
-    if (o.message && !(sent && o.status === "confirmed")) bits.push(o.message);
+    const thorDep = o.kind === "thorchain" ? (o.txs || []).find((t) => t.kind === "thor_deposit" && t.hash) : null;
+    const btcOut = o.kind === "thorchain" ? (o.txs || []).find((t) => t.kind === "btc_out" && t.hash) : null;
+    if (o.kind === "thorchain") {
+      const q = o.quote || {};
+      if (o.filledQty != null) bits.push(`got ${btcQty(o.filledQty)} BTC`);
+      else if (q.expectedOut != null) bits.push(`≈ ${btcQty(q.expectedOut)} BTC`);
+      if (o.to) bits.push(`to ${shortAddr(o.to)}`);
+    }
+    if (o.message && !(sent && o.status === "confirmed") && !(o.kind === "thorchain" && o.status === "confirmed")) bits.push(o.message);
     const meta = el("div", "o-meta", bits.join(" · "));
+    if (thorDep) {
+      const link = (href, text) => { const a = document.createElement("a"); a.href = href; a.target = "_blank"; a.rel = "noopener"; a.className = "addr-text"; a.textContent = text; return a; };
+      const scan = o.chain === "eth" ? "Etherscan" : "BscScan";
+      meta.append(document.createTextNode(" · "), link(thorDep.explorer || ((CHAIN_INFO[o.chain] || {}).explorer || "") + thorDep.hash, `${scan} ↗`));
+      meta.append(document.createTextNode(" · "), link(thorDep.tracker || "https://track.thorchain.org/" + String(thorDep.hash).replace(/^0x/, ""), "THORChain tracker ↗"));
+      if (btcOut) meta.append(document.createTextNode(" · "), link(btcOut.explorer || "https://mempool.space/tx/" + btcOut.hash, "BTC tx ↗"));
+    }
     if (sent) {
       const a = document.createElement("a"); a.href = sent.explorer || ((CHAIN_INFO[o.chain] || {}).explorer || "") + sent.hash; a.target = "_blank"; a.rel = "noopener";
       a.className = "addr-text"; a.textContent = `Signature ${shortAddr(sent.hash)} · Solscan ↗`;
@@ -2147,7 +2175,7 @@ function cancelWalletOrder(ul) {
     b.disabled = true;
     try { await fetch(API + "/wallet/orders/" + encodeURIComponent(b.dataset.wcancel) + "/cancel", { method: "POST", headers: await authHeaders() }); } catch { /* ignore */ }
     await loadWalletOrders();
-    renderSwapOrders(); renderSendOrders();
+    renderSwapOrders(); renderSendOrders(); renderThorOrders();
   });
 }
 function openSheet(id, focusId) {
@@ -2305,6 +2333,151 @@ async function submitSwap() {
     }
   } catch { show("Couldn't reach the server. Try again.", true); }
   sw.busy = false; swRender();
+}
+
+/* ------------------------------ Buy BTC sheet (THORChain; creates an approval request only) ------------------------------ */
+// The Worker quotes THORChain (THORNode) and locks the BTC destination to your saved self-custody address. This page never
+// sends an address; it only asks for a review quote and creates a request that waits for your approval.
+const tb = { open: false, chain: "bsc", seq: 0, busy: false, quote: null, timer: 0, opener: null };
+function isBtcAsset(a) { return !!(a && (a.chain === "bitcoin" || a.chain === "btc")); }
+function btcQty(n) { return Number.isFinite(Number(n)) ? Number(n).toFixed(8).replace(/0+$/, "").replace(/\.$/, "") : "—"; }
+function thorBuyRoute() {
+  const v = walletView || {};
+  if (!selfCustodyBtcEntry()) return { ok: false, reason: "Add your own Bitcoin wallet address in Security first." };
+  if (!(v.setup && v.setup.ready)) return { ok: false, reason: (v.setup && v.setup.message) || WALLET_SETUP_MSG };
+  return { ok: true };
+}
+function thorFromList() {
+  const v = walletView || {};
+  return (v.natives || []).filter((n) => n.chain === "bsc" || n.chain === "eth").map((n) => ({ chain: n.chain, symbol: n.symbol, qty: Number(n.qty) || 0, priceUsd: Number(n.priceUsd) || 0 }));
+}
+function openThorBuy() {
+  const list = thorFromList();
+  const best = list.slice().sort((x, y) => y.qty * y.priceUsd - x.qty * x.priceUsd)[0];
+  Object.assign(tb, { open: true, chain: (best && best.chain) || "bsc", quote: null, busy: false });
+  $("tb-amount").value = ""; $("tb-msg").hidden = true;
+  const fs = $("tb-from"); fs.replaceChildren();
+  for (const x of [{ chain: "bsc", symbol: "BNB" }, { chain: "eth", symbol: "ETH" }]) { const o = document.createElement("option"); o.value = x.chain; o.textContent = `${x.symbol} · ${CHAIN_INFO[x.chain].label}`; fs.append(o); }
+  fs.value = tb.chain;
+  tbRender(); loadWalletOrders().then(renderThorOrders);
+  tb.opener = openSheet("tb", "tb-close");
+}
+function closeThorBuy() { if (!tb.open) return; tb.open = false; tb.seq++; clearTimeout(tb.timer); closeSheet("tb"); if (tb.opener && tb.opener.focus) { try { tb.opener.focus({ preventScroll: true }); } catch { /* gone */ } } }
+function tbCheck() {
+  const caps = (walletView || {}).caps || {};
+  const f = thorFromList().find((x) => x.chain === tb.chain) || { chain: tb.chain, symbol: CHAIN_INFO[tb.chain].native, qty: 0, priceUsd: 0 };
+  const reserve = Number((caps.gasReserve || {})[f.symbol]) || 0;
+  const raw = $("tb-amount").value.trim();
+  if (!raw) return { empty: true, f, reserve };
+  if (!/^\d+(\.\d{1,2})?$/.test(raw)) return { err: "Enter a dollar amount like 10 or 10.50.", f, reserve };
+  const usd = Number(raw);
+  if (usd < 1) return { err: "Minimum is $1.", f, reserve };
+  if (usd > Number(caps.maxTradeUsd || 25) + 0.005) return { err: `Over the ${money(caps.maxTradeUsd || 25)} per-trade limit.`, f, reserve };
+  const left = caps.remainingTodayUsd;
+  if (left != null && usd > Number(left) + 0.005) return { err: `Over today's limit: ${money(left)} left of ${money(caps.maxDailyUsd || 50)}.`, f, reserve };
+  if (f.priceUsd > 0 && usd / f.priceUsd > f.qty - reserve) return { err: `Not enough ${f.symbol}: you have ${fmtCoins(f.qty)} ${f.symbol} and ${reserve} ${f.symbol} stays for gas.`, f, reserve, usd, raw };
+  return { ok: true, f, reserve, usd, raw };
+}
+const tbKey = (c) => `${tb.chain}:${c.raw}`;
+function thorProblemText(p) {
+  if (!p) return "";
+  if (p.error === "below_thor_minimum" && p.minUsd != null) return `Below THORChain's minimum: at least ${fmtCoins(p.minNative)} ${p.symbol} (~${money(p.minUsd)}) is needed for this swap.`;
+  if (p.error === "thor_fees_too_high" && p.feeBps) return `Fees would be about ${(p.feeBps / 100).toFixed(0)}% of this amount, so it's blocked. Try a bigger amount.`;
+  if ((p.error === "thor_chain_halted" || p.error === "thor_btc_halted") && p.message) return p.message;
+  if (p.error === "exceeds_daily_cap" && p.remainingTodayUsd != null) return `Over today's limit: ${money(p.remainingTodayUsd)} left.`;
+  if (p.error === "exceeds_trade_cap" && p.max) return `Over the ${money(p.max)} per-trade limit.`;
+  if (p.error === "insufficient_native" && p.need != null) return `Not enough ${p.symbol}: this needs ${Number(p.need).toPrecision(3)} ${p.symbol} (amount + gas + gas reserve) and the wallet has ${Number(p.have).toPrecision(3)}.`;
+  return WALLET_ERR[p.error] || `Can't buy right now (${p.error}).`;
+}
+function fmtSecs(s) {
+  const n = Number(s); if (!(n > 0)) return "—";
+  if (n < 90) return `~${Math.round(n)} sec`;
+  if (n < 5400) return `~${Math.round(n / 60)} min`;
+  return `~${(n / 3600).toFixed(1)} hr`;
+}
+function tbRender() {
+  const c = tbCheck(), caps = (walletView || {}).caps || {};
+  const e = selfCustodyBtcEntry();
+  $("tb-dest").textContent = e ? shortAddr(e.address) : "—"; $("tb-dest").title = e ? e.address : "";
+  $("tb-dest-label").textContent = e ? `${e.heldAt || "Your Bitcoin wallet"} · locked by the server` : "Add your Bitcoin wallet in Security";
+  $("tb-bal").textContent = `Balance: ${fmtCoins(c.f.qty)} ${c.f.symbol} · keeps ${c.reserve} ${c.f.symbol} for gas`;
+  $("tb-reserve").textContent = `${c.reserve} ${c.f.symbol}`;
+  const lim = `Max ${money(caps.maxTradeUsd || 25)} per trade · ${money(caps.remainingTodayUsd ?? caps.maxDailyUsd ?? 50)} left today of ${money(caps.maxDailyUsd || 50)}`;
+  const capsEl = $("tb-caps");
+  capsEl.classList.toggle("err", !!c.err); capsEl.textContent = c.err || lim;
+  if (!c.ok) { tb.quote = null; tbShowQuote(null, c); $("tb-submit").disabled = true; return; }
+  tbQueueQuote(c);
+}
+function tbShowQuote(res, c) {
+  const ids = ["tb-out", "tb-min", "tb-gas", "tb-liq", "tb-outfee", "tb-fees", "tb-slip", "tb-time", "tb-minin"];
+  const rate = $("tb-rate"); rate.classList.remove("err");
+  if (!res || !res.quote || res.quote.expectedOut == null) {
+    for (const id of ids) $(id).textContent = "—";
+    if (res && res.quote && res.quote.minAmountIn) $("tb-minin").textContent = `${fmtCoins(res.quote.minAmountIn)} ${res.quote.amountInSymbol}`;
+    if (c && c.ok && !res) $("tb-out").textContent = "Getting a live THORChain quote…";
+    const prob = res && res.problems && res.problems[0];
+    rate.textContent = prob ? thorProblemText(prob) : (res && res.error ? thorProblemText(res) : "");
+    if (prob || (res && res.error)) rate.classList.add("err");
+    return;
+  }
+  const q = res.quote, f = q.fees || {}, sym = q.amountInSymbol;
+  const usd = (n) => (n == null ? "" : ` (~${feeUsd(n)})`);
+  $("tb-out").textContent = `≈ ${btcQty(q.expectedOut)} BTC${q.expectedOutUsd != null ? ` (~${money(q.expectedOutUsd)})` : ""}`;
+  $("tb-min").textContent = `${btcQty(q.minOut)} BTC`;
+  $("tb-gas").textContent = `${Number(f.inboundGasNative).toPrecision(2)} ${sym}${usd(f.inboundGasUsd)}`;
+  $("tb-liq").textContent = `${Number(f.liquiditySats).toLocaleString("en-US")} sats${usd(f.liquidityUsd)}`;
+  $("tb-outfee").textContent = `${Number(f.outboundSats).toLocaleString("en-US")} sats${usd(f.outboundUsd)}`;
+  $("tb-fees").textContent = `${f.totalUsd != null ? "~" + money(f.totalUsd) + " · " : ""}${(Number(f.shareBps || f.totalBps) / 100).toFixed(2)}% of the trade`;
+  $("tb-slip").textContent = `${(Number(q.swapSlippageBps) / 100).toFixed(2)}% est. · refunds if worse than ${q.slippagePct}%`;
+  $("tb-time").textContent = `${fmtSecs(q.estSeconds)} after the deposit confirms`;
+  $("tb-minin").textContent = `${fmtCoins(q.minAmountIn)} ${sym}${q.minAmountInUsd != null ? ` (~${money(q.minAmountInUsd)})` : ""}`;
+  const prob = res.problems && res.problems[0];
+  const warn = (q.warnings || []).join(" ");
+  rate.textContent = prob ? thorProblemText(prob) : `${warn ? warn + " " : ""}Live THORChain quote (${fmtCoins(q.amountIn)} ${sym} in). It's re-checked when the buy runs: if BTC out drops more than 2%, it's cancelled.`;
+  if (prob) rate.classList.add("err");
+}
+function tbQueueQuote(c) {
+  clearTimeout(tb.timer);
+  const key = tbKey(c);
+  if (tb.quote && tb.quote.key === key) { tbShowQuote(tb.quote.res, c); $("tb-submit").disabled = tb.busy || !tb.quote.res.ok; return; }
+  tbShowQuote(null, c); $("tb-submit").disabled = true;
+  const mine = ++tb.seq;
+  tb.timer = setTimeout(async () => {
+    let res;
+    try {
+      const r = await fetch(API + "/wallet/thor-quote", { method: "POST", headers: { ...(await authHeaders()), "Content-Type": "application/json" }, body: JSON.stringify({ chain: tb.chain, amount: c.raw }) });
+      res = await r.json().catch(() => ({ ok: false, error: "quote_unavailable" }));
+      if (!r.ok && !res.error) res = { ok: false, error: r.status === 429 ? "rate_limited" : "quote_unavailable" };
+    } catch { res = { ok: false, error: "quote_unavailable" }; }
+    if (mine !== tb.seq || !tb.open) return;
+    tb.quote = { key, res, at: Date.now() };
+    tbShowQuote(res, c); $("tb-submit").disabled = tb.busy || !res.ok;
+  }, 800);
+}
+function renderThorOrders() {
+  const mine = (walletOrders || []).filter((o) => o.kind === "thorchain").slice(0, 5);
+  $("tb-orders-box").hidden = !mine.length;
+  fillOrderList($("tb-orders"), mine);
+}
+async function submitThorBuy() {
+  const c = tbCheck();
+  if (!c.ok || tb.busy || !tb.quote || !tb.quote.res.ok || tb.quote.key !== tbKey(c)) return;
+  const msg = $("tb-msg"); const show = (t, err) => { msg.textContent = t; msg.hidden = false; msg.classList.toggle("err", !!err); };
+  tb.busy = true; $("tb-submit").disabled = true;
+  try {
+    const body = { kind: "thorchain", symbol: "BTC", side: "buy", chain: tb.chain, amountType: "dollars", amount: Number(c.raw), note: `Buy BTC with ${c.f.symbol} via THORChain (Buy BTC sheet)` };
+    const r = await fetch(API + "/wallet/orders", { method: "POST", headers: { ...(await authHeaders()), "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) show(thorProblemText((d.problems && d.problems[0]) || d) || `Couldn't create the request (${d.error || r.status}).`, true);
+    else {
+      const o = d.order, q = o.quote || {};
+      walletOrders = [o, ...walletOrders.filter((x) => x.id !== o.id)];
+      show(`Buy request sent for approval (Approve with 2FA below, or say yes in chat): ${money(o.usdEstimate)} of ${c.f.symbol} → ≈ ${btcQty(q.expectedOut)} BTC to your wallet ${shortAddr(o.to)}. Nothing moves until you approve.`);
+      $("tb-amount").value = ""; tb.quote = null;
+      renderThorOrders(); loadWallet();
+    }
+  } catch { show("Couldn't reach the server. Try again.", true); }
+  tb.busy = false; tbRender();
 }
 
 /* ------------------------------ Send sheet (allowlisted recipients only; creates an approval request only) ------------------------------ */
@@ -2866,6 +3039,12 @@ function initSwapSend() {
   $("sw-amount").addEventListener("input", () => { $("sw-msg").hidden = true; swRender(); });
   $("sw-submit").addEventListener("click", submitSwap);
   cancelWalletOrder($("sw-orders"));
+  $("tb-close").addEventListener("click", closeThorBuy);
+  $("tb").addEventListener("click", (e) => { if (e.target === $("tb")) closeThorBuy(); });
+  $("tb-from").addEventListener("change", () => { tb.chain = $("tb-from").value; tb.quote = null; $("tb-msg").hidden = true; tbRender(); });
+  $("tb-amount").addEventListener("input", () => { $("tb-msg").hidden = true; tbRender(); });
+  $("tb-submit").addEventListener("click", submitThorBuy);
+  cancelWalletOrder($("tb-orders"));
   $("sn-close").addEventListener("click", closeSend);
   $("sn").addEventListener("click", (e) => { if (e.target === $("sn")) closeSend(); });
   $("sn-asset").addEventListener("change", () => { sn.key = $("sn-asset").value; sn.gas = null; $("sn-amount").value = ""; $("sn-msg").hidden = true; snRender(); });
@@ -2877,13 +3056,14 @@ function initSwapSend() {
   $("sn-back").addEventListener("click", () => { sn.step = "form"; snShowStep(); });
   $("sn-submit").addEventListener("click", snSubmit);
   cancelWalletOrder($("sn-orders"));
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (sw.open) closeSwap(); else if (sn.open) closeSend(); else if (tr.open) closeTransfer(); } });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (tb.open) closeThorBuy(); else if (sw.open) closeSwap(); else if (sn.open) closeSend(); else if (tr.open) closeTransfer(); } });
 }
 
 const WALLET_STATUS = {
   awaiting_approval: ["Waiting for your approval", "wait"], approved: ["Approved", "ok"], executing: ["Sending…", "wait"], approving: ["Approving token…", "wait"],
   submitted: ["Submitted", "wait"], confirmed: ["Confirmed", "ok"], failed: ["Failed", "bad"], rejected: ["Rejected", "bad"], declined: ["Declined", "off"],
   canceled: ["Canceled", "off"], canceled_by_user: ["Canceled", "off"],
+  swapping: ["Swapping on THORChain…", "wait"], refunded: ["Refunded", "off"],
 };
 async function loadWalletOrders() {
   try {
@@ -2898,7 +3078,15 @@ async function loadWalletOrders() {
       Promise.all(pend.map(async (o) => { try { await fetch(API + "/wallet/orders/" + encodeURIComponent(o.id) + "/check", { method: "POST", headers: await authHeaders() }); } catch { /* next load */ } }))
         .finally(() => { setTimeout(() => { loadWalletOrders.settling = false; }, 15000); });
     }
+    // A THORChain BTC buy that's still on its way: ask the Worker to read its status (never signs anything).
+    const tpend = walletOrders.filter((o) => o.kind === "thorchain" && (o.status === "submitted" || o.status === "swapping")).slice(0, 2);
+    if (tpend.length && !loadWalletOrders.thorSettling) {
+      loadWalletOrders.thorSettling = true;
+      Promise.all(tpend.map(async (o) => { try { await fetch(API + "/wallet/orders/" + encodeURIComponent(o.id) + "/check", { method: "POST", headers: await authHeaders() }); } catch { /* next load */ } }))
+        .finally(() => { setTimeout(() => { loadWalletOrders.thorSettling = false; }, 30000); });
+    }
     renderWalletOrders();
+    if (tb.open) renderThorOrders();
     if (sw.open) renderSwapOrders();
     if (sn.open) renderSendOrders();
     if (tr.open) renderTransferOrders();
@@ -3202,6 +3390,8 @@ function renderBtcCard() {
   if (btcSrc) { btcSrc.hidden = !v.balanceLabel; btcSrc.textContent = v.balanceLabel || ""; }
   paintCoinbaseNote("btc-bal-note", v, btcHas, !!(v.balanceHeldElsewhere));
   const btcSet = $("btc-set"); if (btcSet) btcSet.hidden = true;
+  const buyBtn = $("btc-buy");
+  if (buyBtn) { const rt = thorBuyRoute(); buyBtn.hidden = !selfCustodyBtcEntry(); buyBtn.disabled = !rt.ok; buyBtn.title = rt.ok ? "" : rt.reason; }
   paintCoinBreakdown("btc", v);
   const code = $("btc-addr");
   if (code) { code.textContent = shortAddr(v.address); code.title = v.address; code.dataset.full = v.address; }
@@ -3454,6 +3644,7 @@ function initCoinCards() {
 
   const r = $("btc-refresh"); if (r) r.addEventListener("click", () => { r.disabled = true; loadBtc().finally(() => { r.disabled = false; }); });
   const recv = $("btc-recv"); if (recv) recv.addEventListener("click", () => { if (btcView && btcView.address) openReceive({ sym: "BTC", chain: "btc", nets: ["btc"] }); });
+  const buy = $("btc-buy"); if (buy) buy.addEventListener("click", () => { if (thorBuyRoute().ok) openThorBuy(); });
   const copy = $("btc-copy"); if (copy) copy.addEventListener("click", async () => {
     const addr = btcView && btcView.address; if (!addr) return;
     const ok = await copyText(addr);
@@ -3976,7 +4167,7 @@ function initWallet() {
     recvCopy.textContent = ok ? "Copied" : "Copy failed";
     setTimeout(() => { recvCopy.textContent = "Copy"; }, 1500);
   });
-  const wdTrade = (side) => { const a = walletAsset(wd.sym); if (a && a.native) { closeWalletDetail(); openSwap(a.symbol, side); } else submitWalletOrder(side); };
+  const wdTrade = (side) => { const a = walletAsset(wd.sym); if (a && isBtcAsset(a)) { if (side === "buy" && wd.routes && wd.routes.buy.ok) { closeWalletDetail(); openThorBuy(); } return; } if (a && a.native) { closeWalletDetail(); openSwap(a.symbol, side); } else submitWalletOrder(side); };
   $("wd-buy").addEventListener("click", () => wdTrade("buy"));
   $("wd-sell").addEventListener("click", () => wdTrade("sell"));
   $("wd-swap").addEventListener("click", () => { const a = walletAsset(wd.sym); if (!a || !wd.routes || !wd.routes.swap.ok) return; closeWalletDetail(); openSwap(a.symbol, "sell"); });
@@ -4586,6 +4777,16 @@ function apRows(venue, o) {
     rows.push(["Network", "Robinhood (no wallet)"]);
   } else {
     const nat = (CHAIN_INFO[o.chain] || {}).native || "";
+    if (o.kind === "thorchain") {
+      const q = o.quote || {}, f = q.fees || {};
+      rows.push(["Account", "Hot wallet"], ["Action", "Buy BTC (THORChain)"], ["Asset", `${nat} → BTC (Bitcoin network)`]);
+      rows.push(["Quantity", money(Number(o.amount)) + " worth"], ["Est. USD", o.usdEstimate != null ? "≈ " + money(Number(o.usdEstimate)) : "—"]);
+      if (q.expectedOut != null) rows.push(["You get (est.)", `≈ ${btcQty(q.expectedOut)} BTC · min ${btcQty(q.minOut)} BTC`]);
+      if (f.totalUsd != null) rows.push(["Fees (est.)", `~${money(f.totalUsd)} (${(Number(f.shareBps || f.totalBps || 0) / 100).toFixed(1)}%)`]);
+      rows.push(["Network", `${(CHAIN_INFO[o.chain] || {}).label || o.chain} → Bitcoin`], ["BTC goes to", o.to || "—", "addr"]);
+      if (o.note) rows.push(["Note", o.note]);
+      return rows;
+    }
     const kind = o.purpose === "transfer_to_robinhood" ? "Transfer to Robinhood" : o.side === "send" ? "Send" : o.kind === "swap" ? "Swap" : o.side === "buy" ? "Buy" : "Sell";
     rows.push(["Account", "Hot wallet"], ["Action", kind], ["Asset", o.kind === "swap" ? (o.side === "buy" ? `${nat} → ${o.symbol}` : `${o.symbol} → ${nat}`) : o.symbol]);
     rows.push([o.side === "send" ? "Amount" : "Quantity", o.side === "send" ? `${fmtCoins(o.amount)} ${o.symbol}` : o.amountType === "dollars" ? money(Number(o.amount)) + " worth" : `${fmtCoins(o.amount)} ${o.symbol}`]);
@@ -4654,7 +4855,7 @@ async function revokeApproval(venue, id) {
 async function refreshAfterApproval() {
   await loadOrders();
   await loadWalletOrders();
-  renderSwapOrders(); renderSendOrders();
+  renderSwapOrders(); renderSendOrders(); renderThorOrders();
 }
 function initApprove() {
   $("ap-close").addEventListener("click", closeApprove);

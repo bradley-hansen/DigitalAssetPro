@@ -22,7 +22,10 @@
 //                                   guard re-checked at execution (see solsend.js; key = SOLANA_WALLET_PK or SOL_WALLET_PK secret).
 //   GET  /wallet/sol-key-check      (also /bot/…) {secretName, present, parsed, derivedAddress, matchesConfig, canSign}; never the key
 //   POST /wallet/sol-quote          {symbol, to, amount} review numbers for a Solana send (fee, token-account rent, USD). Creates nothing.
-//   POST /wallet/orders/:id/check   settle a submitted Solana send (re-broadcasts the same signed tx; never re-signs)
+//                                   THORChain BTC buy REQUEST: {kind:"thorchain", symbol:"BTC", side:"buy", chain: bsc|eth, amountType:"dollars", amount}.
+//                                   The BTC destination is set by the Worker (saved self-custody bc1, pinned in thorswap.js); a client "to" is ignored.
+//   POST /wallet/thor-quote         {chain: bsc|eth, amount: USD} live THORNode review quote (BTC out, fees, minimum, halts). Creates nothing.
+//   POST /wallet/orders/:id/check   settle a submitted Solana send (re-broadcasts the same signed tx; never re-signs), or a THORChain buy's status
 //   POST /wallet/orders/:id/cancel  only while awaiting_approval
 //   GET/POST /wallet/taxes/settings  {costBasisMethod: fifo|hifo|lifo, paperless}  persisted in OTP_KV
 //   GET/POST /wallet/taxes/imports   CoinTracker rows the owner uploaded for review
@@ -36,6 +39,8 @@
 //   POST /bot/wallet/orders         same body as the dashboard (source "bot", no webhook)
 //   GET  /bot/wallet/precheck?orderId=   fresh quote + cap/balance/gas checks, sends nothing
 //   POST /bot/wallet/execute        {orderId, confirm:"approved_in_chat"}  idempotent; continues a pending approve
+//                                   THORChain buys: fresh quote (max 2% worse than approved), halt + router + active-vault checks, then ONE
+//                                   router.depositWithExpiry tx (assertThorDeposit). BTC itself is never signed here; BTC sends stay disabled.
 //   POST /bot/wallet/orders/:id/status  {status: declined|canceled, message?}
 //   POST /bot/wallet/orders/:id/check   re-reads receipts for submitted txs
 import { Transaction, Interface, getAddress, computeAddress, SigningKey, secp256k1 } from "./ethers-lite.js";
@@ -44,6 +49,7 @@ import { approvalStatus, markApprovalUsed } from "./approval-core.js";
 import { createBtcRoutes } from "./btc.js";
 import { createXrpRoutes } from "./xrp.js";
 import { createTaxRoutes } from "./tax-settings.js";
+import { planThor, compareToApproved, assertThorDeposit, thorTxStatus, thorLinks, thorRouterData, btcDestination, THOR_CHAINS, MEMPOOL_TX } from "./thorswap.js";
 import { validateSolSendOrder, planSolSend, executeSolSend, checkSolSend, solSendSetup, solSendQuote, parseSolRecipient, findSolAllowed, solKeyCheck } from "./solsend.js";
 
 // Small precompute window: keeps the first signature in a fresh isolate to a few ms of CPU.
@@ -77,15 +83,15 @@ export const TOKENS = {
     gtPool: "en1WUCiM7UMmvuqEKdBybUGyNHAt4u8DkSuJ3RYK3zC",
     addrs: {}, networks: [["solana", "SOLANA (SPL)"]] },
 };
-const NATIVE_GECKO = { BNB: "binancecoin", ETH: "ethereum", SOL: "solana" };
+const NATIVE_GECKO = { BNB: "binancecoin", ETH: "ethereum", SOL: "solana", BTC: "bitcoin" };
 export const TOKEN_EXPLORERS = { bsc: ["BscScan", "https://bscscan.com/token/"], eth: ["Etherscan", "https://etherscan.io/token/"], base: ["BaseScan", "https://basescan.org/token/"], solana: ["Solscan", "https://solscan.io/token/"], ton: ["Tonviewer", "https://tonviewer.com/"] };
 
 export const DEFAULT_CONFIG = { address: null, solAddress: null, maxTradeUsd: 25, maxDailyUsd: 50, slippagePct: 3, gasReserveBnb: 0.002, gasReserveEth: 0.002, costBasisUsd: {} };
 const HARD = { maxTradeUsd: 100, maxDailyUsd: 250, slippagePct: 15 };   // config ceilings
 const CFG_KEY = "wallet:config", LIST_KEY = "wallet:orders", POS_KEY = "wallet:positions", WATCH_KEY = "wallet:watchlist";
 const WATCH_SYMS = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "USDAILY"];
-const ACTIVE = ["executing", "approving", "submitted"];
-const SPENT = ["executing", "approving", "submitted", "confirmed"];
+const ACTIVE = ["executing", "approving", "submitted", "swapping"];          // "swapping": THORChain deposit confirmed, BTC not out yet
+const SPENT = ["executing", "approving", "submitted", "swapping", "confirmed", "refunded"];
 
 export const routerIface = new Interface([
   "function swapExactETHForTokensSupportingFeeOnTransferTokens(uint256 amountOutMin, address[] path, address to, uint256 deadline) payable",
@@ -621,6 +627,8 @@ function setupState(env, cfg) {
 
 // Shared with solsend.js (Solana sends).
 export { spentToday, setStatus, saveOrder, loadAllow, fromAmount, etDate, nativeUsd as nativeUsdPx };
+// Shared with thorswap.js (THORChain BTC buys).
+export { nativeBalance as nativeBalancePub, gasPriceWei as gasPriceWeiPub };
 
 /* ------------------------------ last-known-good balances ------------------------------ */
 // When every public RPC for one asset flakes, serve the last successful read from KV (flagged
@@ -834,6 +842,7 @@ export async function walletView(env) {
 export function validateWalletOrder(b, cfg) {
   if (!b || typeof b !== "object") return { error: "bad_body" };
   if (String(b.side || "").toLowerCase() === "send") return validateSendOrder(b, cfg);
+  if (b.kind === "thorchain") return validateThorOrder(b, cfg);
   const symbol = String(b.symbol || "").trim().toUpperCase();
   const allowed = Object.keys(TOKENS).filter((s) => TOKENS[s].trade && CHAINS[TOKENS[s].trade] && !CHAINS[TOKENS[s].trade].readOnly);
   if (!allowed.includes(symbol)) return { error: "invalid_symbol", allowed };
@@ -853,6 +862,24 @@ export function validateWalletOrder(b, cfg) {
   const kind = b.kind === "swap" ? "swap" : undefined;
   return { order: { symbol, side, amountType, amount, chain: TOKENS[symbol].trade, note, ...(kind ? { kind } : {}) } };
 }
+
+// THORChain BTC buy request: {kind:"thorchain", symbol:"BTC", side:"buy", chain: bsc|eth, amountType:"dollars", amount}.
+// Any client "to"/destination is ignored: create() sets it from the saved self-custody bc1 address (thorswap.btcDestination).
+export function validateThorOrder(b, cfg) {
+  const chain = String(b.chain || "").toLowerCase();
+  if (!THOR_CHAINS[chain]) return { error: "invalid_chain", allowed: Object.keys(THOR_CHAINS) };
+  if (String(b.symbol || "BTC").toUpperCase() !== "BTC") return { error: "invalid_symbol", allowed: ["BTC"] };
+  if (String(b.side || "buy").toLowerCase() !== "buy") return { error: "invalid_side" };
+  if (String(b.amountType || "dollars").toLowerCase() !== "dollars") return { error: "invalid_amount_type" };
+  const amount = Number(b.amount);
+  if (!Number.isFinite(amount) || amount <= 0 || !/^\d+(\.\d{1,2})?$/.test(String(b.amount))) return { error: "invalid_amount" };
+  if (amount < 1) return { error: "amount_too_small", min: 1 };
+  if (amount > cfg.maxTradeUsd) return { error: "exceeds_trade_cap", max: cfg.maxTradeUsd };
+  const note = b.note ? String(b.note).replace(/[\u0000-\u001f]/g, " ").slice(0, 280) : "";
+  return { order: { symbol: "BTC", side: "buy", kind: "thorchain", chain, amountType: "dollars", amount, fromAsset: THOR_CHAINS[chain].asset, toAsset: "BTC.BTC", note } };
+}
+const thorSnap = (plan) => plan ? { expectedOutSats: plan.expectedOutSats, limitSats: plan.limitSats, router: plan.router, vault: plan.vault, dest: plan.dest, amount1e8: plan.amount1e8, at: new Date().toISOString() } : null;
+export { thorSnap };
 
 /* ------------------------------ recipient allowlist + transfer protection ------------------------------ */
 // Both live in KV and are enforced here, not only in the UI. Changes need the owner's fresh 2FA (auth.fresh).
@@ -1173,13 +1200,17 @@ async function sendTx(env, chainKey, wallet, req, kind, order) {
   gas = gas * 13n / 10n;
   if (gas > 600000n) throw new Error("gas_too_high");
   const txReq = { ...fees, chainId: ch.id, nonce: Number(nonce), gasLimit: gas, to: req.to, data: req.data, value: BigInt(req.value || 0) };
-  const shape = assertAllowed(chainKey, txReq, wallet);
-  if ((kind === "approve") !== (shape === "approve")) throw new Error("not_allowlisted");
+  if (kind === "thor_deposit") assertThorDeposit(chainKey, txReq, order);      // the one THORChain shape; nothing else
+  else {
+    const shape = assertAllowed(chainKey, txReq, wallet);
+    if ((kind === "approve") !== (shape === "approve")) throw new Error("not_allowlisted");
+  }
   const tx = Transaction.from(txReq);
   const key = signingKey(env);
   tx.signature = key.sign(tx.unsignedHash);
   if (lc(tx.from) !== lc(wallet)) throw new Error("key_address_mismatch");
   const rec = { kind, chain: chainKey, hash: tx.hash, nonce: Number(nonce), gasLimit: gas.toString(), sentAt: new Date().toISOString(), status: "sent", explorer: ch.explorer + tx.hash };
+  if (kind === "thor_deposit") Object.assign(rec, thorLinks(tx.hash));
   // Record the hash before broadcasting, so a retry checks this tx instead of signing a second one.
   order.txs = [...(order.txs || []), rec];
   await saveOrder(env, order);
@@ -1275,6 +1306,84 @@ async function advance(env, cfg, o) {
   return o;
 }
 
+/* ------------------------------ THORChain BTC buys ------------------------------ */
+// Settles a THORChain order: deposit receipt on BSC/ETH, then THORChain's outbound BTC to the locked bc1 address.
+// Never signs or broadcasts anything (safe to call any number of times).
+async function settleThor(env, o, waitMs = 0) {
+  const dep = (o.txs || []).find((x) => x.kind === "thor_deposit");
+  if (!dep) return o;
+  if (dep.status === "sent") {
+    const r = waitMs > 0 ? await waitReceipt(env, o.chain, dep.hash, waitMs) : await rpc(o.chain, "eth_getTransactionReceipt", [dep.hash]).catch(() => null);
+    if (r) {
+      dep.status = BigInt(r.status) === 1n ? "confirmed" : "reverted";
+      dep.blockNumber = Number(BigInt(r.blockNumber)); dep.gasUsed = BigInt(r.gasUsed).toString();
+      if (dep.status === "confirmed") setStatus(o, "swapping", `Deposit confirmed on ${THOR_CHAINS[o.chain].label}. THORChain is swapping to BTC.`);
+      else setStatus(o, "failed", "THORChain deposit transaction reverted (nothing was swapped)");
+    }
+  }
+  if (o.status === "swapping") {
+    const t = await thorTxStatus(dep.hash, o.to);
+    o.thor = { ...(o.thor || {}), stage: t.stage, checkedAt: new Date().toISOString() };
+    if (t.stage === "done") {
+      o.filledQty = t.btcSats ? t.btcSats / 1e8 : o.filledQty;
+      o.txs = [...o.txs.filter((x) => x.kind !== "btc_out"), { kind: "btc_out", chain: "bitcoin", hash: t.btcTxid, status: "confirmed", explorer: MEMPOOL_TX + t.btcTxid, at: new Date().toISOString() }];
+      setStatus(o, "confirmed", `Received ${o.filledQty} BTC in your Bitcoin wallet`);
+    } else if (t.stage === "refunded") setStatus(o, "refunded", t.message);
+    else if (t.message && o.message !== t.message) o.message = t.message;
+  }
+  return o;
+}
+
+async function executeThor(env, cfg, o, list, viaWeb) {
+  const lockKey = "wallet:exec:" + o.id;
+  if ((o.txs || []).some((x) => x.kind === "thor_deposit")) {
+    // Deposit already signed once: never re-plan or re-sign; only settle.
+    await settleThor(env, o); await saveOrder(env, o);
+    return [{ ok: true, idempotent: true, order: o }, 200];
+  }
+  if (o.status !== "awaiting_approval" && o.status !== "approved") return [{ error: "not_executable", status: o.status }, 409];
+  if (viaWeb) {
+    const ap = await approvalStatus("wallet", o);
+    if (!ap.valid) return [{ error: "approval_invalid", reason: ap.reason }, 403];
+  }
+  if (await env.OTP_KV.get(lockKey)) return [{ error: "in_progress" }, 409];
+  await env.OTP_KV.put(lockKey, "1", { expirationTtl: 90 });
+  try {
+    const dest = await btcDestination(env);
+    const pr = await planThor(env, cfg, o, list, { checkVault: true });
+    const ref = (o.thor && o.thor.approvedQuote) || (o.thor && o.thor.createdQuote);
+    const problems = [...pr.problems];
+    if (dest.error || dest.address !== o.to) problems.push({ error: "btc_destination_changed" });
+    if (pr.ok || pr.plan.expectedOutSats) problems.push(...compareToApproved(pr.plan, ref));
+    if (problems.length) {
+      setStatus(o, "rejected", "Pre-check failed: " + [...new Set(problems.map((p) => p.error))].join(", "));
+      await saveOrder(env, o);
+      return [{ error: "precheck_failed", problems, order: o }, 400];
+    }
+    const plan = pr.plan;
+    o.plan = plan; o.usdEstimate = plan.usdEstimate; o.quote = plan.quote; o.gasEstimate = plan.gasEstimate;
+    o.executedAt = new Date().toISOString();
+    markApprovalUsed(o, "execute");
+    setStatus(o, "executing", viaWeb ? "Approved on the website (2FA)" : "Approved in chat");
+    await saveOrder(env, o);
+    const wallet = getAddress(cfg.address);
+    const expiry = Math.min(Math.floor(Date.now() / 1000) + 600, plan.quoteExpiry || Infinity);
+    const data = thorRouterData(plan.vault, BigInt(plan.amountWei), plan.memoWithLimit, BigInt(expiry));
+    const dep = await sendTx(env, o.chain, wallet, { to: getAddress(plan.router), data, value: BigInt(plan.amountWei) }, "thor_deposit", o);
+    setStatus(o, "submitted", "THORChain deposit sent: " + dep.hash);
+    await saveOrder(env, o);
+    await settleThor(env, o, Number(env.WALLET_SWAP_WAIT_MS) || 20000);
+    await saveOrder(env, o);
+    return [{ ok: true, order: o }, 200];
+  } catch (e) {
+    const msg = String((e && e.message) || e).slice(0, 200);
+    const sent = (o.txs || []).some((x) => x.kind === "thor_deposit" && (x.status === "sent" || x.status === "confirmed"));
+    if (!sent) setStatus(o, "failed", msg); else o.message = msg;
+    await saveOrder(env, o);
+    return [{ error: "execute_failed", message: msg, order: o }, 502];
+  } finally { await env.OTP_KV.delete(lockKey); }
+}
+
 /* ------------------------------ routes ------------------------------ */
 export function createWallet({ json, rateLimit }) {
   async function create(env, body, source, ctx, cors) {
@@ -1288,10 +1397,16 @@ export function createWallet({ json, rateLimit }) {
     if (list.filter((o) => o.status === "awaiting_approval").length >= 10) return json({ error: "too_many_pending" }, 429, cors);
     const now = new Date().toISOString();
     const o = { id: newId(), venue: "hot_wallet", source, createdAt: now, updatedAt: now, assetClass: "crypto", orderType: "market", ...v.order, status: "awaiting_approval", history: [{ status: "awaiting_approval", at: now }], txs: [] };
+    if (o.kind === "thorchain") {
+      const dest = await btcDestination(env);                       // server-side only; the client can't pick the BTC address
+      if (dest.error) return json({ error: dest.error }, 409, cors);
+      o.to = dest.address;
+    }
     let pr;
-    try { pr = o.side === "send" ? await planSend(env, cfg, o, list) : await planTrade(env, cfg, o, list); } catch (e) { return json({ error: "quote_unavailable" }, 502, cors); }
+    try { pr = o.kind === "thorchain" ? await planThor(env, cfg, o, list) : o.side === "send" ? await planSend(env, cfg, o, list) : await planTrade(env, cfg, o, list); } catch (e) { return json({ error: "quote_unavailable" }, 502, cors); }
     if (!pr.ok) return json({ error: pr.problems[0].error, problems: pr.problems, quote: pr.plan.quote, gasEstimate: pr.plan.gasEstimate }, 400, cors);
     o.usdEstimate = pr.plan.usdEstimate; o.quote = pr.plan.quote; o.gasEstimate = pr.plan.gasEstimate;
+    if (o.kind === "thorchain") o.thor = { createdQuote: thorSnap(pr.plan), links: null };
     if (o.side === "send") {
       const prot = await loadProtect(env);
       const rolling = round(rollingSendUsd(list) + o.usdEstimate, 2);
@@ -1326,7 +1441,9 @@ export function createWallet({ json, rateLimit }) {
     if (!o) return json({ error: "not_found" }, 404, cors);
     const setup = o.side === "send" && o.chain === "solana" ? await solSendSetup(env, cfg) : setupState(env, cfg);
     if (!setup.ready) return json({ error: "wallet_not_set_up", setup }, 409, cors);
-    const pr = o.side === "send" ? await planSend(env, cfg, o, list) : await planTrade(env, cfg, o, list);
+    const pr = o.kind === "thorchain" ? await planThor(env, cfg, o, list, { checkVault: true }) : o.side === "send" ? await planSend(env, cfg, o, list) : await planTrade(env, cfg, o, list);
+    if (o.kind === "thorchain" && pr.plan && pr.plan.expectedOutSats) pr.problems.push(...compareToApproved(pr.plan, (o.thor && o.thor.approvedQuote) || (o.thor && o.thor.createdQuote)));
+    if (o.kind === "thorchain") pr.ok = pr.problems.length === 0;
     return json({ ok: pr.ok, order: o, problems: pr.problems, quote: pr.plan.quote, gasEstimate: pr.plan.gasEstimate, usdEstimate: pr.plan.usdEstimate, balances: pr.plan.balances, caps: { maxTradeUsd: cfg.maxTradeUsd, maxDailyUsd: cfg.maxDailyUsd, spentTodayUsd: spentToday(list) } }, 200, cors);
   }
 
@@ -1351,6 +1468,11 @@ export function createWallet({ json, rateLimit }) {
     }
     const setup = setupState(env, cfg);
     if (!setup.ready) return json({ error: "wallet_not_set_up", setup }, 409, cors);
+    if (o.kind === "thorchain") {
+      if (o.status === "confirmed" || o.status === "failed" || o.status === "refunded") return json({ ok: o.status === "confirmed", idempotent: true, order: o }, 200, cors);
+      const [res, st] = await executeThor(env, cfg, o, list, viaWeb);
+      return json(res, st, cors);
+    }
     if (o.side === "send" && holdActive(o)) return json({ error: "transfer_hold_active", until: o.hold.until, order: o }, 423, cors);
     if (o.side === "send") return json({ error: "send_execution_not_enabled", hint: "EVM send requests are request-only: this Worker has no EVM transfer signing path.", order: o }, 501, cors);
     if (o.status === "confirmed" || o.status === "failed") return json({ ok: o.status === "confirmed", idempotent: true, order: o }, 200, cors);
@@ -1400,6 +1522,10 @@ export function createWallet({ json, rateLimit }) {
     const o = list.find((x) => x.id === id);
     if (!o) return json({ error: "not_found" }, 404, cors);
     if (o.side === "send" && o.chain === "solana") return json({ ok: true, order: await checkSolSend(env, o) }, 200, cors);
+    if (o.kind === "thorchain") {
+      if (ACTIVE.includes(o.status)) { await settleThor(env, o); await saveOrder(env, o); }
+      return json({ ok: true, order: o }, 200, cors);
+    }
     if (!ACTIVE.includes(o.status) || !cfg.address) return json({ ok: true, order: o }, 200, cors);
     const wallet = getAddress(cfg.address);
     for (const rec of o.txs || []) {
@@ -1732,6 +1858,23 @@ export function createWallet({ json, rateLimit }) {
       const [res, st] = await solSendQuote(env, await loadConfig(env), b, await loadList(env));
       return json(res, st, cors);
     }
+    if ((path === "/wallet/thor-quote" || path === "/bot/wallet/thor-quote") && request.method === "POST") {
+      // Review numbers for a THORChain BTC buy (live THORNode quote, fees, minimum, halts). Creates nothing, signs nothing.
+      if (path.startsWith("/bot/")) { if (!(await auth.bot(request))) return json({ error: "unauthorized" }, 401, cors); }
+      else {
+        const a = await auth.user(request);
+        if (a.response) return a.response;
+        if (!(await rateLimit(env, "wallet-thorq:" + a.payload.sub, 240, 3600))) return json({ error: "rate_limited" }, 429, cors);
+      }
+      let b = {}; try { b = await request.json(); } catch { b = {}; }
+      const cfg = await loadConfig(env);
+      const v = validateThorOrder({ ...b, kind: "thorchain" }, cfg);
+      if (v.error) return json({ ok: false, ...v, problems: [v] }, 200, cors);
+      try {
+        const pr = await planThor(env, cfg, v.order, await loadList(env));
+        return json({ ok: pr.ok, problems: pr.problems, quote: pr.plan.quote, gasEstimate: pr.plan.gasEstimate, usdEstimate: pr.plan.usdEstimate, balances: pr.plan.balances, caps: { maxTradeUsd: cfg.maxTradeUsd, maxDailyUsd: cfg.maxDailyUsd } }, 200, cors);
+      } catch { return json({ ok: false, error: "quote_unavailable", problems: [{ error: "quote_unavailable" }] }, 200, cors); }
+    }
     const m = /^\/(bot\/)?wallet(?:\/(orders|config|precheck|execute)(?:\/([A-Za-z0-9_]{4,64})\/(cancel|status|check))?)?\/?$/.exec(path);
     if (!m) return json({ error: "not_found" }, 404, cors);
     const isBot = !!m[1], sub = m[2] || "", id = m[3], action = m[4];
@@ -1759,7 +1902,7 @@ export function createWallet({ json, rateLimit }) {
     if (sub === "orders" && id && action === "cancel" && request.method === "POST") return setOrderStatus(env, id, { status: "canceled_by_user" }, cors, ["canceled_by_user"]);
     if (sub === "orders" && id && action === "check" && request.method === "POST") {
       const l = await loadList(env); const x = l.find((y) => y.id === id);
-      if (!x || x.side !== "send" || x.chain !== "solana") return json({ error: "not_found" }, 404, cors);
+      if (!x || !((x.side === "send" && x.chain === "solana") || x.kind === "thorchain")) return json({ error: "not_found" }, 404, cors);
       return check(env, id, cors);
     }
     return json({ error: "not_found" }, 404, cors);

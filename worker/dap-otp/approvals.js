@@ -21,7 +21,8 @@
 // Solana sends (chain "solana", SOL / USDAILY) are executable; EVM sends stay request-only (send_execution_not_enabled).
 import { approvalStatus, orderHash, markApprovalUsed, APPROVAL_TTL_MS } from "./approval-core.js";
 import { loadList as loadRh, saveList as saveRh, buyingPowerFromSnap, maxBuyUsd, postSignedWebhook } from "./orders.js";
-import { loadList as loadWal, saveList as saveWal, planTrade, planSend, loadConfig, holdActive } from "./wallet.js";
+import { loadList as loadWal, saveList as saveWal, planTrade, planSend, loadConfig, holdActive, thorSnap } from "./wallet.js";
+import { planThor } from "./thorswap.js";
 
 const VENUES = ["robinhood", "wallet"];
 const OPEN = ["awaiting_approval", "approved"];
@@ -33,7 +34,8 @@ const lists = {
 function summary(venue, o) {
   const base = { venue, id: o.id, source: o.source || null, side: o.side, symbol: o.symbol, amountType: o.amountType, amount: o.amount, note: o.note || "", createdAt: o.createdAt, status: o.status };
   if (venue === "robinhood") return { ...base, assetClass: o.assetClass, orderType: o.orderType || "market", limitPrice: o.limitPrice ?? null, timeInForce: o.timeInForce || null, account: "Robinhood MCP ••6892" };
-  return { ...base, kind: o.kind || null, chain: o.chain, to: o.to || null, usdEstimate: o.usdEstimate ?? null, hold: o.hold || null, account: "Hot wallet" };
+  return { ...base, kind: o.kind || null, chain: o.chain, to: o.to || null, usdEstimate: o.usdEstimate ?? null, hold: o.hold || null, account: "Hot wallet",
+    ...(o.kind === "thorchain" ? { route: "THORChain", fromAsset: o.fromAsset || null, toAsset: "BTC.BTC", expectedBtc: o.quote && o.quote.expectedOut != null ? o.quote.expectedOut : null } : {}) };
 }
 
 export function createApprovals({ json, rateLimit }) {
@@ -58,9 +60,10 @@ export function createApprovals({ json, rateLimit }) {
     if (holdActive(o)) return { error: "transfer_hold_active", until: o.hold.until };
     const cfg = await loadConfig(env), list = await loadWal(env);
     let pr;
-    try { pr = o.side === "send" ? await planSend(env, cfg, o, list) : await planTrade(env, cfg, o, list); } catch { return { error: "quote_unavailable" }; }
+    try { pr = o.kind === "thorchain" ? await planThor(env, cfg, o, list, { checkVault: true }) : o.side === "send" ? await planSend(env, cfg, o, list) : await planTrade(env, cfg, o, list); } catch { return { error: "quote_unavailable" }; }
     if (!pr.ok) return { error: pr.problems[0].error, problems: pr.problems };
-    return {};
+    // THORChain: the quote shown when Bradley approves is what execution is compared against (max 2% worse).
+    return o.kind === "thorchain" ? { thorQuote: thorSnap(pr.plan) } : {};
   }
 
   async function approve(request, env, cors, auth, ctx) {
@@ -79,7 +82,7 @@ export function createApprovals({ json, rateLimit }) {
       if (!o) { failed.push({ venue, id, error: "not_found" }); continue; }
       const pc = await precheck(env, venue, o);
       if (pc.error) { failed.push({ venue, id, ...pc }); continue; }
-      found.push({ venue, id });
+      found.push({ venue, id, thorQuote: pc.thorQuote || null });
     }
     if (!found.length) return json({ error: "nothing_to_approve", failed }, 409, cors);
     // 2) a current owner code is mandatory for every approval (never satisfied by an old session)
@@ -94,6 +97,7 @@ export function createApprovals({ json, rateLimit }) {
       for (const f of mine) {
         const o = l.find((x) => x.id === f.id);
         if (!o) continue;
+        if (f.thorQuote && o.kind === "thorchain") o.thor = { ...(o.thor || {}), approvedQuote: f.thorQuote };
         o.approval = { approvedAt: new Date(now).toISOString(), expiresAt: new Date(now + APPROVAL_TTL_MS).toISOString(), method: "2fa", factor: c.method, hash: await orderHash(venue, o), by: a.payload.sub, usedAt: null };
         approved.push({ venue, id: o.id, hash: o.approval.hash, approvedAt: o.approval.approvedAt, expiresAt: o.approval.expiresAt });
       }

@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=69" />
+  <link rel="stylesheet" href="styles.css?v=70" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -157,6 +157,7 @@
             <div class="coin-btns" role="group" aria-label="Bitcoin wallet actions">
               <button type="button" id="btc-recv" class="cb-btn">Receive</button>
               <button type="button" id="btc-send" class="cb-btn" disabled aria-describedby="btc-send-note">Send</button>
+              <button type="button" id="btc-buy" class="cb-btn coin-buy" hidden>Buy BTC (THORChain)</button>
             </div>
             <p class="muted small coin-note" id="btc-send-note">Bitcoin sends coming after you add your key</p>
             <h4 class="coin-sub">Recent transactions</h4>
@@ -471,6 +472,42 @@
     </div>
   </div>
 
+  <div class="cm-backdrop" id="tb" hidden>
+    <div class="cm-dialog" role="dialog" aria-modal="true" aria-labelledby="tb-title">
+      <div class="cm-head">
+        <div class="sym"><span class="ico" aria-hidden="true">₿</span><div><b id="tb-title">Buy BTC (THORChain)</b><small id="tb-sub">Real BTC, sent to your own wallet</small></div></div>
+        <button type="button" id="tb-close" class="trade-close" aria-label="Close Buy BTC">×</button>
+      </div>
+      <label class="wd-amt" for="tb-from">Pay with</label>
+      <select id="tb-from" class="sw-sel"></select>
+      <label class="wd-amt" for="tb-amount">Amount (USD)</label>
+      <input id="tb-amount" class="sw-in" type="number" inputmode="decimal" min="1" step="0.01" placeholder="25.00" />
+      <p class="muted small" id="tb-bal"></p>
+      <label class="wd-amt">BTC goes to</label>
+      <div class="wallet-recv-row tb-dest"><code id="tb-dest">—</code><span class="muted small" id="tb-dest-label"></span></div>
+      <dl class="sw-quote" id="tb-quote">
+        <div><dt>You get (est.)</dt><dd id="tb-out">—</dd></div>
+        <div><dt>Min received</dt><dd id="tb-min">—</dd></div>
+        <div><dt>Inbound gas (est.)</dt><dd id="tb-gas">—</dd></div>
+        <div><dt>Liquidity fee</dt><dd id="tb-liq">—</dd></div>
+        <div><dt>Outbound fee</dt><dd id="tb-outfee">—</dd></div>
+        <div><dt>Total fees</dt><dd id="tb-fees">—</dd></div>
+        <div><dt>Slippage</dt><dd id="tb-slip">—</dd></div>
+        <div><dt>Est. time</dt><dd id="tb-time">—</dd></div>
+        <div><dt>THORChain minimum</dt><dd id="tb-minin">—</dd></div>
+        <div><dt>Gas reserve kept</dt><dd id="tb-reserve">—</dd></div>
+      </dl>
+      <p class="muted small" id="tb-rate"></p>
+      <p class="muted small" id="tb-caps"></p>
+      <div class="cm-actions"><button type="button" class="buy" id="tb-submit">Request BTC buy</button></div>
+      <p class="small wd-msg" id="tb-msg" role="status" hidden></p>
+      <div class="cm-pos" id="tb-orders-box" hidden>
+        <h4>BTC buy requests</h4>
+        <ul class="orders" id="tb-orders"></ul>
+      </div>
+    </div>
+  </div>
+
   <div class="cm-backdrop" id="cc" hidden>
     <div class="cm-dialog" role="dialog" aria-modal="true" aria-labelledby="cc-title">
       <div class="cm-head">
@@ -678,6 +715,6 @@
   </div>
   <div class="toast" id="toast" role="status" hidden></div>
   <script src="qrcode-generator.js?v=55"></script>
-  <script type="module" src="dashboard.js?v=70"></script>
+  <script type="module" src="dashboard.js?v=71"></script>
 </body>
 </html>
