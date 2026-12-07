@@ -941,3 +941,32 @@ body.cm-lock{overflow:hidden}
 .coin-addr-row .btn-ghost{font-size:.75rem;padding:3px 7px}
 .coin-addr-memo-note{margin:3px 0 0;font-size:.75rem;color:var(--muted, #9aa3af);line-height:1.35}
 #rv-pick-box{margin:0 0 10px}
+
+/* Compact Bitcoin / XRP view-only cards (Bradley, 2026-12-07): same elements and functions, smaller. */
+.coin-card{padding:10px 12px}
+.coin-card .chart-head{margin-bottom:4px}
+.coin-card .chart-head h3{font-size:.95rem}
+.coin-card .chart-head .btn-ghost{padding:3px 9px;font-size:.75rem}
+.coin-card .muted{margin:0 0 4px}
+.coin-card .coin-amt{margin:0 0 2px;gap:4px 8px}
+.coin-card .coin-amt b{font-size:1.2rem}
+.coin-card .coin-amt span{font-size:.85rem}
+.coin-card .coin-addr{margin:2px 0 6px}
+.coin-card .wallet-recv-row{gap:6px}
+.coin-card .wallet-recv-row button{padding:3px 9px;font-size:.75rem}
+.coin-card .coin-addr .muted{font-size:.7rem;line-height:1.3}
+.coin-card .coin-btns{gap:6px;margin:6px 0 3px}
+.coin-card .coin-btns .cb-btn{padding:6px 10px;font-size:.82rem;min-height:36px}
+@media (min-width:641px){
+  .coin-card .coin-btns{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .coin-card .coin-btns .coin-buy{grid-column:auto}
+}
+.coin-card .coin-note{margin:0 0 4px;font-size:.7rem;line-height:1.3}
+.coin-card .coin-sub{margin:6px 0 2px;font-size:.78rem}
+.coin-card #btc-status,.coin-card #xrp-status{margin:4px 0 0;font-size:.7rem}
+.coin-card .coin-memo-warn{margin:0 0 6px;padding:6px 8px}
+.coin-card .coin-memo-warn p{margin:0 0 4px;font-size:.72rem;line-height:1.3}
+.coin-card .coin-addr-list{margin:4px 0 6px;gap:4px}
+.coin-card .coin-addr-item{padding-top:4px}
+.coin-card .coin-bal-note{margin:2px 0 4px;font-size:.82rem}
+.coin-card .coin-bal-src{margin:0 0 4px;font-size:.72rem}
