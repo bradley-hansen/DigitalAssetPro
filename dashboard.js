@@ -1733,6 +1733,7 @@ function renderWalletBalance(v) {
   const empty = $("watchlist-empty"); if (empty) empty.hidden = true;
   if (walletListTab === "watchlist") {
     renderWalletWatchlist(list, v);
+    queueTopRowSync();
     const staleW = v.stale || (v.natives || []).some((n) => n.stale || n.priceStale) || (v.tokens || []).some((n) => n.stale || n.priceStale);
     const noteW = staleW ? " · last good balances" : (v.errors && v.errors.length ? " · some networks didn't answer" : "");
     $("balance-updated").textContent = v.asOf ? formatEt(v.asOf) + noteW : (noteW ? noteW.slice(3) : "");
@@ -1766,6 +1767,7 @@ function renderWalletBalance(v) {
   const stale = v.stale || (v.natives || []).some((n) => n.stale || n.priceStale) || (v.tokens || []).some((n) => n.stale || n.priceStale);
   const note = stale ? " · last good balances" : (v.errors && v.errors.length ? " · some networks didn't answer" : "");
   $("balance-updated").textContent = v.asOf ? formatEt(v.asOf) + note : (note ? note.slice(3) : "");
+  queueTopRowSync();
 }
 
 function walletAsset(sym) { return walletView ? walletAssets(walletView).find((a) => a.symbol === sym) : null; }
@@ -4224,6 +4226,28 @@ function initReceive() {
   });
 }
 
+// Desktop two-column: both cards share one height (CSS keeps the left card in the grid, height:0 so only the right card sets the row height). The row is at least
+// tall enough for ~4 list rows below the fixed header part of My Balance.
+function syncTopRowMin() {
+  const row = document.querySelector(".top-row"), bal = row && row.querySelector(":scope > .balance"), list = $("holdings");
+  if (!row || !bal) return;
+  if (!window.matchMedia("(min-width:1024px)").matches || !list || list.hidden || !list.children.length) { row.style.removeProperty("--tr-min"); return; }
+  const items = [...list.children].slice(0, 4);
+  const listTop = list.getBoundingClientRect().top - bal.getBoundingClientRect().top;
+  const rowsH = items.reduce((t, li) => t + li.getBoundingClientRect().height, 0) / items.length * 4 + 8;
+  const foot = bal.getBoundingClientRect().bottom - list.getBoundingClientRect().bottom;
+  const need = Math.ceil(listTop + rowsH + Math.max(0, foot) + 4);
+  row.style.setProperty("--tr-min", Math.max(need, 0) + "px");
+}
+let topRowSyncQueued = false;
+function queueTopRowSync() {
+  if (topRowSyncQueued) return;
+  topRowSyncQueued = true;
+  requestAnimationFrame(() => { topRowSyncQueued = false; syncTopRowMin(); });
+}
+
+window.addEventListener("resize", queueTopRowSync);
+if (window.ResizeObserver) { const tr = document.querySelector(".top-row > .pm"); if (tr) new ResizeObserver(queueTopRowSync).observe(tr); }
 function initWallet() {
   const tabs = $("acct-tabs");
   if (!tabs) return;

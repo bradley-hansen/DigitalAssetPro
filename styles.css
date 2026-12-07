@@ -970,3 +970,14 @@ body.cm-lock{overflow:hidden}
 .coin-card .coin-addr-item{padding-top:4px}
 .coin-card .coin-bal-note{margin:2px 0 4px;font-size:.82rem}
 .coin-card .coin-bal-src{margin:0 0 4px;font-size:.72rem}
+
+/* Desktop two-column: My Balance (left) and the right-hand card are the same height; only the holdings/watchlist list scrolls
+   (Bradley, 2026-12-07). Phone/stacked layout (<1024px) is unchanged. --tr-min is set by JS = height needed for ~4 list rows. */
+@media (min-width:1024px){
+  .top-row{position:relative;min-height:var(--tr-min,0px)}
+  .top-row > .balance{display:flex;flex-direction:column;height:0;min-height:100%;overflow:hidden}
+  .top-row > .balance > #holdings{flex:1 1 auto;min-height:0;overflow-y:auto;scrollbar-width:thin;scrollbar-color:rgba(56,189,248,.5) transparent}
+  .top-row > .balance > #holdings::-webkit-scrollbar{width:6px}
+  .top-row > .balance > #holdings::-webkit-scrollbar-thumb{background:rgba(56,189,248,.45);border-radius:999px}
+  .top-row > .balance > #holdings::-webkit-scrollbar-track{background:transparent}
+}
