@@ -3160,13 +3160,10 @@ function renderCashCard() {
   const reconnect = !!v.needsReconnect;
   $("cash-reconnect").hidden = !reconnect;
   $("cash-total").textContent = v.totalAvailable != null ? money(v.totalAvailable) : "—";
-  const ul = $("cash-accts"); ul.replaceChildren();
-  for (const a of v.accounts || []) {
-    const li = el("li", null);
-    li.append(el("span", null, `${a.subtype === "savings" ? "Savings" : "Checking"}${a.mask ? " ••" + a.mask : ""}`), el("b", null, a.available != null ? money(a.available) : "unavailable"));
-    ul.append(li);
-  }
-  $("cash-updated").textContent = reconnect ? "TD Bank needs you to sign in again." : v.asOf ? formatEt(v.asOf) : "Tap Refresh to read your balances.";
+  const when = reconnect ? "TD Bank needs you to sign in again." : v.asOf ? formatEt(v.asOf) : "Tap Refresh to read your balances.";
+  $("cash-updated").textContent = when;
+  $("cash-refresh").title = when;
+  $("cash-refresh").setAttribute("aria-label", "Refresh. " + when);
   $("cash-refresh").disabled = cashBusy || reconnect;
 }
 async function loadCash() {

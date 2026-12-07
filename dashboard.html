@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=62" />
+  <link rel="stylesheet" href="styles.css?v=64" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -92,9 +92,10 @@
                 </div>
                 <div id="cash-on" hidden>
                   <div class="cash-total"><b id="cash-total">—</b><small class="muted"> available</small></div>
-                  <ul class="cash-accts" id="cash-accts"></ul>
-                  <p class="muted small" id="cash-updated"></p>
-                  <div class="cash-actions"><button type="button" id="cash-reconnect" class="cash-mini" hidden>Reconnect TD Bank</button><button type="button" id="cash-disconnect" class="cash-mini">Disconnect</button></div>
+                  <div class="cash-foot">
+                    <p class="muted small" id="cash-updated"></p>
+                    <div class="cash-actions"><button type="button" id="cash-reconnect" class="cash-mini" hidden>Reconnect TD Bank</button><button type="button" id="cash-disconnect" class="cash-mini">Disconnect</button></div>
+                  </div>
                 </div>
                 <p class="small cash-err" id="cash-err" role="alert" hidden></p>
               </section>
@@ -624,6 +625,6 @@
   </div>
   <div class="toast" id="toast" role="status" hidden></div>
   <script src="qrcode-generator.js?v=55"></script>
-  <script type="module" src="dashboard.js?v=63"></script>
+  <script type="module" src="dashboard.js?v=64"></script>
 </body>
 </html>
