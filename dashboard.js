@@ -1254,7 +1254,7 @@ function mergeWalletView(prev, next) {
 }
 
 async function loadWallet() {
-  if (acctMode === "wallet") loadBtc();
+  if (acctMode === "wallet") { loadBtc(); loadXrp(); }
   const seq = ++walletSeq;
   const had = !!(walletView && walletView.address);
   if (acctMode === "wallet" && had) {
@@ -2929,10 +2929,11 @@ async function loadTxHistory(prefix, symbol) {
 }
 
 
-/* ------------------------------ Bitcoin (view only) and XRP (placeholder) cards ------------------------------ */
-// Bitcoin: public address only. The Worker reads balance and transactions from public explorers. No key, no signing, no send.
-// XRP: a placeholder. It has no address, makes no lookups and is not connected to any XRP account.
+/* ------------------------------ Bitcoin and XRP view-only cards ------------------------------ */
+// Public addresses only. The Worker reads balance and transactions from public explorers. No key, no signing, no send.
+// XRP is never connected to an account until the owner pastes a classic r-address (it may be a Coinbase deposit address).
 let btcView = null, btcSeq = 0, btcLoaded = false;
+let xrpView = null, xrpSeq = 0, xrpLoaded = false;
 function btcFmt(n) {
   const x = Number(n);
   if (!Number.isFinite(x)) return "—";
@@ -3007,6 +3008,76 @@ async function loadBtc() {
   }
   renderBtcCard();
 }
+function xrpFmt(n) {
+  const x = Number(n);
+  if (!Number.isFinite(x)) return "—";
+  const t = x.toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
+  return t === "" ? "0" : t;
+}
+function renderXrpCard() {
+  const card = $("xrp-card");
+  if (!card) return;
+  const v = xrpView;
+  const configured = !!(v && v.configured && v.address);
+  $("xrp-empty").hidden = !(xrpLoaded && !configured);
+  $("xrp-body").hidden = !configured;
+  if (!xrpLoaded && !configured) { $("xrp-empty").hidden = true; }
+  if (!configured) return;
+  const qty = v.balance && (v.balance.xrp != null ? v.balance.xrp : v.balance.btc);
+  $("xrp-bal").textContent = v.balance && qty != null ? `${xrpFmt(qty)} XRP` : "— XRP";
+  $("xrp-usd").textContent = v.valueUsd != null ? money(v.valueUsd) : (v.balance && qty === 0 ? "$0.00" : "");
+  const code = $("xrp-addr");
+  code.textContent = shortAddr(v.address); code.title = v.address; code.dataset.full = v.address;
+  const txs = Array.isArray(v.txs) ? v.txs : [];
+  const list = $("xrp-tx-list"), empty = $("xrp-tx-empty");
+  if (!txs.length) {
+    list.hidden = true; list.replaceChildren();
+    empty.hidden = false;
+    empty.textContent = (v.errors || []).includes("transactions") ? "Couldn't load transactions. Try again in a moment." : "No transactions yet.";
+  } else {
+    list.replaceChildren(...txs.map(xrpTxRow));
+    list.hidden = false; empty.hidden = true;
+  }
+  const bits = [];
+  if (v.priceUsd) bits.push(`XRP ${money(v.priceUsd)}`);
+  if (v.asOf) bits.push(formatEt(v.asOf));
+  if (v.errors && v.errors.length) bits.push(v.stale ? "last good data" : "some data didn't load");
+  $("xrp-status").textContent = bits.join(" · ");
+}
+function xrpTxRow(t) {
+  const li = document.createElement("li");
+  const left = document.createElement("div");
+  const type = t.direction === "in" ? "Received" : t.direction === "out" ? "Sent" : "Moved within wallet";
+  left.append(el("div", "tx-type", type), el("div", "tx-when", t.at ? formatEtDateTime(t.at) : "Waiting for confirmation"));
+  const right = document.createElement("div");
+  const sign = t.direction === "in" ? "+" : t.direction === "out" ? "−" : "";
+  right.append(el("div", "tx-amt", `${sign}${xrpFmt(t.xrp)} XRP`));
+  li.append(left, right);
+  const foot = el("div", "tx-foot");
+  foot.append(el("span", "tx-status", t.confirmed ? "Confirmed" : "Pending"));
+  if (t.explorerUrl) {
+    const a = document.createElement("a");
+    a.href = t.explorerUrl; a.target = "_blank"; a.rel = "noopener noreferrer"; a.textContent = "xrpscan ↗";
+    foot.append(a);
+  }
+  li.append(foot);
+  return li;
+}
+async function loadXrp() {
+  const seq = ++xrpSeq;
+  try {
+    const r = await fetch(API + "/wallet/xrp?t=" + Date.now(), { headers: await authHeaders(), cache: "no-store" });
+    const d = await r.json().catch(() => ({}));
+    if (seq !== xrpSeq) return;
+    if (!r.ok) throw new Error(d.error || String(r.status));
+    xrpView = d; xrpLoaded = true;
+  } catch {
+    if (seq !== xrpSeq) return;
+    if (!xrpView) { xrpLoaded = true; xrpView = { configured: false }; const e = $("xrp-empty"); if (e) { const p = e.querySelector("p"); if (p) p.textContent = "Couldn't load the XRP card. Tap Refresh to try again."; } }
+    else { xrpView = { ...xrpView, errors: ["balance"], stale: true }; }
+  }
+  renderXrpCard();
+}
 function initCoinCards() {
   const r = $("btc-refresh"); if (r) r.addEventListener("click", () => { r.disabled = true; loadBtc().finally(() => { r.disabled = false; }); });
   const recv = $("btc-recv"); if (recv) recv.addEventListener("click", () => { if (btcView && btcView.address) openReceive({ sym: "BTC", chain: "btc", nets: ["btc"] }); });
@@ -3016,12 +3087,14 @@ function initCoinCards() {
     copy.textContent = ok ? "Copied" : "Copy failed";
     setTimeout(() => { copy.textContent = "Copy"; }, 1500);
   });
-  const xrp = $("xrp-card");
-  if (xrp) {
-    const soon = () => { const m = $("xrp-soon"); if (m) m.hidden = false; };
-    xrp.addEventListener("click", soon);
-    xrp.addEventListener("keydown", (e) => { if ((e.key === "Enter" || e.key === " ") && e.target === xrp) { e.preventDefault(); soon(); } });
-  }
+  const xr = $("xrp-refresh"); if (xr) xr.addEventListener("click", () => { xr.disabled = true; loadXrp().finally(() => { xr.disabled = false; }); });
+  const xrecv = $("xrp-recv"); if (xrecv) xrecv.addEventListener("click", () => { if (xrpView && xrpView.address) openReceive({ sym: "XRP", chain: "xrp", nets: ["xrp"] }); });
+  const xcopy = $("xrp-copy"); if (xcopy) xcopy.addEventListener("click", async () => {
+    const addr = xrpView && xrpView.address; if (!addr) return;
+    const ok = await copyText(addr);
+    xcopy.textContent = ok ? "Copied" : "Copy failed";
+    setTimeout(() => { xcopy.textContent = "Copy"; }, 1500);
+  });
   syncCoinCards();
 }
 
@@ -3033,12 +3106,14 @@ const RECV_NET = {
   base: { name: "Base", warn: "Send only Base assets here. Don't send Ethereum, BNB Smart Chain, Solana, or Bitcoin to this QR." },
   solana: { name: "Solana", warn: "Send only Solana assets here. Don't send ETH, BNB, or Bitcoin to this QR." },
   btc: { name: "Bitcoin", warn: "Send only Bitcoin (BTC) here. Don't send Ethereum, BNB, Solana, or any other coin to this QR." },
+  xrp: { name: "XRP", warn: "Send only XRP here, and only to a classic address that does not need a destination tag. Don't send Bitcoin, ETH, BNB, or Solana to this QR." },
   evm: { name: "BNB Smart Chain, Ethereum, and Base", warn: "This same address works on BNB Smart Chain, Ethereum, and Base. Send only those EVM assets here. Don't send Solana, TON, or Bitcoin." },
 };
 const rv = { open: false, opener: null, nets: [], chain: null, sym: null };
 function recvAddress(chain) {
   const v = walletView || {};
   if (chain === "btc") return (btcView && btcView.address) || "";
+  if (chain === "xrp") return (xrpView && xrpView.address) || "";
   if (chain === "solana") return v.solAddress || "";
   return v.address || "";
 }

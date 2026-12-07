@@ -4,9 +4,10 @@ import { watchUser, signOutUser } from "./auth.js?v=56";
 import { requireSecondFactor, mfaHeaders, mfaMessage, API } from "./twofa.js?v=56";
 import {
   buildTaxReport, csvFromReport, printSummaryHtml, parseCoinTrackerCsv,
-  turboTaxCsvFromReport, RH_NOTE, TT_FORM_SUBTITLE, NOT_TAX_ADVICE, METHODS, DEFAULT_METHOD, canonMethod,
+  turboTaxCsvFromReport, turboTaxCsvFromViewOnly, viewOnlyCard, moneyText,
+  RH_NOTE, WATCH_NOTE, VIEW_ONLY_MARK, TT_FORM_SUBTITLE, NOT_TAX_ADVICE, METHODS, DEFAULT_METHOD, canonMethod,
   formsYear,
-} from "./taxes-lib.js?v=59";
+} from "./taxes-lib.js?v=60";
 
 const $ = (id) => document.getElementById(id);
 const LS_SETTINGS = "dap.taxSettings";
@@ -15,8 +16,9 @@ const LS_IMPORTS = "dap.taxImports";
 let user = null;
 let started = false;
 let orders = [];
-let btcTxs = [];
 let imports = [];
+let viewWallets = [];
+let viewCards = [];
 let method = DEFAULT_METHOD;
 let paperless = false;
 let period = "ytd";
@@ -56,6 +58,8 @@ watchUser(async (u) => {
   $("app").hidden = false;
   $("user-email").textContent = u.email || "";
   $("tax-rh-note").textContent = RH_NOTE;
+  if ($("tax-watch-note")) $("tax-watch-note").textContent = WATCH_NOTE;
+  if ($("tax-viewonly-mark")) $("tax-viewonly-mark").textContent = VIEW_ONLY_MARK;
   $("tax-advice").textContent = NOT_TAX_ADVICE;
   $("tax-form-disclaimer").textContent = TT_FORM_SUBTITLE;
   const local = readLocal(LS_SETTINGS, {});
@@ -68,7 +72,7 @@ watchUser(async (u) => {
   updatePaperlessHint();
   fillYearSwitcher();
   updateFormsTitle();
-  await Promise.all([loadOrders(), loadBtcActivity(), loadRemoteSettings(), loadRemoteImports()]);
+  await Promise.all([loadOrders(), loadViewOnly(), loadRemoteSettings(), loadRemoteImports()]);
   render();
 });
 
@@ -201,16 +205,37 @@ async function loadOrders() {
   }
 }
 
-// Bitcoin wallet activity (view-only address, public blockchain). Nothing to load until an address is saved.
-async function loadBtcActivity() {
-  try {
-    const r = await api("/wallet/btc/activity?t=" + Date.now());
-    if (!r.ok) { show("tax-error", "Couldn't load Bitcoin wallet activity, so it isn't included yet. Reload the page to try again."); return; }
-    btcTxs = Array.isArray(r.data.txs) ? r.data.txs : [];
-    if (r.data.configured && r.data.errors && r.data.errors.includes("transactions")) show("tax-error", "Some Bitcoin wallet activity didn't load, so it may be missing. Reload the page to try again.");
-  } catch (_) {
-    show("tax-error", "Couldn't load Bitcoin wallet activity, so it isn't included yet. Reload the page to try again.");
-  }
+// View-only addresses (Bitcoin, XRP, future watch-only). Shown on this page but never added to totals or the main TurboTax CSV.
+function shortAddr(a) { const s = String(a || ""); return s.length > 14 ? s.slice(0, 6) + "…" + s.slice(-4) : s; }
+async function copyText(t) {
+  try { await navigator.clipboard.writeText(t); return true; } catch { return false; }
+}
+async function loadViewOnly() {
+  viewWallets = [];
+  const loadOne = async (chain, path, actPath, symbol, qtyKey) => {
+    try {
+      const [v, act] = await Promise.all([api(path + "?t=" + Date.now()), api(actPath + "?t=" + Date.now())]);
+      if (!v.ok) { show("tax-error", "Couldn't load the " + symbol + " view-only address. Reload the page to try again."); return; }
+      if (!(v.data && v.data.configured && v.data.address)) return;
+      if (act.ok && act.data && act.data.errors && act.data.errors.includes("transactions")) show("tax-error", "Some " + symbol + " view-only activity didn't load, so that list may be incomplete. Reload the page to try again.");
+      viewWallets.push({
+        chain, symbol, address: v.data.address,
+        heldAt: (act.ok && act.data && act.data.heldAt) || v.data.heldAt || "",
+        balance: v.data.balance || null,
+        valueUsd: v.data.valueUsd != null ? v.data.valueUsd : null,
+        priceUsd: v.data.priceUsd != null ? v.data.priceUsd : null,
+        asOf: v.data.asOf || null,
+        txs: act.ok && Array.isArray(act.data.txs) ? act.data.txs : [],
+        qtyKey,
+      });
+    } catch (_) {
+      show("tax-error", "Couldn't load the " + symbol + " view-only address. Reload the page to try again.");
+    }
+  };
+  await Promise.all([
+    loadOne("bitcoin", "/wallet/btc", "/wallet/btc/activity", "BTC", "btc"),
+    loadOne("xrp", "/wallet/xrp", "/wallet/xrp/activity", "XRP", "xrp"),
+  ]);
 }
 
 async function loadRemoteSettings() {
@@ -293,8 +318,8 @@ function valueClass(text, usd) {
 
 function render() {
   const now = new Date();
-  report = buildTaxReport({ orders, btcTxs, imports, method, period, now });
-  formsReport = buildTaxReport({ orders, btcTxs, imports, method, period: "ytd", now });
+  report = buildTaxReport({ orders, imports, method, period, now });
+  formsReport = buildTaxReport({ orders, imports, method, period: "ytd", now });
   $("tax-method-line").textContent = "Cost basis method in use: " + report.methodLabel + ".";
   const g = report.gain, inc = report.income;
   $("tax-gain-total").textContent = g.totalText;
@@ -340,5 +365,80 @@ function render() {
   const nImp = imports.length;
   $("tax-import-clear").hidden = nImp === 0;
   $("tax-import-status").textContent = nImp ? (nImp + " CoinTracker transaction(s) are included and labeled as imported.") : "You can import a CoinTracker CSV (Date, Received Quantity, Received Currency, Sent Quantity, Sent Currency, Fee Amount, Fee Currency, Tag). It's parsed here and kept for review.";
+  renderViewOnly(now);
+}
+
+function balText(card) {
+  if (!card || !card.balance) return "Balance: —";
+  const qty = card.symbol === "XRP" ? card.balance.xrp : card.balance.btc;
+  const q = qty != null ? String(qty) : "—";
+  const usd = card.valueUsd != null ? " (" + moneyText(card.valueUsd) + ")" : "";
+  return "Balance: " + q + " " + card.symbol + usd;
+}
+
+function renderViewOnly(now) {
+  const list = $("tax-viewonly-list"), empty = $("tax-viewonly-empty");
+  if (!list || !empty) return;
+  viewCards = viewWallets.map((w) => viewOnlyCard(w, { period, now }));
+  if (!viewCards.length) {
+    empty.hidden = false;
+    list.hidden = true;
+    list.replaceChildren();
+    return;
+  }
+  empty.hidden = true;
+  list.hidden = false;
+  list.replaceChildren();
+  viewCards.forEach((card, idx) => {
+    const box = document.createElement("div");
+    box.className = "tax-vo-card";
+    const head = document.createElement("div");
+    head.className = "tax-vo-head";
+    const h = document.createElement("h3"); h.textContent = card.chainLabel;
+    const badge = document.createElement("span"); badge.className = "tax-vo-chain"; badge.textContent = card.chainLabel;
+    const addr = document.createElement("div"); addr.className = "tax-vo-addr";
+    const code = document.createElement("code"); code.textContent = shortAddr(card.address); code.title = card.address;
+    const copy = document.createElement("button"); copy.type = "button"; copy.textContent = "Copy";
+    copy.addEventListener("click", async () => {
+      const ok = await copyText(card.address);
+      copy.textContent = ok ? "Copied" : "Copy failed";
+      setTimeout(() => { copy.textContent = "Copy"; }, 1500);
+    });
+    addr.append(code, copy);
+    head.append(h, badge, addr);
+    const held = document.createElement("p"); held.className = "tax-vo-meta"; held.textContent = "Held at: " + card.heldAtLabel;
+    const bal = document.createElement("p"); bal.className = "tax-vo-meta"; bal.textContent = balText(card);
+    const mark = document.createElement("p"); mark.className = "tax-vo-mark"; mark.textContent = VIEW_ONLY_MARK;
+    box.append(head, held, bal, mark);
+    const wrap = document.createElement("div"); wrap.className = "tax-scroll";
+    if (!card.rows.length) {
+      const p = document.createElement("p"); p.className = "sub"; p.textContent = "No activity in this period.";
+      box.append(p);
+    } else {
+      const table = document.createElement("table"); table.className = "tax-table";
+      table.innerHTML = "<thead><tr><th>Date (ET)</th><th>Type</th><th>Amount</th><th>Proceeds or income</th><th>Cost basis</th><th>Gain or income</th></tr></thead>";
+      const tb = document.createElement("tbody");
+      for (const r of card.rows) {
+        const tr = document.createElement("tr");
+        [r.dateEt, r.typeLabel, r.amountText, r.proceedsText, r.costBasisText, r.gainText].forEach((text) => {
+          const td = document.createElement("td"); td.textContent = text; tr.appendChild(td);
+        });
+        tb.appendChild(tr);
+      }
+      table.appendChild(tb);
+      wrap.appendChild(table);
+      box.appendChild(wrap);
+    }
+    const actions = document.createElement("div"); actions.className = "tax-vo-actions";
+    const btn = document.createElement("button"); btn.type = "button"; btn.className = "btn-ghost"; btn.textContent = "Download view-only CSV";
+    btn.addEventListener("click", () => {
+      const csv = turboTaxCsvFromViewOnly([card]);
+      const year = (formsReport || report || {}).year || new Date().getFullYear();
+      saveCsv(csv, "digitalassetpro-viewonly-" + (card.symbol || "watch").toLowerCase() + "-" + year + ".csv");
+    });
+    actions.appendChild(btn);
+    box.appendChild(actions);
+    list.appendChild(box);
+  });
 }
 

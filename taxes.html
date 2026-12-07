@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=59" />
+  <link rel="stylesheet" href="styles.css?v=60" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -37,6 +37,7 @@
       <div id="tax-error" class="alert error" role="alert" hidden></div>
       <div id="tax-info" class="alert info" role="status" hidden></div>
       <div class="alert info" id="tax-rh-note" role="note"></div>
+      <div class="alert info" id="tax-watch-note" role="note"></div>
 
       <section class="card sec-card" id="tax-forms">
         <h2 id="tax-forms-title">Forms for 2026</h2>
@@ -111,6 +112,16 @@
         </div>
       </section>
 
+
+      <section class="card sec-card" id="tax-viewonly">
+        <div class="tax-toolbar">
+          <h2>View-only addresses (third party)</h2>
+        </div>
+        <p class="muted-s" id="tax-viewonly-mark"></p>
+        <p class="sub" id="tax-viewonly-empty">No view-only addresses yet. <a href="security.html">Add one on Security</a>.</p>
+        <div id="tax-viewonly-list" hidden></div>
+      </section>
+
       <section class="card sec-card" id="tax-settings">
         <h2>Settings</h2>
         <div class="tax-setting">
@@ -136,6 +147,6 @@
     </main>
   </div>
 
-  <script type="module" src="taxes.js?v=59"></script>
+  <script type="module" src="taxes.js?v=60"></script>
 </body>
 </html>

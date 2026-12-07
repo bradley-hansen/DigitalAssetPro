@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=59" />
+  <link rel="stylesheet" href="styles.css?v=60" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -135,16 +135,34 @@
           </div>
         </section>
 
-        <section class="card coin-card" id="xrp-card" aria-label="XRP wallet, coming soon" hidden>
+        <section class="card coin-card" id="xrp-card" aria-label="XRP wallet" hidden>
           <div class="chart-head">
-            <h3>XRP <span class="range">Wallet · coming soon</span></h3>
+            <h3>XRP <span class="range">Wallet · view only</span></h3>
+            <button id="xrp-refresh" class="btn-ghost" type="button">Refresh</button>
           </div>
-          <p class="muted">An XRP wallet isn't set up yet.</p>
-          <div class="coin-btns" role="group" aria-label="XRP wallet actions">
-            <button type="button" class="cb-btn" data-xrp-soon>Receive</button>
-            <button type="button" class="cb-btn" data-xrp-soon>Send</button>
+          <div id="xrp-empty" class="coin-empty">
+            <p class="muted">Add your XRP address to see your balance and activity here. Only the public address is saved, never a key.</p>
+            <a class="cb-btn coin-add" id="xrp-add" href="security.html#xrp">Add your XRP address</a>
           </div>
-          <p class="small coin-note" id="xrp-soon" role="status" aria-live="polite" hidden>Coming soon</p>
+          <div id="xrp-body" hidden>
+            <div class="coin-amt"><b id="xrp-bal">—</b><span id="xrp-usd" class="muted"></span></div>
+            <div class="wallet-recv coin-addr">
+              <div class="wallet-recv-row">
+                <code id="xrp-addr"></code>
+                <button type="button" id="xrp-copy">Copy</button>
+              </div>
+              <p class="muted small" id="xrp-note">XRP only. Use a classic address that does not need a destination tag. Don't send Bitcoin, ETH, BNB, or Solana to this address.</p>
+            </div>
+            <div class="coin-btns" role="group" aria-label="XRP wallet actions">
+              <button type="button" id="xrp-recv" class="cb-btn">Receive</button>
+              <button type="button" id="xrp-send" class="cb-btn" disabled aria-describedby="xrp-send-note">Send</button>
+            </div>
+            <p class="muted small coin-note" id="xrp-send-note">XRP sends coming after you add your key</p>
+            <h4 class="coin-sub">Recent transactions</h4>
+            <p class="muted small" id="xrp-tx-empty">Loading…</p>
+            <ul class="tx-list" id="xrp-tx-list" hidden></ul>
+            <p class="muted small" id="xrp-status"></p>
+          </div>
         </section>
 
         <section class="card" id="chart-card" aria-label="Balance growth">
@@ -568,6 +586,6 @@
   </div>
   <div class="toast" id="toast" role="status" hidden></div>
   <script src="qrcode-generator.js?v=55"></script>
-  <script type="module" src="dashboard.js?v=59"></script>
+  <script type="module" src="dashboard.js?v=60"></script>
 </body>
 </html>

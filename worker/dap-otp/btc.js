@@ -14,6 +14,13 @@ const VIEW_TXS = 10;
 const MAX_ACTIVITY_PAGES = 12;           // 25 confirmed txs per page
 const MAX_ACTIVITY_TXS = 300;
 
+export function cleanHeldAt(raw) {
+  if (raw == null) return null;
+  return String(raw).replace(/[\u0000-\u001f<>]/g, " ").replace(/\s+/g, " ").trim().slice(0, 40);
+}
+export function heldAtLabel(s) { return (s && String(s).trim()) ? String(s).trim() : "Not set"; }
+
+
 /* ------------------------------ address validation (BIP173 bech32 / BIP350 bech32m) ------------------------------ */
 const CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 const GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
@@ -148,7 +155,8 @@ async function loadConfig(env) {
   try {
     const c = JSON.parse((await env.OTP_KV.get(CFG_KEY)) || "null") || {};
     const address = normalizeBtcAddress(c.address);
-    return { address: address || null, updatedAt: c.updatedAt || null };
+    const heldAt = cleanHeldAt(c.heldAt) || "";
+    return { address: address || null, heldAt, updatedAt: c.updatedAt || null };
   } catch { return { address: null, updatedAt: null }; }
 }
 
@@ -233,42 +241,52 @@ export function createBtcRoutes({ json, rateLimit }) {
 
     if (path === "/wallet/btc" && request.method === "GET") {
       const cfg = await loadConfig(env);
-      if (!cfg.address) return json({ configured: false, address: null, txs: [], errors: [] }, 200, corsNs);
-      if (url.searchParams.get("config") === "1") return json({ configured: true, address: cfg.address, updatedAt: cfg.updatedAt }, 200, corsNs);   // Security page: no explorer calls
-      return json(await readView(env, cfg.address), 200, corsNs);
+      if (!cfg.address) return json({ configured: false, address: null, heldAt: "", heldAtLabel: "Not set", txs: [], errors: [] }, 200, corsNs);
+      if (url.searchParams.get("config") === "1") return json({ configured: true, address: cfg.address, heldAt: cfg.heldAt || "", heldAtLabel: heldAtLabel(cfg.heldAt), updatedAt: cfg.updatedAt }, 200, corsNs);
+      const view = await readView(env, cfg.address);
+      return json({ ...view, heldAt: cfg.heldAt || "", heldAtLabel: heldAtLabel(cfg.heldAt) }, 200, corsNs);
     }
 
     if (path === "/wallet/btc/activity" && request.method === "GET") {
       const cfg = await loadConfig(env);
-      if (!cfg.address) return json({ configured: false, txs: [], errors: [] }, 200, corsNs);
-      return json(await readActivity(env, cfg.address), 200, corsNs);
+      if (!cfg.address) return json({ configured: false, txs: [], heldAt: "", heldAtLabel: "Not set", errors: [] }, 200, corsNs);
+      const act = await readActivity(env, cfg.address);
+      return json({ ...act, address: cfg.address, heldAt: cfg.heldAt || "", heldAtLabel: heldAtLabel(cfg.heldAt), chain: "bitcoin", symbol: "BTC" }, 200, corsNs);
     }
 
     if (path === "/wallet/btc/address" && request.method === "POST") {
       if (!(await rateLimit(env, "btc-address:" + a.payload.sub, 20, 3600))) return json({ error: "rate_limited" }, 429, cors);
       let body = {};
       try { body = await request.json(); } catch { body = {}; }
-      const raw = body && body.address;
-      const clear = raw === null || raw === "";
-      let address = null;
-      if (!clear) {
-        if (typeof raw !== "string") return json({ error: "invalid_btc_address" }, 400, cors);
-        const t = raw.trim();
-        if (/^(1|3)[1-9A-HJ-NP-Za-km-z]{25,40}$/.test(t)) return json({ error: "btc_not_segwit" }, 400, cors);
-        if (/^0x/i.test(t) || /^(tb1|bcrt1)/i.test(t)) return json({ error: "invalid_btc_address" }, 400, cors);
-        address = normalizeBtcAddress(t);
-        if (!address) return json({ error: "invalid_btc_address" }, 400, cors);
-      }
       const cur = await loadConfig(env);
-      if (cur.address === address) return json({ error: "nothing_to_change" }, 400, cors);
-      // A fresh 2FA check (code, passkey session, or a just-verified session): same gate as the Allow list.
+      const addrIn = body && body.address !== undefined;
+      const heldIn = body && body.heldAt !== undefined;
+      if (!addrIn && !heldIn) return json({ error: "nothing_to_change" }, 400, cors);
+      let address = cur.address;
+      if (addrIn) {
+        const raw = body.address;
+        if (raw === null || raw === "") address = null;
+        else {
+          if (typeof raw !== "string") return json({ error: "invalid_btc_address" }, 400, cors);
+          const t = raw.trim();
+          if (/^(1|3)[1-9A-HJ-NP-Za-km-z]{25,40}$/.test(t)) return json({ error: "btc_not_segwit" }, 400, cors);
+          if (/^0x/i.test(t) || /^(tb1|bcrt1)/i.test(t)) return json({ error: "invalid_btc_address" }, 400, cors);
+          address = normalizeBtcAddress(t);
+          if (!address) return json({ error: "invalid_btc_address" }, 400, cors);
+        }
+      }
+      let heldAt = cur.heldAt || "";
+      if (heldIn) heldAt = cleanHeldAt(body.heldAt) || "";
+      if (!address) heldAt = addrIn ? "" : heldAt;
+      if (address === cur.address && heldAt === (cur.heldAt || "")) return json({ error: "nothing_to_change" }, 400, cors);
+      if (!address && !cur.address) return json({ error: "nothing_to_change" }, 400, cors);
       if (!auth.fresh) return json({ error: "totp_not_configured" }, 503, cors);
       const f = await auth.fresh(request, a.payload, body);
       if (f.response) return f.response;
-      const next = { address, updatedAt: new Date().toISOString() };
+      const next = { address, heldAt, updatedAt: new Date().toISOString() };
       await env.OTP_KV.put(CFG_KEY, JSON.stringify(next));
       memo.clear();
-      return json({ ok: true, configured: !!address, address, updatedAt: next.updatedAt, ...(f.sess || {}) }, 200, corsNs);
+      return json({ ok: true, configured: !!address, address, heldAt, heldAtLabel: heldAtLabel(heldAt), updatedAt: next.updatedAt, ...(f.sess || {}) }, 200, corsNs);
     }
 
     return json({ error: "not_found" }, 404, cors);

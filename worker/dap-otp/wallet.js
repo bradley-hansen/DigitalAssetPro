@@ -42,6 +42,7 @@ import { Transaction, Interface, getAddress, computeAddress, SigningKey, secp256
 import { postSignedWebhook } from "./orders.js";
 import { approvalStatus, markApprovalUsed } from "./approval-core.js";
 import { createBtcRoutes } from "./btc.js";
+import { createXrpRoutes } from "./xrp.js";
 import { createTaxRoutes } from "./tax-settings.js";
 import { validateSolSendOrder, planSolSend, executeSolSend, checkSolSend, solSendSetup, solSendQuote, parseSolRecipient, findSolAllowed, solKeyCheck } from "./solsend.js";
 
@@ -1696,6 +1697,7 @@ export function createWallet({ json, rateLimit }) {
 
   const taxRoutes = createTaxRoutes({ json, rateLimit });
   const btcRoutes = createBtcRoutes({ json, rateLimit });
+  const xrpRoutes = createXrpRoutes({ json, rateLimit });
   async function handle(request, url, env, ctx, cors, auth) {
     const path = url.pathname;
     if (path === "/wallet/taxes/settings" || path === "/wallet/taxes/imports" || path === "/wallet/taxes/email") {
@@ -1703,6 +1705,9 @@ export function createWallet({ json, rateLimit }) {
     }
     if (path === "/wallet/btc" || path === "/wallet/btc/" || path === "/wallet/btc/address" || path === "/wallet/btc/activity") {
       return btcRoutes.handle(request, url, env, cors, auth);   // view-only Bitcoin card; no key, no signing
+    }
+    if (path === "/wallet/xrp" || path === "/wallet/xrp/" || path === "/wallet/xrp/address" || path === "/wallet/xrp/activity") {
+      return xrpRoutes.handle(request, url, env, cors, auth);   // view-only XRP card; no key, no signing; no default account
     }
     if (path === "/wallet/watchlist" || path === "/wallet/watchlist/") return watchlist(request, url, env, cors, auth);
     if (path === "/bot/wallet/sol-diag" && request.method === "GET") {

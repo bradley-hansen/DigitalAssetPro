@@ -4,6 +4,8 @@
 
 export const TZ = "America/New_York";
 export const RH_NOTE = "Sales in your Robinhood MCP account (••6892) are reported by Robinhood on your Robinhood tax forms, so they aren't included here.";
+export const WATCH_NOTE = "Read-only addresses (Bitcoin, XRP) aren't included. Their taxes are reported by the exchange that holds them, like Coinbase.";
+export const VIEW_ONLY_MARK = "Reported by the third party. Not counted in your totals.";
 export const FORM_DISCLAIMER = "Not an IRS form. Robinhood MCP (••6892) sales are on your Robinhood 1099.";
 export const NOT_TAX_ADVICE = "Not tax advice.";
 export const METHODS = [
@@ -461,11 +463,102 @@ function bucket(complete, usd, count) {
   return { usd: roundUsd(usd), text: moneyText(usd), complete: true, count };
 }
 
+
+export function heldAtLabel(s) { return (s && String(s).trim()) ? String(s).trim() : "Not set"; }
+
+// Watch-only (Bitcoin, XRP, future): confirmed in = Deposit, confirmed out = Spent. Never used in buildTaxReport totals.
+export function eventsFromWatchTxs(txs, { chain, asset, heldAt, address } = {}) {
+  const out = [];
+  const qtyKey = asset === "XRP" ? "xrp" : (asset === "BTC" ? "btc" : "qty");
+  for (const t of (txs || [])) {
+    if (!t || !t.confirmed || !t.at || !t.txid) continue;
+    const amount = FINITE(t[qtyKey] != null ? t[qtyKey] : t.btc != null ? t.btc : t.xrp);
+    if (amount == null || amount <= 0) continue;
+    const usd = t.usd != null ? roundUsd(t.usd) : null;
+    const base = {
+      id: "vo:" + (chain || "watch") + ":" + t.txid, at: t.at, source: "view_only", chain: chain || null,
+      orderId: null, asset: asset || "BTC", amount, txHash: t.txid, heldAt: heldAt || "", address: address || null,
+    };
+    if (t.direction === "in") out.push({ ...base, kind: "deposit", proceedsUsd: null, marketUsd: usd });
+    else if (t.direction === "out") out.push({ ...base, kind: "spent", proceedsUsd: usd });
+  }
+  return out;
+}
+
+export function viewOnlyCard(wallet, { period = "ytd", now } = {}) {
+  const when = now instanceof Date ? now : (now ? new Date(now) : new Date());
+  const bounds = periodBounds(period, when);
+  const symbol = wallet && wallet.symbol || (wallet && wallet.chain === "xrp" ? "XRP" : "BTC");
+  const chain = wallet && wallet.chain || (symbol === "XRP" ? "xrp" : "bitcoin");
+  const chainLabel = chain === "xrp" ? "XRP" : (chain === "bitcoin" ? "Bitcoin" : String(chain || ""));
+  const evs = eventsFromWatchTxs(wallet && wallet.txs, { chain, asset: symbol, heldAt: wallet && wallet.heldAt, address: wallet && wallet.address });
+  const rows = evs.filter((e) => inPeriod(e.at, bounds)).map((ev) => decorate(ev, {
+    costBasisUsd: null,
+    gainUsd: ev.kind === "spent" ? null : null,
+    incomeUsd: ev.kind === "deposit" ? ev.marketUsd : null,
+  })).sort((a, b) => String(b.at || "") < String(a.at || "") ? -1 : 1);
+  return {
+    chain, chainLabel, symbol,
+    address: (wallet && wallet.address) || null,
+    heldAt: (wallet && wallet.heldAt) || "",
+    heldAtLabel: heldAtLabel(wallet && wallet.heldAt),
+    balance: wallet && wallet.balance || null,
+    valueUsd: wallet && wallet.valueUsd != null ? wallet.valueUsd : null,
+    priceUsd: wallet && wallet.priceUsd != null ? wallet.priceUsd : null,
+    asOf: wallet && wallet.asOf || null,
+    mark: VIEW_ONLY_MARK,
+    rows,
+  };
+}
+
+export function turboTaxRowsFromViewOnly(cards) {
+  const rows = [];
+  for (const card of (cards || [])) {
+    const list = (card.rows || []).filter((r) => r && !r.skipped).slice();
+    list.sort((a, b) => String(a.at || "") < String(b.at || "") ? -1 : 1);
+    for (const ev of list) {
+      const type = ttType(ev);
+      const date = ev.at ? utcTtDate(ev.at) : "";
+      if (!type || !date) continue;
+      const legs = ttLegs(ev);
+      const sentAmt = ttAmount(legs.sentAmount);
+      const recvAmt = ttAmount(legs.recvAmount);
+      if (!sentAmt && !recvAmt) continue;
+      const mv = ttMarketValue(ev);
+      const mvText = ttAmount(mv);
+      rows.push({
+        Date: date,
+        Type: type,
+        "Sent Asset": sentAmt ? (legs.sentAsset || "") : "",
+        "Sent Amount": sentAmt,
+        "Received Asset": recvAmt ? (legs.recvAsset || "") : "",
+        "Received Amount": recvAmt,
+        "Fee Asset": "",
+        "Fee Amount": "",
+        "Market Value Currency": mvText ? "USD" : "",
+        "Market Value": mvText,
+        Description: "View-only, held at " + heldAtLabel(ev.heldAt || card.heldAt) + ".",
+        "Transaction Hash": ev.txHash || "",
+        "Transaction ID": ev.id || "",
+      });
+    }
+  }
+  return rows;
+}
+
+export function turboTaxCsvFromViewOnly(cards) {
+  const rows = turboTaxRowsFromViewOnly(cards);
+  const lines = [TT_HEADERS.join(",")];
+  for (const r of rows) lines.push(TT_HEADERS.map((h) => csvEsc(r[h])).join(","));
+  return lines.join("\n") + "\n";
+}
+
 export function buildTaxReport({ orders = [], imports = [], btcTxs = [], method = DEFAULT_METHOD, period = "ytd", now } = {}) {
   const when = now instanceof Date ? now : (now ? new Date(now) : new Date());
   const meth = canonMethod(method);
   const bounds = periodBounds(period, when);
-  const walletEvents = [...eventsFromWalletOrders(orders), ...eventsFromBtcTxs(btcTxs)];
+  // View-only / watch-only chains (Bitcoin, XRP, and any future ones) are never merged in.
+  const walletEvents = eventsFromWalletOrders(orders);
   const importedEvents = eventsFromCoinTracker(imports);
   const all = mergeEvents(walletEvents, importedEvents);
   const ledger = {};
@@ -606,6 +699,7 @@ export function csvFromReport(report) {
   const lines = [
     "# DigitalAssetPro Wallet tax summary — " + (report && report.periodLabel || "") + " — " + (report && report.methodLabel || ""),
     "# " + FORM_DISCLAIMER,
+    "# " + WATCH_NOTE,
     "# " + NOT_TAX_ADVICE,
     "Date (ET),Type,Asset,Amount,Proceeds or income USD,Cost basis USD,Realized gain or loss,Source",
   ];
@@ -657,7 +751,7 @@ export function printSummaryHtml(report) {
     + "<h2>Transactions</h2><table><thead><tr><th>Date (ET)</th><th>Type</th><th>Amount</th><th>Proceeds or income</th><th>Cost basis</th><th>Gain or income</th><th>Source</th></tr></thead><tbody>"
     + (trs || "<tr><td colspan='7'>No Wallet sales, swaps-out, or imported activity in this period.</td></tr>")
     + "</tbody></table>"
-    + "<p class='note'>" + RH_NOTE + "<br>" + NOT_TAX_ADVICE + "</p>"
+    + "<p class='note'>" + RH_NOTE + "<br>" + WATCH_NOTE + "<br>" + NOT_TAX_ADVICE + "</p>"
     + "</body></html>";
 }
 
@@ -711,7 +805,7 @@ function ttMarketValue(ev) {
   if (ev.kind === "buy") return ev.costUsd;
   if (ev.kind === "sold" || ev.kind === "converted" || ev.kind === "spent") return ev.proceedsUsd;
   if (ev.kind === "airdrop" || ev.kind === "reward" || ev.kind === "fork") return ev.incomeUsd;
-  if (ev.kind === "deposit" && ev.chain === "bitcoin") return ev.marketUsd != null ? ev.marketUsd : null;
+  if (ev.source === "view_only" && ev.kind === "deposit") return ev.marketUsd != null ? ev.marketUsd : null;
   return null;
 }
 
@@ -735,10 +829,10 @@ function ttLegs(ev) {
 
 function ttDescription(ev, mv) {
   const parts = [];
-  if (ev.source === "imported") parts.push("Imported from CoinTracker.");
+  if (ev.source === "view_only") { /* label is added below */ }
+  else if (ev.source === "imported") parts.push("Imported from CoinTracker.");
   else parts.push("DigitalAssetPro Wallet.");
-  if (ev.chain === "bitcoin" && ev.kind === "deposit") parts.push("Bitcoin received at your Wallet's Bitcoin address (from the public blockchain). Cost basis isn't known here; import it or enter it in TurboTax.");
-  if (ev.chain === "bitcoin" && ev.kind === "spent") parts.push("Bitcoin sent from your Wallet's Bitcoin address, including the network fee, valued at the USD price when it confirmed. If this was a move to your own account, it isn't a sale.");
+  if (ev.source === "view_only") parts.push("View-only, held at " + heldAtLabel(ev.heldAt) + ".");
   if (ev.kind === "transfer") parts.push("Withdrawal to your own Robinhood MCP account (••6892). Entered as Withdrawal (not Transfer) so TurboTax can link a deposit and withdrawal; the matching deposit is on Robinhood, not in this Wallet file.");
   if (ev.kind === "converted" && ev.receivedQty == null) parts.push("Received quantity was not recorded on this Wallet swap.");
   if (mv == null && (ev.kind !== "deposit" || ev.chain === "bitcoin") && ev.kind !== "transfer") parts.push(TT_UNKNOWN_MARKET);
@@ -753,7 +847,7 @@ function csvEsc(v) {
 
 export function turboTaxRowsFromReport(report) {
   const rows = [];
-  const list = ((report && report.rows) || []).filter((r) => r && !r.skipped && r.kind !== "derivatives").slice();
+  const list = ((report && report.rows) || []).filter((r) => r && !r.skipped && r.kind !== "derivatives" && r.source !== "view_only").slice();
   list.sort((a, b) => String(a.at || "") < String(b.at || "") ? -1 : 1);
   for (const ev of list) {
     const type = ttType(ev);

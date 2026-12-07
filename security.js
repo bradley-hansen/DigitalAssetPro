@@ -41,7 +41,7 @@ watchUser(async (u) => {
   loadAvatar(u, $("acct-avatar")).then((url) => {
     if ($("avatar-remove")) $("avatar-remove").hidden = !url;
   });
-  if (!wsStarted) { wsStarted = true; loadWalletSec(); loadBtcAddr(); }
+  if (!wsStarted) { wsStarted = true; loadWalletSec(); loadBtcAddr(); loadXrpAddr(); }
 });
 
 $("signout").addEventListener("click", async () => {
@@ -773,18 +773,21 @@ const BTC_ERR = {
 };
 const btcMsg = (e) => BTC_ERR[e] || mfaMessage(e) || `Something went wrong (${e || "error"}).`;
 let btcSaved = null;
+let btcHeld = "";
 function btcRender() {
   const cur = $("btc-cur");
   cur.hidden = !btcSaved;
-  cur.textContent = btcSaved ? "Saved address: " + btcSaved : "";
+  cur.textContent = btcSaved ? ("Saved address: " + btcSaved + " · Held at: " + (btcHeld || "Not set")) : "";
   $("btc-remove").hidden = !btcSaved;
-  $("btc-save").textContent = btcSaved ? "Change Bitcoin address" : "Save Bitcoin address";
+  $("btc-save").textContent = btcSaved ? "Save Bitcoin changes" : "Save Bitcoin address";
+  if ($("btc-held") && document.activeElement !== $("btc-held") && !$("btc-held").value) $("btc-held").placeholder = btcHeld || "Coinbase, Ledger, … (optional)";
+  if ($("btc-held") && btcHeld && document.activeElement !== $("btc-held") && !$("btc-held").value) $("btc-held").value = btcHeld;
 }
 async function loadBtcAddr() {
   try {
     const r = await fetch(API + "/wallet/btc?config=1&t=" + Date.now(), { headers: mfaHeaders(user.uid, await user.getIdToken()), cache: "no-store" });
     const d = await r.json().catch(() => ({}));
-    if (r.ok) { btcSaved = d.address || null; btcRender(); }
+    if (r.ok) { btcSaved = d.address || null; btcHeld = d.heldAt || ""; if ($("btc-held")) $("btc-held").value = btcHeld; btcRender(); }
   } catch { /* leave the form usable */ }
   if (location.hash === "#bitcoin") $("bitcoin").scrollIntoView({ block: "start" });
 }
@@ -793,22 +796,84 @@ function btcLooksRight(a) {
   if (!/^bc1[qp][0-9a-z]{38,60}$/i.test(a)) return { error: "invalid_btc_address" };
   return {};
 }
-async function btcSave(address) {
+async function btcSave(address, removing) {
   if (busy) return;
   clear(); show("btc-error", "");
-  if (address) { const c = btcLooksRight(address); if (c.error) return show("btc-error", btcMsg(c.error)); }
+  const heldAt = ($("btc-held") && $("btc-held").value || "").trim();
+  if (!removing && address) { const c = btcLooksRight(address); if (c.error) return show("btc-error", btcMsg(c.error)); }
+  if (!removing && !address && !btcSaved) return show("btc-error", btcMsg("invalid_btc_address"));
   busy = true;
   try {
-    const r = await withFresh("/wallet/btc/address", { address: address || null });
+    const body = { heldAt };
+    if (removing) body.address = null;
+    else if (address) body.address = address;
+    const r = await withFresh("/wallet/btc/address", body);
     if (!r) return;
     if (!r.ok) return show("btc-error", btcMsg(r.data && r.data.error));
-    btcSaved = r.data.address || null; btcRender(); $("btc-input").value = "";
-    show("sec-info", btcSaved ? "Bitcoin address saved. Your dashboard Bitcoin card will show it." : "Bitcoin address removed.");
+    btcSaved = r.data.address || null; btcHeld = r.data.heldAt || ""; btcRender(); $("btc-input").value = ""; if ($("btc-held")) $("btc-held").value = btcHeld;
+    show("sec-info", removing ? "Bitcoin address removed." : (btcSaved ? "Bitcoin address saved. Your dashboard Bitcoin card will show it." : "Bitcoin address removed."));
   } finally { busy = false; }
 }
-$("btc-save").addEventListener("click", () => btcSave($("btc-input").value.trim()));
+$("btc-save").addEventListener("click", () => btcSave(($("btc-input").value || "").trim(), false));
 $("btc-input").addEventListener("keydown", (ev) => { if (ev.key === "Enter") $("btc-save").click(); });
-$("btc-remove").addEventListener("click", () => { if (confirm("Remove the Bitcoin address from your dashboard?")) btcSave(""); });
+$("btc-remove").addEventListener("click", () => { if (confirm("Remove the Bitcoin address from your dashboard?")) btcSave("", true); });
+
+
+
+/* ------------------------- XRP wallet address (view only, tag-free classic r-address) ------------------------- */
+const XRP_ERR = {
+  invalid_xrp_address: "That isn't a valid classic XRP address. Use an address that starts with r (copy it again to avoid typos).",
+  xrp_tag_not_supported: "A destination tag isn't saved here. Use a classic r-address that does not need a destination tag.",
+  xrp_xaddress: "That's an X-address (it can include a destination tag). Use a classic address that starts with r, with no tag.",
+  nothing_to_change: "That's already saved.",
+  mfa_not_enabled: "Turn on two-factor authentication above first. This setting needs a 2FA check.",
+  rate_limited: "Too many changes. Try again later.",
+};
+const xrpMsg = (e) => XRP_ERR[e] || mfaMessage(e) || `Something went wrong (${e || "error"}).`;
+let xrpSaved = null, xrpHeld = "";
+function xrpRender() {
+  const cur = $("xrp-cur");
+  if (!cur) return;
+  cur.hidden = !xrpSaved;
+  cur.textContent = xrpSaved ? ("Saved address: " + xrpSaved + " · Held at: " + (xrpHeld || "Not set")) : "";
+  $("xrp-remove").hidden = !xrpSaved;
+  $("xrp-save").textContent = xrpSaved ? "Save XRP changes" : "Save XRP address";
+}
+async function loadXrpAddr() {
+  try {
+    const r = await fetch(API + "/wallet/xrp?config=1&t=" + Date.now(), { headers: mfaHeaders(user.uid, await user.getIdToken()), cache: "no-store" });
+    const d = await r.json().catch(() => ({}));
+    if (r.ok) { xrpSaved = d.address || null; xrpHeld = d.heldAt || ""; if ($("xrp-held")) $("xrp-held").value = xrpHeld; xrpRender(); }
+  } catch { /* leave the form usable */ }
+  if (location.hash === "#xrp") $("xrp").scrollIntoView({ block: "start" });
+}
+function xrpLooksRight(a) {
+  if (/[:?#]/.test(a) || /dt=|destination.?tag/i.test(a)) return { error: "xrp_tag_not_supported" };
+  if (/^[XT][1-9A-HJ-NP-Za-km-z]{20,}$/.test(a)) return { error: "xrp_xaddress" };
+  if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(a)) return { error: "invalid_xrp_address" };
+  return {};
+}
+async function xrpSave(address, removing) {
+  if (busy) return;
+  clear(); show("xrp-error", "");
+  const heldAt = ($("xrp-held") && $("xrp-held").value || "").trim();
+  if (!removing && address) { const c = xrpLooksRight(address); if (c.error) return show("xrp-error", xrpMsg(c.error)); }
+  if (!removing && !address && !xrpSaved) return show("xrp-error", xrpMsg("invalid_xrp_address"));
+  busy = true;
+  try {
+    const body = { heldAt };
+    if (removing) body.address = null;
+    else if (address) body.address = address;
+    const r = await withFresh("/wallet/xrp/address", body);
+    if (!r) return;
+    if (!r.ok) return show("xrp-error", xrpMsg(r.data && r.data.error));
+    xrpSaved = r.data.address || null; xrpHeld = r.data.heldAt || ""; xrpRender(); $("xrp-input").value = ""; if ($("xrp-held")) $("xrp-held").value = xrpHeld;
+    show("sec-info", xrpSaved ? "XRP address saved. Your dashboard XRP card will show it." : "XRP address removed.");
+  } finally { busy = false; }
+}
+$("xrp-save").addEventListener("click", () => xrpSave(($("xrp-input").value || "").trim(), false));
+$("xrp-input").addEventListener("keydown", (ev) => { if (ev.key === "Enter") $("xrp-save").click(); });
+$("xrp-remove").addEventListener("click", () => { if (confirm("Remove the XRP address from your dashboard?")) xrpSave("", true); });
 
 
 /* ------------------------------ profile photo ------------------------------ */

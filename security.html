@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=59" />
+  <link rel="stylesheet" href="styles.css?v=60" />
   <!-- Small QR code library (renders the authenticator-app QR locally, in the browser) -->
   <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
@@ -202,12 +202,27 @@
       <!-- Bitcoin wallet address (view only): the public address is saved in the dap-otp Worker; a fresh 2FA check is required -->
       <section class="card sec-card" id="bitcoin">
         <h2>Bitcoin wallet address</h2>
-        <p class="sub">The address your dashboard Bitcoin card reads. Paste your <b>public</b> native SegWit address (starts with <b>bc1q</b> or <b>bc1p</b>) from a wallet you made yourself. <b>Never paste a private key or seed phrase here.</b> This is view only: the dashboard can't send Bitcoin. Changing it needs a 2FA check.</p>
+        <p class="sub">The address your dashboard Bitcoin card reads. Paste your <b>public</b> native SegWit address (starts with <b>bc1q</b> or <b>bc1p</b>) from a wallet you made yourself. <b>Never paste a private key or seed phrase here.</b> This is view only: the dashboard can't send Bitcoin. Changing it needs a 2FA check. Activity here is not counted on the Taxes totals; you can label where it's held (for example Coinbase).</p>
         <p class="sub" id="btc-cur" hidden></p>
         <div class="setup" id="btc-form">
           <div class="field"><label for="btc-input">Bitcoin address</label><input id="btc-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="bc1q…" /></div>
+          <div class="field"><label for="btc-held">Held at</label><input id="btc-held" type="text" maxlength="40" autocomplete="off" placeholder="Coinbase, Ledger, … (optional)" /></div>
           <div id="btc-error" class="alert error" role="alert" hidden></div>
           <div class="sec-actions"><button id="btc-save" class="btn-primary" type="button">Save Bitcoin address</button><button id="btc-remove" class="btn-danger" type="button" hidden>Remove address</button></div>
+        </div>
+      </section>
+
+
+      <!-- XRP view-only address: classic r-address, tag-free. May be a Coinbase deposit address. No key. Fresh 2FA required. -->
+      <section class="card sec-card" id="xrp">
+        <h2>XRP wallet address</h2>
+        <p class="sub">The address your dashboard XRP card reads. Paste a <b>classic</b> XRP address (starts with <b>r</b>). A Coinbase deposit address is fine if it does not use a destination tag — a tag is not saved here. You don't have to generate a new wallet. <b>Never paste a secret key or seed phrase here.</b> This is view only: the dashboard can't send XRP. Changing it needs a 2FA check.</p>
+        <p class="sub" id="xrp-cur" hidden></p>
+        <div class="setup" id="xrp-form">
+          <div class="field"><label for="xrp-input">XRP address</label><input id="xrp-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="r…" /></div>
+          <div class="field"><label for="xrp-held">Held at</label><input id="xrp-held" type="text" maxlength="40" autocomplete="off" placeholder="Coinbase, … (optional)" /></div>
+          <div id="xrp-error" class="alert error" role="alert" hidden></div>
+          <div class="sec-actions"><button id="xrp-save" class="btn-primary" type="button">Save XRP address</button><button id="xrp-remove" class="btn-danger" type="button" hidden>Remove address</button></div>
         </div>
       </section>
 
@@ -237,6 +252,6 @@
     </main>
   </div>
 
-  <script type="module" src="security.js?v=59"></script>
+  <script type="module" src="security.js?v=60"></script>
 </body>
 </html>
