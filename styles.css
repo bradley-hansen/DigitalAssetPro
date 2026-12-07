@@ -813,3 +813,12 @@ body.cm-lock{overflow:hidden}
   .tax-form-row{align-items:flex-start}
   .tax-summary-total{font-size:1.05rem}
 }
+
+.how-box{padding:0;font-size:.8rem}
+.how-box>summary{list-style:none;display:flex;align-items:center;gap:8px;padding:10px 14px;cursor:pointer;font-weight:600;font-size:.9rem;color:#f6d99b}
+.how-box>summary::-webkit-details-marker{display:none}
+.how-i{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border:1.5px solid #f6d99b;border-radius:50%;font-size:.7rem;font-weight:700;flex:none}
+.how-t{flex:1}
+.how-c{font-size:.75rem;transition:transform .2s}
+.how-box[open] .how-c{transform:rotate(180deg)}
+.how-body{padding:0 14px 12px}
