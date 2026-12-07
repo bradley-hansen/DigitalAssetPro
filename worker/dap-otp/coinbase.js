@@ -162,10 +162,24 @@ export async function readBtcXrpBalances(env) {
   }
 }
 
-export function usesCoinbaseBalance(cfg) {
+export const MAX_WALLET_ADDRS = 10;
+
+export function isCoinbaseHeld(cfg) {
+  return !!(cfg && /coinbase/i.test((cfg.heldAt || "")));
+}
+export function isRobinhoodHeld(cfg) {
+  return !!(cfg && /robinhood/i.test((cfg.heldAt || "")));
+}
+/** Unique self-held addresses can be read from the public ledger. Memo, Coinbase, and Robinhood entries cannot. */
+export function usesLedgerBalance(cfg) {
   if (!cfg || !cfg.address) return false;
-  if (cfg.memo) return true;
-  return /coinbase/i.test(cfg.heldAt || "");
+  if (cfg.memo) return false;
+  if (isCoinbaseHeld(cfg) || isRobinhoodHeld(cfg)) return false;
+  return true;
+}
+/** Coinbase's read-only balance applies only to Coinbase-held entries, never to Robinhood or other memo addresses. */
+export function usesCoinbaseBalance(cfg) {
+  return isCoinbaseHeld(cfg);
 }
 
 /** Public deposit addresses for BTC and XRP only. Drops balances and every other currency. */

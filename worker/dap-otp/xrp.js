@@ -4,7 +4,7 @@
 // Changing the address or the "Held at" label needs a fresh 2FA check (auth.fresh), like the Bitcoin address.
 // This module is never connected to any XRP account until the owner pastes an address. No default address.
 
-import { readBtcXrpBalances, normalizeManualAmount, usesCoinbaseBalance } from "./coinbase.js";
+import { readBtcXrpBalances, normalizeManualAmount, isCoinbaseHeld, usesLedgerBalance, MAX_WALLET_ADDRS } from "./coinbase.js";
 
 const CFG_KEY = "wallet:xrp-config";
 const LAST_KEY = "wallet:xrp-last";
@@ -101,24 +101,6 @@ function memoHint(err) {
   if (err === "invalid_xrp_memo") return "Memo / destination tag must be digits only, from 0 to 4294967295.";
   if (err === "xrp_memo_mismatch") return "The memo in the address and the Memo field don't match.";
   return "";
-}
-
-function publicCfg(cfg) {
-  const memoVal = (cfg && cfg.memo) || "";
-  return {
-    configured: !!(cfg && cfg.address),
-    address: (cfg && cfg.address) || null,
-    heldAt: (cfg && cfg.heldAt) || "",
-    heldAtLabel: heldAtLabel(cfg && cfg.heldAt),
-    memo: memoVal,
-    hasMemo: !!memoVal,
-    shared: !!memoVal,
-  };
-}
-
-function balanceNoteFor(cfg) {
-  const place = (cfg && cfg.heldAt && String(cfg.heldAt).trim()) || "Coinbase";
-  return "Balance held at " + place + "; view it there";
 }
 
 export async function classifyXrpAddress(raw) {
@@ -243,91 +225,110 @@ export function priceAt(rows, iso) {
   return rows[best][1];
 }
 
+function publicEntry(e) {
+  const memoVal = (e && e.memo) || "";
+  return {
+    id: (e && e.id) || "",
+    address: (e && e.address) || null,
+    heldAt: (e && e.heldAt) || "",
+    heldAtLabel: heldAtLabel(e && e.heldAt),
+    memo: memoVal,
+    hasMemo: !!memoVal,
+    shared: !!memoVal,
+    enteredAmount: (e && e.enteredAmount) || null,
+    updatedAt: (e && e.updatedAt) || null,
+    addressUrl: (e && e.address) ? ADDR_URL + encodeURIComponent(e.address) : "",
+  };
+}
+
+function publicCfg(cfg, focus) {
+  const list = (cfg && cfg.addresses) || [];
+  const e = focus || list[0] || null;
+  const base = e ? publicEntry(e) : { address: null, heldAt: "", heldAtLabel: "Not set", memo: "", hasMemo: false, shared: false, enteredAmount: null };
+  return {
+    configured: list.length > 0,
+    addresses: list.map(publicEntry),
+    address: base.address || null,
+    heldAt: base.heldAt || "",
+    heldAtLabel: base.heldAtLabel || "Not set",
+    memo: base.memo || "",
+    hasMemo: !!base.memo,
+    shared: !!base.memo,
+    enteredAmount: base.enteredAmount || null,
+  };
+}
+
+function balanceNoteFor(cfg) {
+  const place = (cfg && cfg.heldAt && String(cfg.heldAt).trim()) || "the exchange";
+  return "Balance held at " + place + "; view it there";
+}
+
+function newAddrId() {
+  try { return crypto.randomUUID(); } catch { return Date.now().toString(36) + Math.random().toString(36).slice(2, 10); }
+}
+
+async function normalizeEntry(row) {
+  const address = (await normalizeXrpAddress(row && row.address)) || null;
+  if (!address) return null;
+  const m = normalizeXrpMemo(row && row.memo);
+  return {
+    id: String((row && row.id) || newAddrId()).slice(0, 64),
+    address,
+    heldAt: cleanHeldAt(row && row.heldAt) || "",
+    memo: (!m.error && m.memo) || "",
+    enteredAmount: normalizeManualAmount(row && row.enteredAmount).amount || null,
+    updatedAt: (row && row.updatedAt) || null,
+  };
+}
+
 async function loadConfig(env) {
   try {
     const c = JSON.parse((await env.OTP_KV.get(CFG_KEY)) || "null") || {};
-    const address = (await normalizeXrpAddress(c.address)) || null;
-    const heldAt = address ? (cleanHeldAt(c.heldAt) || "") : "";
-    const m = normalizeXrpMemo(c.memo);
-    const memoVal = address && !m.error ? m.memo : "";
-    const entered = address ? (normalizeManualAmount(c.enteredAmount).amount || null) : null;
-    return { address, heldAt, memo: memoVal, enteredAmount: entered, updatedAt: c.updatedAt || null };
-  } catch { return { address: null, heldAt: "", memo: "", enteredAmount: null, updatedAt: null }; }
+    let list = [];
+    let migrated = false;
+    if (Array.isArray(c.addresses)) {
+      for (const row of c.addresses) {
+        const e = await normalizeEntry(row);
+        if (e) list.push(e);
+        if (list.length >= MAX_WALLET_ADDRS) break;
+      }
+    } else if (c.address) {
+      const e = await normalizeEntry(c);
+      if (e) { list = [e]; migrated = true; }
+    }
+    const updatedAt = c.updatedAt || (list[0] && list[0].updatedAt) || null;
+    if (migrated) {
+      await env.OTP_KV.put(CFG_KEY, JSON.stringify({ addresses: list, updatedAt: updatedAt || new Date().toISOString() }));
+    }
+    return { addresses: list, updatedAt };
+  } catch { return { addresses: [], updatedAt: null }; }
+}
+
+async function saveConfig(env, addresses, updatedAt) {
+  const at = updatedAt || new Date().toISOString();
+  await env.OTP_KV.put(CFG_KEY, JSON.stringify({ addresses, updatedAt: at }));
+  return { addresses, updatedAt: at };
 }
 
 const memo = new Map();
 
-async function applyXrpExternalBalance(env, cfg, base) {
-  const want = usesCoinbaseBalance(cfg);
-  const entered = cfg.enteredAmount || null;
-  const out = {
-    ...base,
-    enteredAmount: entered,
-    canSetAmount: false,
-    balanceSource: base.balanceSource || null,
-    balanceLabel: base.balanceLabel || null,
-    coinbase: null,
-  };
-  async function withPrice(qty) {
-    let price = out.priceUsd;
-    if (!(price > 0)) {
-      try { price = await xrpPrice(); } catch { price = null; }
-    }
-    out.priceUsd = price > 0 ? price : (out.priceUsd || null);
-    if (qty != null && out.priceUsd > 0) out.valueUsd = Math.round(qty * out.priceUsd * 100) / 100;
-  }
-  if (!want) {
-    if (out.balance && out.balance.xrp != null && out.valueUsd == null) await withPrice(out.balance.xrp);
-    return out;
-  }
-  let pack = { ok: false, error: "coinbase_not_configured", xrp: null };
-  try { pack = await readBtcXrpBalances(env); } catch { pack = { ok: false, error: "coinbase_unreachable", xrp: null }; }
-  out.coinbase = { ok: !!pack.ok, error: pack.ok ? ((pack.xrp && Number.isFinite(pack.xrp.amount)) ? null : "no_account") : (pack.error || "coinbase_error") };
-  const cbAmt = pack.ok && pack.xrp && Number.isFinite(pack.xrp.amount) ? pack.xrp.amount : null;
-  if (cbAmt != null) {
-    out.balance = { xrp: cbAmt };
-    out.balanceSource = "coinbase";
-    out.balanceLabel = "from Coinbase";
-    out.canSetAmount = false;
-    await withPrice(cbAmt);
-    return out;
-  }
-  // Memo/shared addresses never fall back to the XRPL ledger. Unique addresses can.
-  if (!cfg.memo && out.balance && out.balance.xrp != null) {
-    out.balanceSource = out.balanceSource || "ledger";
-    return out;
-  }
-  if (entered != null) {
-    out.balance = { xrp: entered };
-    out.balanceSource = "entered";
-    out.balanceLabel = "Entered by you";
-    out.canSetAmount = true;
-    await withPrice(entered);
-    return out;
-  }
-  if (cfg.memo) {
-    out.balance = null;
-    out.valueUsd = null;
-  }
-  out.canSetAmount = true;
-  return out;
+async function loadLastMap(env) {
+  try {
+    const raw = JSON.parse((await env.OTP_KV.get(LAST_KEY)) || "null");
+    if (!raw) return {};
+    if (raw.byAddress && typeof raw.byAddress === "object") return raw.byAddress;
+    if (raw.address) return { [raw.address]: raw };
+    return {};
+  } catch { return {}; }
 }
 
-async function readView(env, cfg) {
-  const address = cfg.address;
-  const extras = { ...publicCfg(cfg) };
-  if (cfg.memo) {
-    const base = {
-      ...extras, chain: "xrp", symbol: "XRP",
-      addressUrl: ADDR_URL + encodeURIComponent(address),
-      asOf: new Date().toISOString(),
-      balance: null, priceUsd: null, valueUsd: null, txs: [], errors: [], stale: false,
-      balanceHeldElsewhere: true, balanceNote: balanceNoteFor(cfg),
-    };
-    return applyXrpExternalBalance(env, cfg, base);
-  }
+async function putLastMap(env, map) {
+  await env.OTP_KV.put(LAST_KEY, JSON.stringify({ byAddress: map }));
+}
+
+async function readLedgerView(env, address) {
   const hit = memo.get(address);
-  if (hit && Date.now() - hit.at < 20000) return applyXrpExternalBalance(env, cfg, { ...hit.v, ...extras });
+  if (hit && Date.now() - hit.at < 20000) return { ...hit.v };
   const errors = [];
   let info = null, txPack = null, price = null;
   await Promise.all([
@@ -338,9 +339,8 @@ async function readView(env, cfg) {
   if (!info) errors.push("balance");
   if (!txPack) errors.push("transactions");
   if (!(price > 0)) errors.push("price");
-  let last = null;
-  try { last = JSON.parse((await env.OTP_KV.get(LAST_KEY)) || "null"); } catch { last = null; }
-  if (last && last.address !== address) last = null;
+  const lastMap = await loadLastMap(env);
+  const last = lastMap[address] || null;
   const drops = info && info.account_data && Number(info.account_data.Balance);
   const bal = Number.isFinite(drops) ? { drops, xrp: drops / DROPS } : (last && last.balance) || null;
   const rawTxs = txPack && Array.isArray(txPack.transactions) ? txPack.transactions : null;
@@ -354,23 +354,131 @@ async function readView(env, cfg) {
     txs: rows, errors, stale: stale && !!last,
   };
   if (!errors.length) {
-    const snap = { address, balance: bal, txs: rows, priceUsd: px };
-    if (!last || JSON.stringify({ address: last.address, balance: last.balance, txs: last.txs, priceUsd: last.priceUsd }) !== JSON.stringify(snap)) await env.OTP_KV.put(LAST_KEY, JSON.stringify(snap));
+    lastMap[address] = { address, balance: bal, txs: rows, priceUsd: px };
+    await putLastMap(env, lastMap);
     memo.set(address, { at: Date.now(), v });
   }
-  return applyXrpExternalBalance(env, cfg, { ...v, ...extras });
+  return v;
 }
 
-async function readActivity(env, cfg) {
-  if (cfg.memo) {
-    return {
-      ...publicCfg(cfg), chain: "xrp", symbol: "XRP",
-      addressUrl: ADDR_URL + encodeURIComponent(cfg.address),
-      asOf: new Date().toISOString(), txs: [], errors: [], stale: false, truncated: false,
-      balanceHeldElsewhere: true, balanceNote: balanceNoteFor(cfg),
-    };
+function usdOf(qty, price) {
+  return qty != null && price > 0 ? Math.round(qty * price * 100) / 100 : null;
+}
+
+async function readView(env, cfg) {
+  const list = cfg.addresses || [];
+  const extras = { ...publicCfg(cfg), chain: "xrp", symbol: "XRP", asOf: new Date().toISOString() };
+  if (!list.length) return { ...extras, txs: [], errors: [] };
+
+  const wantCb = list.some(isCoinbaseHeld);
+  let pack = { ok: false, error: wantCb ? "coinbase_not_configured" : null, xrp: null };
+  if (wantCb) {
+    try { pack = await readBtcXrpBalances(env); } catch { pack = { ok: false, error: "coinbase_unreachable", xrp: null }; }
   }
-  const address = cfg.address;
+  const cbAmt = pack.ok && pack.xrp && Number.isFinite(pack.xrp.amount) ? pack.xrp.amount : null;
+  const coinbase = wantCb ? { ok: !!pack.ok, error: pack.ok ? ((cbAmt != null) ? null : "no_account") : (pack.error || "coinbase_error") } : null;
+
+  let price = null;
+  const rows = [];
+  const allTxs = [];
+  const errors = [];
+  let stale = false;
+  let total = 0;
+  let haveTotal = false;
+  let cbCounted = false;
+
+  for (const e of list) {
+    const row = { ...publicEntry(e), canSetAmount: false, balance: null, valueUsd: null, balanceSource: null, balanceLabel: null, balanceHeldElsewhere: false, balanceNote: null, txs: [], errors: [] };
+    if (isCoinbaseHeld(e)) {
+      row.balanceHeldElsewhere = true;
+      row.balanceNote = balanceNoteFor(e);
+      if (cbAmt != null) {
+        row.balanceSource = "coinbase";
+        row.balanceLabel = "from Coinbase";
+        if (!cbCounted) {
+          row.balance = { xrp: cbAmt };
+          row.valueUsd = usdOf(cbAmt, price);
+          row.showsCoinbaseTotal = true;
+          total += cbAmt; haveTotal = true; cbCounted = true;
+        } else {
+          row.includedInCoinbaseTotal = true;
+        }
+      } else if (e.enteredAmount != null) {
+        row.balance = { xrp: e.enteredAmount };
+        row.valueUsd = usdOf(e.enteredAmount, price);
+        row.balanceSource = "entered";
+        row.balanceLabel = "Entered by you";
+        row.canSetAmount = true;
+        total += e.enteredAmount; haveTotal = true;
+      } else {
+        row.canSetAmount = true;
+      }
+    } else if (!usesLedgerBalance(e)) {
+      // Robinhood or any other memo/exchange address: per-address entered amount only. Never Coinbase, never the ledger, never a Robinhood API.
+      row.balanceHeldElsewhere = true;
+      row.balanceNote = balanceNoteFor(e);
+      if (e.enteredAmount != null) {
+        row.balance = { xrp: e.enteredAmount };
+        row.valueUsd = usdOf(e.enteredAmount, price);
+        row.balanceSource = "entered";
+        row.balanceLabel = "Entered by you";
+        row.canSetAmount = true;
+        total += e.enteredAmount; haveTotal = true;
+      } else {
+        row.canSetAmount = true;
+      }
+    } else {
+      const v = await readLedgerView(env, e.address);
+      if (!(price > 0) && v.priceUsd > 0) price = v.priceUsd;
+      row.balance = v.balance || null;
+      row.valueUsd = v.valueUsd != null ? v.valueUsd : usdOf(v.balance && v.balance.xrp, price);
+      row.balanceSource = v.balance && v.balance.xrp != null ? "ledger" : null;
+      row.txs = v.txs || [];
+      row.errors = v.errors || [];
+      if (v.errors && v.errors.length) errors.push(...v.errors);
+      if (v.stale) stale = true;
+      if (v.balance && v.balance.xrp != null) { total += v.balance.xrp; haveTotal = true; }
+      for (const t of row.txs) allTxs.push({ ...t, address: e.address });
+    }
+    rows.push(row);
+  }
+  if (haveTotal && !(price > 0)) {
+    try { price = await xrpPrice(); } catch { price = null; }
+    for (const row of rows) {
+      const q = row.balance && row.balance.xrp;
+      if (row.valueUsd == null && q != null) row.valueUsd = usdOf(q, price);
+    }
+  }
+
+  allTxs.sort((a, b) => String(b.at || "9") < String(a.at || "9") ? -1 : 1);
+  const first = rows[0];
+  const labels = [...new Set(rows.map((r) => r.balanceLabel).filter(Boolean))];
+  return {
+    ...extras,
+    addresses: rows,
+    address: first.address,
+    heldAt: first.heldAt,
+    heldAtLabel: first.heldAtLabel,
+    memo: first.memo,
+    hasMemo: first.hasMemo,
+    shared: first.shared,
+    addressUrl: first.addressUrl,
+    balance: haveTotal ? { xrp: total } : null,
+    priceUsd: price > 0 ? price : null,
+    valueUsd: haveTotal ? usdOf(total, price) : null,
+    balanceSource: labels.length === 1 ? rows.find((r) => r.balanceLabel).balanceSource : (haveTotal ? "combined" : null),
+    balanceLabel: labels.length === 1 ? labels[0] : (labels.length > 1 ? labels.join(" + ") : null),
+    canSetAmount: rows.some((r) => r.canSetAmount),
+    coinbase,
+    txs: allTxs.slice(0, VIEW_TXS),
+    errors: [...new Set(errors)],
+    stale,
+    balanceHeldElsewhere: rows.every((r) => r.balanceHeldElsewhere),
+    balanceNote: haveTotal ? null : (rows.find((r) => r.balanceNote) || {}).balanceNote || null,
+  };
+}
+
+async function readLedgerActivity(env, address) {
   const errors = [];
   let all = [];
   try {
@@ -394,9 +502,34 @@ async function readActivity(env, cfg) {
     if (!s.txid || seen.has(s.txid)) continue;
     seen.add(s.txid);
     const px = s.at ? priceAt(hist, s.at) : null;
-    txs.push({ ...s, priceUsd: px, usd: px != null ? Math.round(s.xrp * px * 100) / 100 : null });
+    txs.push({ ...s, address, priceUsd: px, usd: px != null ? Math.round(s.xrp * px * 100) / 100 : null });
   }
-  return { ...publicCfg(cfg), chain: "xrp", symbol: "XRP", address, asOf: new Date().toISOString(), txs, errors, truncated: all.length >= MAX_ACTIVITY_TXS };
+  return { txs, errors, truncated: all.length >= MAX_ACTIVITY_TXS };
+}
+
+async function readActivity(env, cfg) {
+  const list = cfg.addresses || [];
+  const extras = { ...publicCfg(cfg), chain: "xrp", symbol: "XRP", asOf: new Date().toISOString() };
+  const ledger = list.filter(usesLedgerBalance);
+  if (!ledger.length) {
+    return {
+      ...extras, txs: [], errors: [], stale: false, truncated: false,
+      balanceHeldElsewhere: list.some((e) => e.memo || isCoinbaseHeld(e)),
+      balanceNote: list[0] ? balanceNoteFor(list[0]) : null,
+    };
+  }
+  const all = [];
+  const errors = [];
+  let truncated = false;
+  for (const e of ledger) {
+    const part = await readLedgerActivity(env, e.address);
+    all.push(...part.txs);
+    errors.push(...(part.errors || []));
+    if (part.truncated) truncated = true;
+    if (all.length >= MAX_ACTIVITY_TXS) { truncated = true; break; }
+  }
+  all.sort((a, b) => String(b.at || "") < String(a.at || "") ? -1 : 1);
+  return { ...extras, address: ledger[0].address, txs: all.slice(0, MAX_ACTIVITY_TXS), errors: [...new Set(errors)], truncated };
 }
 
 export function resetXrpMemo() { memo.clear(); priceMemo = { at: 0, v: null }; histMemo = { at: 0, rows: null }; }
@@ -410,14 +543,14 @@ export function createXrpRoutes({ json, rateLimit }) {
 
     if (path === "/wallet/xrp" && request.method === "GET") {
       const cfg = await loadConfig(env);
-      if (!cfg.address) return json({ ...publicCfg(cfg), txs: [], errors: [] }, 200, corsNs);
+      if (!(cfg.addresses && cfg.addresses.length)) return json({ ...publicCfg(cfg), txs: [], errors: [] }, 200, corsNs);
       if (url.searchParams.get("config") === "1") return json({ ...publicCfg(cfg), updatedAt: cfg.updatedAt }, 200, corsNs);
       return json(await readView(env, cfg), 200, corsNs);
     }
 
     if (path === "/wallet/xrp/activity" && request.method === "GET") {
       const cfg = await loadConfig(env);
-      if (!cfg.address) return json({ ...publicCfg(cfg), txs: [], errors: [] }, 200, corsNs);
+      if (!(cfg.addresses && cfg.addresses.length)) return json({ ...publicCfg(cfg), txs: [], errors: [] }, 200, corsNs);
       return json(await readActivity(env, cfg), 200, corsNs);
     }
 
@@ -426,59 +559,104 @@ export function createXrpRoutes({ json, rateLimit }) {
       let body = {};
       try { body = await request.json(); } catch { body = {}; }
       const cur = await loadConfig(env);
+      const list = (cur.addresses || []).slice();
       const addrIn = body && body.address !== undefined;
       const heldIn = body && body.heldAt !== undefined;
       const memoIn = body && body.memo !== undefined;
-      if (!addrIn && !heldIn && !memoIn) return json({ error: "nothing_to_change" }, 400, cors);
-      let address = cur.address;
-      let memoVal = cur.memo || "";
+      const idIn = !!(body && body.id);
+      const removing = !!(body && (body.remove === true || (addrIn && (body.address === null || body.address === ""))));
+      if (!addrIn && !heldIn && !memoIn && !removing && !idIn) return json({ error: "nothing_to_change" }, 400, cors);
+
+      if (removing) {
+        let idx = idIn ? list.findIndex((e) => e.id === body.id) : (list.length === 1 ? 0 : -1);
+        if (idx < 0) return json({ error: "invalid_xrp_address" }, 400, cors);
+        if (!auth.fresh) return json({ error: "totp_not_configured" }, 503, cors);
+        const f = await auth.fresh(request, a.payload, body);
+        if (f.response) return f.response;
+        const removed = list[idx];
+        list.splice(idx, 1);
+        const next = await saveConfig(env, list);
+        memo.clear();
+        try { await env.OTP_KV.delete(LAST_KEY); } catch { /* ignore */ }
+        return json({ ok: true, ...publicCfg(next), removedId: removed.id, updatedAt: next.updatedAt, ...(f.sess || {}) }, 200, corsNs);
+      }
+
+      let address = null, memoVal = "";
       if (addrIn) {
         const raw = body.address;
-        if (raw === null || raw === "") { address = null; memoVal = ""; }
-        else {
-          if (typeof raw !== "string" && typeof raw !== "number") return json({ error: "invalid_xrp_address" }, 400, cors);
-          const parsed = await parseXrpDestination(raw, memoIn ? body.memo : "");
-          if (parsed.error) return json({ error: parsed.error, hint: memoHint(parsed.error) }, 400, cors);
-          address = parsed.address;
-          memoVal = parsed.memo;
-        }
+        if (typeof raw !== "string" && typeof raw !== "number") return json({ error: "invalid_xrp_address" }, 400, cors);
+        const parsed = await parseXrpDestination(raw, memoIn ? body.memo : "");
+        if (parsed.error) return json({ error: parsed.error, hint: memoHint(parsed.error) }, 400, cors);
+        address = parsed.address;
+        memoVal = parsed.memo;
       } else if (memoIn) {
         const m = normalizeXrpMemo(body.memo);
         if (m.error) return json({ error: m.error, hint: memoHint(m.error) }, 400, cors);
-        if (!address && m.memo) return json({ error: "invalid_xrp_address" }, 400, cors);
-        memoVal = address ? m.memo : "";
+        memoVal = m.memo;
       }
-      let heldAt = cur.heldAt || "";
-      if (heldIn) heldAt = cleanHeldAt(body.heldAt) || "";
-      if (!address) { heldAt = addrIn ? "" : heldAt; memoVal = ""; }
-      if (address === cur.address && heldAt === (cur.heldAt || "") && memoVal === (cur.memo || "")) return json({ error: "nothing_to_change" }, 400, cors);
-      if (!address && !cur.address) return json({ error: "nothing_to_change" }, 400, cors);
+
+      let idx = -1;
+      if (idIn) idx = list.findIndex((e) => e.id === body.id);
+      else if (address) idx = list.findIndex((e) => e.address === address);
+      else if (list.length === 1 && (heldIn || memoIn)) idx = 0;
+
+      if (idx < 0) {
+        if (!address) return json({ error: "invalid_xrp_address" }, 400, cors);
+        if (list.some((e) => e.address === address)) return json({ error: "duplicate_address", hint: "That XRP address is already in your list. Edit it instead." }, 400, cors);
+        if (list.length >= MAX_WALLET_ADDRS) return json({ error: "too_many_addresses", hint: "You can save up to " + MAX_WALLET_ADDRS + " XRP addresses." }, 400, cors);
+        if (!auth.fresh) return json({ error: "totp_not_configured" }, 503, cors);
+        const f = await auth.fresh(request, a.payload, body);
+        if (f.response) return f.response;
+        const heldAt = heldIn ? (cleanHeldAt(body.heldAt) || "") : "";
+        const entry = { id: newAddrId(), address, heldAt, memo: memoVal, enteredAmount: null, updatedAt: new Date().toISOString() };
+        list.push(entry);
+        const next = await saveConfig(env, list, entry.updatedAt);
+        memo.clear();
+        if (memoVal) { try { await env.OTP_KV.delete(LAST_KEY); } catch { /* ignore */ } }
+        return json({ ok: true, ...publicCfg(next, entry), updatedAt: next.updatedAt, ...(f.sess || {}) }, 200, corsNs);
+      }
+
+      const e = list[idx];
+      const nextAddr = address || e.address;
+      const nextMemo = addrIn || memoIn ? (address ? memoVal : (memoIn ? memoVal : e.memo)) : e.memo;
+      const nextHeld = heldIn ? ((cleanHeldAt(body.heldAt) || "") || (!idIn ? (e.heldAt || "") : "")) : (e.heldAt || "");
+      if (nextAddr === e.address && nextHeld === (e.heldAt || "") && nextMemo === (e.memo || "")) return json({ error: "nothing_to_change" }, 400, cors);
+      if (nextAddr !== e.address && list.some((x, i) => i !== idx && x.address === nextAddr)) return json({ error: "duplicate_address", hint: "That XRP address is already in your list. Edit it instead." }, 400, cors);
       if (!auth.fresh) return json({ error: "totp_not_configured" }, 503, cors);
       const f = await auth.fresh(request, a.payload, body);
       if (f.response) return f.response;
-      const next = { address, heldAt, memo: address ? memoVal : "", enteredAmount: address ? (cur.enteredAmount || null) : null, updatedAt: new Date().toISOString() };
-      await env.OTP_KV.put(CFG_KEY, JSON.stringify(next));
+      const entry = {
+        id: e.id, address: nextAddr, heldAt: nextHeld, memo: nextMemo,
+        enteredAmount: nextAddr === e.address ? (e.enteredAmount || null) : null,
+        updatedAt: new Date().toISOString(),
+      };
+      list[idx] = entry;
+      const next = await saveConfig(env, list, entry.updatedAt);
       memo.clear();
-      try { if (!address || memoVal) await env.OTP_KV.delete(LAST_KEY); } catch { /* ignore */ }
-      return json({ ok: true, ...publicCfg(next), updatedAt: next.updatedAt, ...(f.sess || {}) }, 200, corsNs);
+      if (nextMemo) { try { await env.OTP_KV.delete(LAST_KEY); } catch { /* ignore */ } }
+      return json({ ok: true, ...publicCfg(next, entry), updatedAt: next.updatedAt, ...(f.sess || {}) }, 200, corsNs);
     }
 
     if (path === "/wallet/xrp/amount" && request.method === "POST") {
       if (!(await rateLimit(env, "xrp-amount:" + a.payload.sub, 20, 3600))) return json({ error: "rate_limited" }, 429, cors);
       const cur = await loadConfig(env);
-      if (!cur.address) return json({ error: "invalid_xrp_address" }, 400, cors);
+      const list = (cur.addresses || []).slice();
+      if (!list.length) return json({ error: "invalid_xrp_address" }, 400, cors);
       let body = {};
       try { body = await request.json(); } catch { body = {}; }
+      const idx = body.id ? list.findIndex((e) => e.id === body.id) : (list.length === 1 ? 0 : -1);
+      if (idx < 0) return json({ error: "invalid_xrp_address", hint: "Choose which address this amount is for." }, 400, cors);
       const parsed = normalizeManualAmount(body && body.amount);
       if (parsed.error) return json({ error: parsed.error, hint: "Enter a positive XRP amount, up to 8 decimal places." }, 400, cors);
-      if (parsed.amount === (cur.enteredAmount || null)) return json({ error: "nothing_to_change" }, 400, cors);
+      if (parsed.amount === (list[idx].enteredAmount || null)) return json({ error: "nothing_to_change" }, 400, cors);
       if (!auth.fresh) return json({ error: "totp_not_configured" }, 503, cors);
       const f = await auth.fresh(request, a.payload, body);
       if (f.response) return f.response;
-      const next = { address: cur.address, heldAt: cur.heldAt || "", memo: cur.memo || "", enteredAmount: parsed.amount, updatedAt: new Date().toISOString() };
-      await env.OTP_KV.put(CFG_KEY, JSON.stringify(next));
+      const entry = { ...list[idx], enteredAmount: parsed.amount, updatedAt: new Date().toISOString() };
+      list[idx] = entry;
+      const next = await saveConfig(env, list, entry.updatedAt);
       memo.clear();
-      return json({ ok: true, ...publicCfg(next), enteredAmount: next.enteredAmount, updatedAt: next.updatedAt, ...(f.sess || {}) }, 200, corsNs);
+      return json({ ok: true, ...publicCfg(next, entry), enteredAmount: entry.enteredAmount, updatedAt: next.updatedAt, ...(f.sess || {}) }, 200, corsNs);
     }
 
     return json({ error: "not_found" }, 404, cors);

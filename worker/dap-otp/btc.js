@@ -3,7 +3,7 @@
 // There is NO key, NO signing and NO send path here. The Worker never sees or stores a private key or seed phrase.
 // Reads: owner session (same gate as GET /wallet). Changing the address needs a fresh 2FA check (auth.fresh), like the Allow list.
 
-import { readBtcXrpBalances, normalizeManualAmount, usesCoinbaseBalance } from "./coinbase.js";
+import { readBtcXrpBalances, normalizeManualAmount, isCoinbaseHeld, usesLedgerBalance, MAX_WALLET_ADDRS } from "./coinbase.js";
 
 const CFG_KEY = "wallet:btc-config";
 const LAST_KEY = "wallet:btc-last";
@@ -153,14 +153,75 @@ export function priceAt(rows, iso) {
   return rows[best][1];
 }
 
+
+function publicEntry(e) {
+  return {
+    id: (e && e.id) || "",
+    address: (e && e.address) || null,
+    heldAt: (e && e.heldAt) || "",
+    heldAtLabel: heldAtLabel(e && e.heldAt),
+    enteredAmount: (e && e.enteredAmount) || null,
+    updatedAt: (e && e.updatedAt) || null,
+    addressUrl: (e && e.address) ? ADDR_URL + e.address : "",
+  };
+}
+function publicCfg(cfg, focus) {
+  const list = (cfg && cfg.addresses) || [];
+  const e = focus || list[0] || null;
+  const base = e ? publicEntry(e) : { address: null, heldAt: "", heldAtLabel: "Not set", enteredAmount: null };
+  return {
+    configured: list.length > 0,
+    addresses: list.map(publicEntry),
+    address: base.address || null,
+    heldAt: base.heldAt || "",
+    heldAtLabel: base.heldAtLabel || "Not set",
+    enteredAmount: base.enteredAmount || null,
+  };
+}
+function balanceNoteFor(cfg) {
+  const place = (cfg && cfg.heldAt && String(cfg.heldAt).trim()) || "the exchange";
+  return "Balance held at " + place + "; view it there";
+}
+function newAddrId() {
+  try { return crypto.randomUUID(); } catch { return Date.now().toString(36) + Math.random().toString(36).slice(2, 10); }
+}
+function normalizeEntry(row) {
+  const address = normalizeBtcAddress(row && row.address);
+  if (!address) return null;
+  return {
+    id: String((row && row.id) || newAddrId()).slice(0, 64),
+    address,
+    heldAt: cleanHeldAt(row && row.heldAt) || "",
+    enteredAmount: normalizeManualAmount(row && row.enteredAmount).amount || null,
+    updatedAt: (row && row.updatedAt) || null,
+  };
+}
 async function loadConfig(env) {
   try {
     const c = JSON.parse((await env.OTP_KV.get(CFG_KEY)) || "null") || {};
-    const address = normalizeBtcAddress(c.address);
-    const heldAt = address ? (cleanHeldAt(c.heldAt) || "") : "";
-    const entered = address ? (normalizeManualAmount(c.enteredAmount).amount || null) : null;
-    return { address: address || null, heldAt, enteredAmount: entered, updatedAt: c.updatedAt || null };
-  } catch { return { address: null, heldAt: "", enteredAmount: null, updatedAt: null }; }
+    let list = [];
+    let migrated = false;
+    if (Array.isArray(c.addresses)) {
+      for (const row of c.addresses) {
+        const e = normalizeEntry(row);
+        if (e) list.push(e);
+        if (list.length >= MAX_WALLET_ADDRS) break;
+      }
+    } else if (c.address) {
+      const e = normalizeEntry(c);
+      if (e) { list = [e]; migrated = true; }
+    }
+    const updatedAt = c.updatedAt || (list[0] && list[0].updatedAt) || null;
+    if (migrated) {
+      await env.OTP_KV.put(CFG_KEY, JSON.stringify({ addresses: list, updatedAt: updatedAt || new Date().toISOString() }));
+    }
+    return { addresses: list, updatedAt };
+  } catch { return { addresses: [], updatedAt: null }; }
+}
+async function saveConfig(env, addresses, updatedAt) {
+  const at = updatedAt || new Date().toISOString();
+  await env.OTP_KV.put(CFG_KEY, JSON.stringify({ addresses, updatedAt: at }));
+  return { addresses, updatedAt: at };
 }
 
 const memo = new Map();
@@ -233,48 +294,121 @@ async function readActivity(env, address) {
 }
 
 /** Test hook: forget the short in-memory caches. */
+
 export function resetBtcMemo() { memo.clear(); priceMemo = { at: 0, v: null }; histMemo = { at: 0, rows: null }; }
 
-async function applyBtcExternalBalance(env, cfg, view) {
-  const entered = cfg.enteredAmount || null;
-  const out = {
-    ...view,
-    heldAt: cfg.heldAt || "",
-    heldAtLabel: heldAtLabel(cfg.heldAt),
-    enteredAmount: entered,
-    canSetAmount: false,
-    balanceSource: view.balanceSource || (view.balance ? "ledger" : null),
-    balanceLabel: view.balanceLabel || null,
-    coinbase: null,
-  };
-  if (!usesCoinbaseBalance(cfg)) return out;
-  let pack = { ok: false, error: "coinbase_not_configured", btc: null };
-  try { pack = await readBtcXrpBalances(env); } catch { pack = { ok: false, error: "coinbase_unreachable", btc: null }; }
-  out.coinbase = { ok: !!pack.ok, error: pack.ok ? ((pack.btc && Number.isFinite(pack.btc.amount)) ? null : "no_account") : (pack.error || "coinbase_error") };
+function usdOf(qty, price) {
+  return qty != null && price > 0 ? Math.round(qty * price * 100) / 100 : null;
+}
+function btcBal(qty) {
+  if (qty == null) return null;
+  const sats = Math.round(qty * SATS);
+  return { btc: qty, confirmedBtc: qty, pendingBtc: 0, totalSats: sats, confirmedSats: sats, pendingSats: 0 };
+}
+
+async function readAll(env, cfg) {
+  const list = cfg.addresses || [];
+  const extras = { ...publicCfg(cfg), chain: "bitcoin", symbol: "BTC", asOf: new Date().toISOString() };
+  if (!list.length) return { ...extras, txs: [], errors: [] };
+
+  const wantCb = list.some(isCoinbaseHeld);
+  let pack = { ok: false, error: wantCb ? "coinbase_not_configured" : null, btc: null };
+  if (wantCb) {
+    try { pack = await readBtcXrpBalances(env); } catch { pack = { ok: false, error: "coinbase_unreachable", btc: null }; }
+  }
   const cbAmt = pack.ok && pack.btc && Number.isFinite(pack.btc.amount) ? pack.btc.amount : null;
-  const price = out.priceUsd;
-  if (cbAmt != null) {
-    out.balance = { btc: cbAmt, confirmedBtc: cbAmt, pendingBtc: 0, totalSats: Math.round(cbAmt * SATS), confirmedSats: Math.round(cbAmt * SATS), pendingSats: 0 };
-    out.valueUsd = price > 0 ? Math.round(cbAmt * price * 100) / 100 : null;
-    out.balanceSource = "coinbase";
-    out.balanceLabel = "from Coinbase";
-    out.canSetAmount = false;
-    return out;
+  const coinbase = wantCb ? { ok: !!pack.ok, error: pack.ok ? ((cbAmt != null) ? null : "no_account") : (pack.error || "coinbase_error") } : null;
+
+  const rows = [];
+  const allTxs = [];
+  const errors = [];
+  let stale = false;
+  let total = 0;
+  let haveTotal = false;
+  let cbCounted = false;
+  let price = null;
+
+  for (const e of list) {
+    const row = { ...publicEntry(e), canSetAmount: false, balance: null, valueUsd: null, balanceSource: null, balanceLabel: null, balanceHeldElsewhere: false, balanceNote: null, txs: [], errors: [] };
+    if (isCoinbaseHeld(e)) {
+      row.balanceHeldElsewhere = true;
+      row.balanceNote = balanceNoteFor(e);
+      if (cbAmt != null) {
+        row.balanceSource = "coinbase";
+        row.balanceLabel = "from Coinbase";
+        if (!cbCounted) {
+          row.balance = btcBal(cbAmt);
+          row.showsCoinbaseTotal = true;
+          total += cbAmt; haveTotal = true; cbCounted = true;
+        } else {
+          row.includedInCoinbaseTotal = true;
+        }
+      } else if (e.enteredAmount != null) {
+        row.balance = btcBal(e.enteredAmount);
+        row.balanceSource = "entered";
+        row.balanceLabel = "Entered by you";
+        row.canSetAmount = true;
+        total += e.enteredAmount; haveTotal = true;
+      } else {
+        row.canSetAmount = true;
+      }
+    } else if (!usesLedgerBalance(e)) {
+      row.balanceHeldElsewhere = true;
+      row.balanceNote = balanceNoteFor(e);
+      if (e.enteredAmount != null) {
+        row.balance = btcBal(e.enteredAmount);
+        row.balanceSource = "entered";
+        row.balanceLabel = "Entered by you";
+        row.canSetAmount = true;
+        total += e.enteredAmount; haveTotal = true;
+      } else {
+        row.canSetAmount = true;
+      }
+    } else {
+      const v = await readView(env, e.address);
+      if (!(price > 0) && v.priceUsd > 0) price = v.priceUsd;
+      row.balance = v.balance || null;
+      row.valueUsd = v.valueUsd;
+      row.balanceSource = v.balance && v.balance.btc != null ? "ledger" : null;
+      row.txs = v.txs || [];
+      row.errors = v.errors || [];
+      if (v.errors && v.errors.length) errors.push(...v.errors);
+      if (v.stale) stale = true;
+      if (v.balance && v.balance.btc != null) { total += v.balance.btc; haveTotal = true; }
+      for (const tx of row.txs) allTxs.push({ ...tx, address: e.address });
+    }
+    rows.push(row);
   }
-  if (out.balance && out.balance.btc != null) {
-    out.balanceSource = "ledger";
-    return out;
+  if (!(price > 0) && haveTotal) {
+    try { price = await btcPrice(); } catch { price = null; }
   }
-  if (entered != null) {
-    out.balance = { btc: entered, confirmedBtc: entered, pendingBtc: 0, totalSats: Math.round(entered * SATS), confirmedSats: Math.round(entered * SATS), pendingSats: 0 };
-    out.valueUsd = price > 0 ? Math.round(entered * price * 100) / 100 : null;
-    out.balanceSource = "entered";
-    out.balanceLabel = "Entered by you";
-    out.canSetAmount = true;
-    return out;
+  for (const row of rows) {
+    const qty = row.balance && row.balance.btc;
+    if (row.valueUsd == null && qty != null) row.valueUsd = usdOf(qty, price);
   }
-  out.canSetAmount = true;
-  return out;
+  allTxs.sort((a, b) => String(b.at || "9") < String(a.at || "9") ? -1 : 1);
+  const first = rows[0];
+  const labels = [...new Set(rows.map((r) => r.balanceLabel).filter(Boolean))];
+  return {
+    ...extras,
+    addresses: rows,
+    address: first.address,
+    heldAt: first.heldAt,
+    heldAtLabel: first.heldAtLabel,
+    addressUrl: first.addressUrl,
+    balance: haveTotal ? btcBal(total) : null,
+    priceUsd: price > 0 ? price : null,
+    valueUsd: haveTotal ? usdOf(total, price) : null,
+    balanceSource: labels.length === 1 ? rows.find((r) => r.balanceLabel).balanceSource : (haveTotal ? "combined" : null),
+    balanceLabel: labels.length === 1 ? labels[0] : (labels.length > 1 ? labels.join(" + ") : null),
+    canSetAmount: rows.some((r) => r.canSetAmount),
+    coinbase,
+    txs: allTxs.slice(0, VIEW_TXS),
+    errors: [...new Set(errors)],
+    stale,
+    balanceHeldElsewhere: rows.every((r) => r.balanceHeldElsewhere),
+    balanceNote: haveTotal ? null : (rows.find((r) => r.balanceNote) || {}).balanceNote || null,
+  };
 }
 
 export function createBtcRoutes({ json, rateLimit }) {
@@ -286,17 +420,29 @@ export function createBtcRoutes({ json, rateLimit }) {
 
     if (path === "/wallet/btc" && request.method === "GET") {
       const cfg = await loadConfig(env);
-      if (!cfg.address) return json({ configured: false, address: null, heldAt: "", heldAtLabel: "Not set", txs: [], errors: [] }, 200, corsNs);
-      if (url.searchParams.get("config") === "1") return json({ configured: true, address: cfg.address, heldAt: cfg.heldAt || "", heldAtLabel: heldAtLabel(cfg.heldAt), updatedAt: cfg.updatedAt }, 200, corsNs);
-      const view = await readView(env, cfg.address);
-      return json(await applyBtcExternalBalance(env, cfg, view), 200, corsNs);
+      if (!(cfg.addresses && cfg.addresses.length)) return json({ ...publicCfg(cfg), txs: [], errors: [] }, 200, corsNs);
+      if (url.searchParams.get("config") === "1") return json({ ...publicCfg(cfg), updatedAt: cfg.updatedAt }, 200, corsNs);
+      return json(await readAll(env, cfg), 200, corsNs);
     }
 
     if (path === "/wallet/btc/activity" && request.method === "GET") {
       const cfg = await loadConfig(env);
-      if (!cfg.address) return json({ configured: false, txs: [], heldAt: "", heldAtLabel: "Not set", errors: [] }, 200, corsNs);
-      const act = await readActivity(env, cfg.address);
-      return json({ ...act, address: cfg.address, heldAt: cfg.heldAt || "", heldAtLabel: heldAtLabel(cfg.heldAt), chain: "bitcoin", symbol: "BTC" }, 200, corsNs);
+      if (!(cfg.addresses && cfg.addresses.length)) return json({ ...publicCfg(cfg), txs: [], heldAt: "", heldAtLabel: "Not set", errors: [] }, 200, corsNs);
+      const ledger = (cfg.addresses || []).filter(usesLedgerBalance);
+      if (!ledger.length) {
+        return json({ ...publicCfg(cfg), chain: "bitcoin", symbol: "BTC", txs: [], errors: [], stale: false, truncated: false, balanceHeldElsewhere: true, balanceNote: balanceNoteFor(cfg.addresses[0]) }, 200, corsNs);
+      }
+      const all = [];
+      const errors = [];
+      let truncated = false;
+      for (const e of ledger) {
+        const act = await readActivity(env, e.address);
+        for (const tx of (act.txs || [])) all.push({ ...tx, address: e.address, heldAt: e.heldAt || "" });
+        errors.push(...(act.errors || []));
+        if (act.truncated) truncated = true;
+      }
+      all.sort((a, b) => String(b.at || "") < String(a.at || "") ? -1 : 1);
+      return json({ ...publicCfg(cfg), address: ledger[0].address, heldAt: ledger[0].heldAt || "", heldAtLabel: heldAtLabel(ledger[0].heldAt), chain: "bitcoin", symbol: "BTC", asOf: new Date().toISOString(), txs: all, errors: [...new Set(errors)], truncated }, 200, corsNs);
     }
 
     if (path === "/wallet/btc/address" && request.method === "POST") {
@@ -304,52 +450,96 @@ export function createBtcRoutes({ json, rateLimit }) {
       let body = {};
       try { body = await request.json(); } catch { body = {}; }
       const cur = await loadConfig(env);
+      const list = (cur.addresses || []).slice();
       const addrIn = body && body.address !== undefined;
       const heldIn = body && body.heldAt !== undefined;
-      if (!addrIn && !heldIn) return json({ error: "nothing_to_change" }, 400, cors);
-      let address = cur.address;
+      const idIn = !!(body && body.id);
+      const removing = !!(body && (body.remove === true || (addrIn && (body.address === null || body.address === ""))));
+      if (!addrIn && !heldIn && !removing && !idIn) return json({ error: "nothing_to_change" }, 400, cors);
+
+      if (removing) {
+        const idx = idIn ? list.findIndex((e) => e.id === body.id) : (list.length === 1 ? 0 : -1);
+        if (idx < 0) return json({ error: "invalid_btc_address" }, 400, cors);
+        if (!auth.fresh) return json({ error: "totp_not_configured" }, 503, cors);
+        const f = await auth.fresh(request, a.payload, body);
+        if (f.response) return f.response;
+        const removed = list[idx];
+        list.splice(idx, 1);
+        const next = await saveConfig(env, list);
+        memo.clear();
+        return json({ ok: true, ...publicCfg(next), removedId: removed.id, updatedAt: next.updatedAt, ...(f.sess || {}) }, 200, corsNs);
+      }
+
+      let address = null;
       if (addrIn) {
         const raw = body.address;
-        if (raw === null || raw === "") address = null;
-        else {
-          if (typeof raw !== "string") return json({ error: "invalid_btc_address" }, 400, cors);
-          const t = raw.trim();
-          if (/^(1|3)[1-9A-HJ-NP-Za-km-z]{25,40}$/.test(t)) return json({ error: "btc_not_segwit" }, 400, cors);
-          if (/^0x/i.test(t) || /^(tb1|bcrt1)/i.test(t)) return json({ error: "invalid_btc_address" }, 400, cors);
-          address = normalizeBtcAddress(t);
-          if (!address) return json({ error: "invalid_btc_address" }, 400, cors);
-        }
+        if (typeof raw !== "string") return json({ error: "invalid_btc_address" }, 400, cors);
+        const t = raw.trim();
+        if (/^(1|3)[1-9A-HJ-NP-Za-km-z]{25,40}$/.test(t)) return json({ error: "btc_not_segwit" }, 400, cors);
+        if (/^0x/i.test(t) || /^(tb1|bcrt1)/i.test(t)) return json({ error: "invalid_btc_address" }, 400, cors);
+        address = normalizeBtcAddress(t);
+        if (!address) return json({ error: "invalid_btc_address" }, 400, cors);
       }
-      let heldAt = cur.heldAt || "";
-      if (heldIn) heldAt = cleanHeldAt(body.heldAt) || "";
-      if (!address) heldAt = addrIn ? "" : heldAt;
-      if (address === cur.address && heldAt === (cur.heldAt || "")) return json({ error: "nothing_to_change" }, 400, cors);
-      if (!address && !cur.address) return json({ error: "nothing_to_change" }, 400, cors);
+
+      let idx = -1;
+      if (idIn) idx = list.findIndex((e) => e.id === body.id);
+      else if (address) idx = list.findIndex((e) => e.address === address);
+      else if (list.length === 1 && heldIn) idx = 0;
+
+      if (idx < 0) {
+        if (!address) return json({ error: "invalid_btc_address" }, 400, cors);
+        if (list.some((e) => e.address === address)) return json({ error: "duplicate_address", hint: "That Bitcoin address is already in your list. Edit it instead." }, 400, cors);
+        if (list.length >= MAX_WALLET_ADDRS) return json({ error: "too_many_addresses", hint: "You can save up to " + MAX_WALLET_ADDRS + " Bitcoin addresses." }, 400, cors);
+        if (!auth.fresh) return json({ error: "totp_not_configured" }, 503, cors);
+        const f = await auth.fresh(request, a.payload, body);
+        if (f.response) return f.response;
+        const heldAt = heldIn ? (cleanHeldAt(body.heldAt) || "") : "";
+        const entry = { id: newAddrId(), address, heldAt, enteredAmount: null, updatedAt: new Date().toISOString() };
+        list.push(entry);
+        const next = await saveConfig(env, list, entry.updatedAt);
+        memo.clear();
+        return json({ ok: true, ...publicCfg(next, entry), updatedAt: next.updatedAt, ...(f.sess || {}) }, 200, corsNs);
+      }
+
+      const e = list[idx];
+      const nextAddr = address || e.address;
+      const nextHeld = heldIn ? ((cleanHeldAt(body.heldAt) || "") || (!idIn ? (e.heldAt || "") : "")) : (e.heldAt || "");
+      if (nextAddr === e.address && nextHeld === (e.heldAt || "")) return json({ error: "nothing_to_change" }, 400, cors);
+      if (nextAddr !== e.address && list.some((x, i) => i !== idx && x.address === nextAddr)) return json({ error: "duplicate_address", hint: "That Bitcoin address is already in your list. Edit it instead." }, 400, cors);
       if (!auth.fresh) return json({ error: "totp_not_configured" }, 503, cors);
       const f = await auth.fresh(request, a.payload, body);
       if (f.response) return f.response;
-      const next = { address, heldAt, enteredAmount: address ? (cur.enteredAmount || null) : null, updatedAt: new Date().toISOString() };
-      await env.OTP_KV.put(CFG_KEY, JSON.stringify(next));
+      const entry = {
+        id: e.id, address: nextAddr, heldAt: nextHeld,
+        enteredAmount: nextAddr === e.address ? (e.enteredAmount || null) : null,
+        updatedAt: new Date().toISOString(),
+      };
+      list[idx] = entry;
+      const next = await saveConfig(env, list, entry.updatedAt);
       memo.clear();
-      return json({ ok: true, configured: !!address, address, heldAt, heldAtLabel: heldAtLabel(heldAt), updatedAt: next.updatedAt, ...(f.sess || {}) }, 200, corsNs);
+      return json({ ok: true, ...publicCfg(next, entry), updatedAt: next.updatedAt, ...(f.sess || {}) }, 200, corsNs);
     }
 
     if (path === "/wallet/btc/amount" && request.method === "POST") {
       if (!(await rateLimit(env, "btc-amount:" + a.payload.sub, 20, 3600))) return json({ error: "rate_limited" }, 429, cors);
       const cur = await loadConfig(env);
-      if (!cur.address) return json({ error: "invalid_btc_address" }, 400, cors);
+      const list = (cur.addresses || []).slice();
+      if (!list.length) return json({ error: "invalid_btc_address" }, 400, cors);
       let body = {};
       try { body = await request.json(); } catch { body = {}; }
+      const idx = body.id ? list.findIndex((e) => e.id === body.id) : (list.length === 1 ? 0 : -1);
+      if (idx < 0) return json({ error: "invalid_btc_address", hint: "Choose which address this amount is for." }, 400, cors);
       const parsed = normalizeManualAmount(body && body.amount);
       if (parsed.error) return json({ error: parsed.error, hint: "Enter a positive Bitcoin amount, up to 8 decimal places." }, 400, cors);
-      if (parsed.amount === (cur.enteredAmount || null)) return json({ error: "nothing_to_change" }, 400, cors);
+      if (parsed.amount === (list[idx].enteredAmount || null)) return json({ error: "nothing_to_change" }, 400, cors);
       if (!auth.fresh) return json({ error: "totp_not_configured" }, 503, cors);
       const f = await auth.fresh(request, a.payload, body);
       if (f.response) return f.response;
-      const next = { address: cur.address, heldAt: cur.heldAt || "", enteredAmount: parsed.amount, updatedAt: new Date().toISOString() };
-      await env.OTP_KV.put(CFG_KEY, JSON.stringify(next));
+      const entry = { ...list[idx], enteredAmount: parsed.amount, updatedAt: new Date().toISOString() };
+      list[idx] = entry;
+      const next = await saveConfig(env, list, entry.updatedAt);
       memo.clear();
-      return json({ ok: true, configured: true, address: next.address, heldAt: next.heldAt, heldAtLabel: heldAtLabel(next.heldAt), enteredAmount: next.enteredAmount, updatedAt: next.updatedAt, ...(f.sess || {}) }, 200, corsNs);
+      return json({ ok: true, ...publicCfg(next, entry), enteredAmount: entry.enteredAmount, updatedAt: next.updatedAt, ...(f.sess || {}) }, 200, corsNs);
     }
 
     return json({ error: "not_found" }, 404, cors);

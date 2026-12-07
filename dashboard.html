@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=67" />
+  <link rel="stylesheet" href="styles.css?v=68" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -143,7 +143,8 @@
               <button type="button" class="btn-ghost" id="btc-set-btn">Set amount</button>
               <button type="button" class="btn-ghost" id="btc-edit-btn" hidden>Edit</button>
             </div>
-            <div class="wallet-recv coin-addr">
+            <ul class="coin-addr-list" id="btc-addr-list" hidden></ul>
+            <div class="wallet-recv coin-addr" id="btc-addr-box">
               <div class="wallet-recv-row">
                 <code id="btc-addr"></code>
                 <button type="button" id="btc-copy">Copy</button>
@@ -179,6 +180,7 @@
               <button type="button" class="btn-ghost" id="xrp-set-btn">Set amount</button>
               <button type="button" class="btn-ghost" id="xrp-edit-btn" hidden>Edit</button>
             </div>
+            <ul class="coin-addr-list" id="xrp-addr-list" hidden></ul>
             <div id="xrp-memo-box" hidden>
               <div class="alert warn coin-memo-warn" role="status">
                 <p>Always include memo <strong id="xrp-memo-val"></strong> when sending XRP to this address. If you leave the memo out, the funds can be delayed or lost.</p>
@@ -549,6 +551,10 @@
         <div class="sym"><span class="ico" aria-hidden="true">↓</span><div><b id="rv-title">Receive</b><small id="rv-sub">Scan this address</small></div></div>
         <button type="button" id="rv-close" class="trade-close" aria-label="Close receive">×</button>
       </div>
+      <div id="rv-pick-box" hidden>
+        <label class="wd-amt" for="rv-pick">Address</label>
+        <select id="rv-pick" class="sw-sel"></select>
+      </div>
       <label class="wd-amt" for="rv-net" id="rv-net-label">Network</label>
       <select id="rv-net" class="sw-sel"></select>
       <p class="rv-net-name" id="rv-net-name"></p>
@@ -669,6 +675,6 @@
   </div>
   <div class="toast" id="toast" role="status" hidden></div>
   <script src="qrcode-generator.js?v=55"></script>
-  <script type="module" src="dashboard.js?v=67"></script>
+  <script type="module" src="dashboard.js?v=68"></script>
 </body>
 </html>

@@ -7,7 +7,7 @@ import {
   turboTaxCsvFromReport, turboTaxCsvFromViewOnly, viewOnlyCard, moneyText,
   RH_NOTE, WATCH_NOTE, VIEW_ONLY_MARK, TT_FORM_SUBTITLE, NOT_TAX_ADVICE, METHODS, DEFAULT_METHOD, canonMethod,
   formsYear,
-} from "./taxes-lib.js?v=60";
+} from "./taxes-lib.js?v=61";
 
 const $ = (id) => document.getElementById(id);
 const LS_SETTINGS = "dap.taxSettings";

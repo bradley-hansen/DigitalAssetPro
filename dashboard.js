@@ -2944,11 +2944,92 @@ function syncCoinCards() {
   const on = acctMode === "wallet";
   for (const id of ["btc-card", "xrp-card", "cash-card"]) { const c = $(id); if (c) c.hidden = !on; }
 }
+
+function coinEntries(v) {
+  if (v && Array.isArray(v.addresses) && v.addresses.length) return v.addresses;
+  if (v && v.address) return [{ ...v, id: v.id || "" }];
+  return [];
+}
+function paintCoinBreakdown(kind, v) {
+  const isBtc = kind === "btc";
+  const ul = $(isBtc ? "btc-addr-list" : "xrp-addr-list");
+  const single = $(isBtc ? "btc-addr-box" : null);
+  if (single) single.hidden = true;
+  const memoBox = $("xrp-memo-box");
+  if (memoBox && !isBtc) memoBox.hidden = true;
+  const legacyAddr = $(isBtc ? "btc-addr" : "xrp-addr");
+  if (legacyAddr && !isBtc) {
+    const wrap = legacyAddr.closest(".wallet-recv");
+    if (wrap) wrap.hidden = true;
+  }
+  if (!ul) return;
+  const entries = coinEntries(v);
+  ul.replaceChildren();
+  ul.hidden = !entries.length;
+  for (const e of entries) {
+    const item = document.createElement("li");
+    item.className = "coin-addr-item";
+    const row = document.createElement("div");
+    row.className = "coin-addr-row";
+    const held = document.createElement("span");
+    held.className = "held";
+    held.textContent = (e.heldAt && String(e.heldAt).trim()) || "Not set";
+    const code = document.createElement("code");
+    code.textContent = shortAddr(e.address);
+    code.title = e.address;
+    const copy = document.createElement("button");
+    copy.type = "button"; copy.className = "btn-ghost"; copy.textContent = "Copy";
+    copy.addEventListener("click", async () => {
+      const ok = await copyText(e.address);
+      copy.textContent = ok ? "Copied" : "Copy failed";
+      setTimeout(() => { copy.textContent = "Copy"; }, 1500);
+    });
+    row.append(held, code, copy);
+    if (!isBtc && e.memo) {
+      const mem = document.createElement("span"); mem.textContent = "Memo " + e.memo;
+      const cm = document.createElement("button"); cm.type = "button"; cm.className = "btn-ghost"; cm.textContent = "Copy memo";
+      cm.addEventListener("click", async () => {
+        const ok = await copyText(e.memo);
+        cm.textContent = ok ? "Copied" : "Copy failed";
+        setTimeout(() => { cm.textContent = "Copy memo"; }, 1500);
+      });
+      row.append(mem, cm);
+    }
+    const qty = isBtc ? (e.balance && e.balance.btc) : (e.balance && (e.balance.xrp != null ? e.balance.xrp : e.balance.btc));
+    if (qty != null && !e.includedInCoinbaseTotal) {
+      const amt = document.createElement("span");
+      amt.textContent = (isBtc ? btcFmt(qty) + " BTC" : xrpFmt(qty) + " XRP") + (e.balanceLabel ? " · " + e.balanceLabel : "");
+      row.append(amt);
+    } else if (e.includedInCoinbaseTotal) {
+      const amt = document.createElement("span"); amt.className = "muted"; amt.textContent = "included in Coinbase total";
+      row.append(amt);
+    }
+    if (e.canSetAmount) {
+      const btn = document.createElement("button");
+      btn.type = "button"; btn.className = "btn-ghost";
+      btn.textContent = e.balanceSource === "entered" ? "Edit" : "Set amount";
+      btn.addEventListener("click", () => openSetAmount(kind, e.id, e));
+      row.append(btn);
+    }
+    item.append(row);
+    if (!isBtc && e.memo) {
+      const note = document.createElement("p");
+      note.className = "coin-addr-memo-note";
+      note.textContent = "Always include memo " + e.memo + " when sending XRP to this address.";
+      item.append(note);
+    }
+    ul.append(item);
+  }
+}
+function coinConfigured(v) {
+  return !!(v && v.configured && (v.address || (v.addresses && v.addresses.length)));
+}
+
 function renderBtcCard() {
   const card = $("btc-card");
   if (!card) return;
   const v = btcView;
-  const configured = !!(v && v.configured && v.address);
+  const configured = coinConfigured(v);
   $("btc-empty").hidden = !(btcLoaded && !configured);
   $("btc-body").hidden = !configured;
   if (!btcLoaded && !configured) { $("btc-empty").hidden = true; }
@@ -2958,14 +3039,10 @@ function renderBtcCard() {
   $("btc-usd").textContent = v.valueUsd != null ? money(v.valueUsd) : (btcHas && v.balance.btc === 0 ? "$0.00" : "");
   const btcSrc = $("btc-bal-src");
   if (btcSrc) { btcSrc.hidden = !v.balanceLabel; btcSrc.textContent = v.balanceLabel || ""; }
-  const btcSet = $("btc-set"), btcSetBtn = $("btc-set-btn"), btcEdit = $("btc-edit-btn");
-  if (btcSet) {
-    btcSet.hidden = !v.canSetAmount;
-    if (btcSetBtn) btcSetBtn.hidden = !!(v.canSetAmount && v.balanceSource === "entered");
-    if (btcEdit) btcEdit.hidden = !(v.canSetAmount && v.balanceSource === "entered");
-  }
+  const btcSet = $("btc-set"); if (btcSet) btcSet.hidden = true;
+  paintCoinBreakdown("btc", v);
   const code = $("btc-addr");
-  code.textContent = shortAddr(v.address); code.title = v.address; code.dataset.full = v.address;
+  if (code) { code.textContent = shortAddr(v.address); code.title = v.address; code.dataset.full = v.address; }
   const txs = Array.isArray(v.txs) ? v.txs : [];
   const list = $("btc-tx-list"), empty = $("btc-tx-empty");
   if (!txs.length) {
@@ -3027,7 +3104,7 @@ function renderXrpCard() {
   const card = $("xrp-card");
   if (!card) return;
   const v = xrpView;
-  const configured = !!(v && v.configured && v.address);
+  const configured = coinConfigured(v);
   $("xrp-empty").hidden = !(xrpLoaded && !configured);
   $("xrp-body").hidden = !configured;
   if (!xrpLoaded && !configured) { $("xrp-empty").hidden = true; }
@@ -3061,29 +3138,20 @@ function renderXrpCard() {
   }
   const xrpSrc = $("xrp-bal-src");
   if (xrpSrc) { xrpSrc.hidden = !v.balanceLabel; xrpSrc.textContent = v.balanceLabel || ""; }
-  const xrpSet = $("xrp-set"), xrpSetBtn = $("xrp-set-btn"), xrpEdit = $("xrp-edit-btn");
-  if (xrpSet) {
-    xrpSet.hidden = !v.canSetAmount;
-    if (xrpSetBtn) xrpSetBtn.hidden = !!(v.canSetAmount && v.balanceSource === "entered");
-    if (xrpEdit) xrpEdit.hidden = !(v.canSetAmount && v.balanceSource === "entered");
-  }
-  const box = $("xrp-memo-box");
-  if (box) {
-    box.hidden = !shared;
-    if (shared) {
-      if ($("xrp-memo-val")) $("xrp-memo-val").textContent = v.memo;
-      if ($("xrp-memo")) $("xrp-memo").textContent = v.memo;
-    }
-  }
+  const xrpSet = $("xrp-set"); if (xrpSet) xrpSet.hidden = true;
+  paintCoinBreakdown("xrp", v);
+  const box = $("xrp-memo-box"); if (box) box.hidden = true;
   const code = $("xrp-addr");
-  code.textContent = shortAddr(v.address); code.title = v.address; code.dataset.full = v.address;
+  if (code) { code.textContent = shortAddr(v.address); code.title = v.address; code.dataset.full = v.address; }
   const txs = Array.isArray(v.txs) ? v.txs : [];
   const list = $("xrp-tx-list"), empty = $("xrp-tx-empty");
   if (!txs.length) {
     list.hidden = true; list.replaceChildren();
     empty.hidden = false;
-    empty.textContent = shared
-      ? ("Activity is at " + place + "; it isn't listed here.")
+    const elsewhere = (coinEntries(v).length && coinEntries(v).every((e) => e.balanceHeldElsewhere || e.memo)) || shared;
+    const places = [...new Set(coinEntries(v).map((e) => (e.heldAt && String(e.heldAt).trim()) || "").filter(Boolean))];
+    empty.textContent = elsewhere
+      ? ("Activity is at " + (places.join(" and ") || place) + "; it isn't listed here.")
       : ((v.errors || []).includes("transactions") ? "Couldn't load transactions. Try again in a moment." : "No transactions yet.");
   } else {
     list.replaceChildren(...txs.map(xrpTxRow));
@@ -3136,15 +3204,18 @@ function saPreferredMethod(st) {
   if (st) return "recovery";
   return "";
 }
-function openSetAmount(kind) {
+function openSetAmount(kind, id, entry) {
   const isXrp = kind === "xrp";
   const view = isXrp ? xrpView : btcView;
-  if (!view || !view.address) return;
-  $("sa-title").textContent = isXrp ? "Set XRP amount" : "Set Bitcoin amount";
-  $("sa-sub").textContent = "View only. Enter the amount you hold at " + ((view.heldAt && String(view.heldAt).trim()) || "Coinbase") + ", then confirm with a 2FA code.";
-  $("sa-amt-label").textContent = isXrp ? "XRP amount" : "Bitcoin amount";
-  $("sa-amt").value = view.enteredAmount != null ? String(view.enteredAmount) : (view.balance && (isXrp ? view.balance.xrp : view.balance.btc) != null && view.balanceSource === "entered" ? String(isXrp ? view.balance.xrp : view.balance.btc) : "");
+  const row = entry || coinEntries(view).find((e) => e.id === id) || coinEntries(view)[0] || view;
+  if (!view || !row || !row.address) return;
   $("sa").dataset.kind = kind;
+  $("sa").dataset.id = row.id || id || "";
+  $("sa-title").textContent = isXrp ? "Set XRP amount" : "Set Bitcoin amount";
+  $("sa-sub").textContent = "View only. Enter the amount you hold at " + ((row.heldAt && String(row.heldAt).trim()) || "the exchange") + ", then confirm with a 2FA code.";
+  $("sa-amt-label").textContent = isXrp ? "XRP amount" : "Bitcoin amount";
+  const amt = row.enteredAmount != null ? row.enteredAmount : (row.balance && row.balanceSource === "entered" ? (isXrp ? row.balance.xrp : row.balance.btc) : null);
+  $("sa-amt").value = amt != null ? String(amt) : "";
   askSetAmount();
 }
 async function askSetAmount() {
@@ -3185,6 +3256,7 @@ async function saveSetAmount() {
   const sel = $("sa-method");
   const path = kind === "btc" ? "/wallet/btc/amount" : "/wallet/xrp/amount";
   const body = { amount };
+  const amtId = $("sa").dataset.id; if (amtId) body.id = amtId;
   const send = async (extra) => mfaApi(currentUser, path, { ...body, ...extra });
   let r = await send({});
   if (r.ok) { closeSheet("sa"); if (kind === "btc") loadBtc(); else loadXrp(); toast("Amount saved."); return; }
@@ -3494,10 +3566,19 @@ const RECV_NET = {
   evm: { name: "BNB Smart Chain, Ethereum, and Base", warn: "This same address works on BNB Smart Chain, Ethereum, and Base. Send only those EVM assets here. Don't send Solana, TON, or Bitcoin." },
 };
 const rv = { open: false, opener: null, nets: [], chain: null, sym: null };
+function recvPicked(chain) {
+  const view = chain === "btc" ? btcView : chain === "xrp" ? xrpView : null;
+  const entries = coinEntries(view);
+  if (!entries.length) return null;
+  if (rv.pickId) return entries.find((e) => e.id === rv.pickId) || entries[0];
+  return entries[0];
+}
 function recvAddress(chain) {
   const v = walletView || {};
-  if (chain === "btc") return (btcView && btcView.address) || "";
-  if (chain === "xrp") return (xrpView && xrpView.address) || "";
+  if (chain === "btc" || chain === "xrp") {
+    const row = recvPicked(chain);
+    return (row && row.address) || "";
+  }
   if (chain === "solana") return v.solAddress || "";
   return v.address || "";
 }
@@ -3529,7 +3610,8 @@ function renderRecvSheet() {
   const meta = RECV_NET[chain] || { name: (chain || "").toUpperCase(), warn: "Send only assets for this network here." };
   const addr = recvAddress(chain === "evm" ? "eth" : chain);
   $("rv-net-name").textContent = meta.name;
-  const xrpMemo = chain === "xrp" && xrpView && xrpView.memo ? String(xrpView.memo) : "";
+  const picked = (chain === "btc" || chain === "xrp") ? recvPicked(chain) : null;
+  const xrpMemo = chain === "xrp" && picked && picked.memo ? String(picked.memo) : "";
   if (xrpMemo) {
     $("rv-warn").textContent = "Always include memo " + xrpMemo + " when sending XRP to this address. If you leave the memo out, the funds can be delayed or lost. Send only XRP. Don't send Bitcoin, ETH, BNB, or Solana to this QR.";
     $("rv-warn").hidden = false;
@@ -3562,6 +3644,26 @@ function openReceive({ sym, chain, nets, title } = {}) {
   }
   sel.value = rv.chain;
   $("rv-title").textContent = title || (sym ? "Receive " + sym : "Receive");
+  const pickBox = $("rv-pick-box"), pick = $("rv-pick");
+  const coin = (rv.chain === "btc" || rv.chain === "xrp") ? rv.chain : null;
+  const entries = coin ? coinEntries(coin === "btc" ? btcView : xrpView) : [];
+  if (pickBox && pick) {
+    pick.replaceChildren();
+    if (entries.length > 1) {
+      for (const e of entries) {
+        const o = document.createElement("option");
+        o.value = e.id || e.address;
+        o.textContent = ((e.heldAt && String(e.heldAt).trim()) || "Address") + " · " + shortAddr(e.address) + (e.memo ? " · memo " + e.memo : "");
+        pick.append(o);
+      }
+      if (!rv.pickId || ![...pick.options].some((o) => o.value === rv.pickId)) rv.pickId = entries[0].id || entries[0].address;
+      pick.value = rv.pickId;
+      pickBox.hidden = false;
+    } else {
+      rv.pickId = entries[0] ? (entries[0].id || "") : "";
+      pickBox.hidden = true;
+    }
+  }
   rv.opener = document.activeElement;
   openSheet("rv");
   rv.open = true;
@@ -3576,6 +3678,9 @@ function initReceive() {
   $("rv").addEventListener("click", (e) => { if (e.target === $("rv")) closeReceive(); });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("rv").hidden) closeReceive(); });
   $("rv-net").addEventListener("change", () => { rv.chain = $("rv-net").value; renderRecvSheet(); });
+  const rvp = $("rv-pick");
+  if (rvp) rvp.addEventListener("change", () => { rv.pickId = rvp.value; renderRecvSheet(); });
+
   $("rv-copy").addEventListener("click", async () => {
     const addr = recvAddress(rv.chain === "evm" ? "eth" : rv.chain);
     const ok = addr && await copyText(addr);
@@ -3586,7 +3691,7 @@ function initReceive() {
   });
   const rvm = $("rv-memo-copy");
   if (rvm) rvm.addEventListener("click", async () => {
-    const tag = xrpView && xrpView.memo;
+    const tag = (recvPicked("xrp") && recvPicked("xrp").memo) || (xrpView && xrpView.memo);
     const ok = tag && await copyText(tag);
     $("rv-msg").textContent = ok ? "Memo copied." : "Couldn't copy the memo.";
     $("rv-msg").hidden = false;

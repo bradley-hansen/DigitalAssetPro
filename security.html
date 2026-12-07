@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=67" />
+  <link rel="stylesheet" href="styles.css?v=68" />
   <!-- Small QR code library (renders the authenticator-app QR locally, in the browser) -->
   <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
@@ -220,37 +220,35 @@
         </div>
       </section>
 
-      <!-- Bitcoin wallet address (view only): the public address is saved in the dap-otp Worker; a fresh 2FA check is required -->
+      <!-- Bitcoin wallet addresses (view only): public addresses in the dap-otp Worker; a fresh 2FA check is required -->
       <section class="card sec-card" id="bitcoin">
-        <h2>Bitcoin wallet address</h2>
-        <p class="sub">The address your dashboard Bitcoin card reads. Paste your <b>public</b> native SegWit address (starts with <b>bc1q</b> or <b>bc1p</b>) from a wallet you made yourself. <b>Never paste a private key or seed phrase here.</b> This is view only: the dashboard can't send Bitcoin. Changing it needs a 2FA check. Activity here is not counted on the Taxes totals; you can label where it's held (for example Coinbase).</p>
-        <p class="sub" id="btc-cur" hidden></p>
+        <h2>Bitcoin wallet addresses</h2>
+        <p class="sub">Paste a <b>public</b> native SegWit address (starts with <b>bc1q</b> or <b>bc1p</b>). You can save more than one — for example one at Coinbase and one at Robinhood. <b>Never paste a private key or seed phrase here.</b> This is view only: the dashboard can't send Bitcoin. Adding or changing an address needs a 2FA check. These addresses are not counted on the Taxes totals.</p>
         <div class="setup" id="btc-form">
+          <h3 class="sec-add-title" id="btc-form-title">Add a Bitcoin address</h3>
           <div class="field"><label for="btc-input">Bitcoin address</label><input id="btc-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="bc1q…" /></div>
-          <div class="field"><label for="btc-held">Held at</label><input id="btc-held" type="text" maxlength="40" autocomplete="off" placeholder="Coinbase, Ledger, … (optional)" /></div>
+          <div class="field"><label for="btc-held">Held at</label><input id="btc-held" type="text" list="btc-held-list" maxlength="40" autocomplete="off" placeholder="Coinbase, Robinhood, or other" /><datalist id="btc-held-list"><option value="Coinbase"></option><option value="Robinhood"></option></datalist></div>
           <div id="btc-error" class="alert error" role="alert" hidden></div>
-          <div class="sec-actions"><button id="btc-save" class="btn-primary" type="button">Save Bitcoin address</button><button id="btc-remove" class="btn-danger" type="button" hidden>Remove address</button></div>
+          <div class="sec-actions"><button id="btc-save" class="btn-primary" type="button">Save Bitcoin address</button><button id="btc-form-cancel" class="btn-ghost" type="button" hidden>Cancel</button></div>
         </div>
+        <ul class="sec-addr-list" id="btc-list" hidden></ul>
       </section>
 
 
-      <!-- XRP view-only address: classic r-address + optional memo / destination tag. May be a Coinbase deposit address. No key. Fresh 2FA required. -->
+      <!-- XRP view-only addresses: classic r-address + optional memo / destination tag. No key. Fresh 2FA required. -->
       <section class="card sec-card" id="xrp">
-        <h2>XRP wallet address</h2>
-        <p class="sub">The address your dashboard XRP card reads. Paste a <b>classic</b> XRP address (starts with <b>r</b>). If this is a Coinbase (or other exchange) deposit address, also enter the Memo / destination tag. You don't have to generate a new wallet. <b>Never paste a secret key or seed phrase here.</b> This is view only: the dashboard can't send XRP. Changing it needs a 2FA check.</p>
-        <p class="sub" id="xrp-cur" hidden></p>
-        <div id="xrp-memo-warn" class="alert warn sec-memo-warn" role="status" hidden>
-          <p><strong>Always include memo <span id="xrp-memo-warn-val"></span> when sending XRP to this address.</strong> If you leave the memo out, the funds can be delayed or lost.</p>
-          <div class="sec-memo-row"><code id="xrp-memo-cur"></code><button type="button" class="btn-ghost" id="xrp-memo-copy">Copy memo</button></div>
-        </div>
+        <h2>XRP wallet addresses</h2>
+        <p class="sub">Paste a <b>classic</b> XRP address (starts with <b>r</b>). You can save more than one — for example one at Coinbase and one at Robinhood. If an exchange requires a destination tag, enter it in Memo. <b>Never paste a secret key or seed phrase here.</b> This is view only: the dashboard can't send XRP. Adding or changing an address needs a 2FA check.</p>
         <div class="setup" id="xrp-form">
+          <h3 class="sec-add-title" id="xrp-form-title">Add an XRP address</h3>
           <div class="field"><label for="xrp-input">XRP address</label><input id="xrp-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="r…" /></div>
           <div class="field"><label for="xrp-memo">Memo / destination tag</label><input id="xrp-memo" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="Optional. Digits only, if your exchange requires one." /></div>
-          <div class="field"><label for="xrp-held">Held at</label><input id="xrp-held" type="text" maxlength="40" autocomplete="off" placeholder="Coinbase, … (optional)" /></div>
+          <div class="field"><label for="xrp-held">Held at</label><input id="xrp-held" type="text" list="xrp-held-list" maxlength="40" autocomplete="off" placeholder="Coinbase, Robinhood, or other" /><datalist id="xrp-held-list"><option value="Coinbase"></option><option value="Robinhood"></option></datalist></div>
           <p class="sub">Leave the memo blank only if this address is yours and does not need a destination tag.</p>
           <div id="xrp-error" class="alert error" role="alert" hidden></div>
-          <div class="sec-actions"><button id="xrp-save" class="btn-primary" type="button">Save XRP address</button><button id="xrp-remove" class="btn-danger" type="button" hidden>Remove address</button></div>
+          <div class="sec-actions"><button id="xrp-save" class="btn-primary" type="button">Save XRP address</button><button id="xrp-form-cancel" class="btn-ghost" type="button" hidden>Cancel</button></div>
         </div>
+        <ul class="sec-addr-list" id="xrp-list" hidden></ul>
       </section>
 
       <div id="reauth-dialog" class="overlay" hidden role="dialog" aria-modal="true" aria-labelledby="reauth-title"><div class="dlg">
@@ -279,6 +277,6 @@
     </main>
   </div>
 
-  <script type="module" src="security.js?v=64"></script>
+  <script type="module" src="security.js?v=65"></script>
 </body>
 </html>

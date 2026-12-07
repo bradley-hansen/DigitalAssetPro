@@ -916,3 +916,20 @@ body.cm-lock{overflow:hidden}
   .balance .avail-row .avail div{overflow-wrap:anywhere}
   .cash-card{flex:0 1 auto;max-width:176px}
 }
+
+.sec-add-title{margin:0 0 10px;font-size:.95rem}
+.sec-addr-list{list-style:none;margin:14px 0 0;padding:0;display:flex;flex-direction:column;gap:10px}
+.sec-addr-item{border-top:1px solid var(--line, #2a3340);padding-top:10px}
+.sec-addr-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;font-size:.9rem}
+.sec-addr-row .held{font-weight:700}
+.sec-addr-row code{font-size:.85rem;overflow-wrap:anywhere;word-break:break-all;cursor:pointer}
+.sec-addr-row .btn-ghost,.sec-addr-row .btn-danger{font-size:.78rem;padding:4px 8px}
+.sec-addr-memo-note{margin:4px 0 0;font-size:.78rem;color:var(--muted, #9aa3af);line-height:1.35}
+.coin-addr-list{list-style:none;margin:8px 0 12px;padding:0;display:flex;flex-direction:column;gap:8px}
+.coin-addr-item{border-top:1px solid var(--line, #2a3340);padding-top:8px}
+.coin-addr-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;font-size:.85rem}
+.coin-addr-row .held{font-weight:700}
+.coin-addr-row code{font-size:.82rem;overflow-wrap:anywhere;word-break:break-all;cursor:pointer}
+.coin-addr-row .btn-ghost{font-size:.75rem;padding:3px 7px}
+.coin-addr-memo-note{margin:3px 0 0;font-size:.75rem;color:var(--muted, #9aa3af);line-height:1.35}
+#rv-pick-box{margin:0 0 10px}
