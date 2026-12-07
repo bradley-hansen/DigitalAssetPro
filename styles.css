@@ -836,6 +836,16 @@ body.cm-lock{overflow:hidden}
 .coin-card .cb-btn:disabled{opacity:.45;cursor:not-allowed;filter:none}
 .coin-card .coin-note{margin:0 0 12px}
 .coin-card #btc-status{margin:12px 0 0}
+.coin-card .coin-bal-note{margin:2px 0 8px;font-size:.95rem;font-weight:600;line-height:1.35}
+.coin-card .coin-memo-warn{margin:0 0 10px}
+.coin-card .coin-memo-warn p{margin:0 0 8px}
+.coin-card .coin-memo-warn .wallet-recv-row{margin:0}
+.sec-memo-warn p{margin:0 0 8px}
+.sec-memo-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0}
+.sec-memo-row code{font-size:.95rem;word-break:break-all}
+#rv-memo-box{margin:8px 0 0}
+#rv-memo-box .cm-actions{margin:6px 0 0}
+
 .coin-card .coin-sub{margin:14px 0 4px;font-size:.9rem}
 .coin-card .coin-add{display:block;text-align:center;text-decoration:none;margin-top:6px}
 .coin-card .tx-list a{color:var(--cyan)}

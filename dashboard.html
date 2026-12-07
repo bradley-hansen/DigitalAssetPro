@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=64" />
+  <link rel="stylesheet" href="styles.css?v=65" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -167,13 +167,23 @@
             <a class="cb-btn coin-add" id="xrp-add" href="security.html#xrp">Add your XRP address</a>
           </div>
           <div id="xrp-body" hidden>
-            <div class="coin-amt"><b id="xrp-bal">—</b><span id="xrp-usd" class="muted"></span></div>
+            <div class="coin-amt" id="xrp-amt"><b id="xrp-bal">—</b><span id="xrp-usd" class="muted"></span></div>
+            <p class="coin-bal-note" id="xrp-bal-note" hidden></p>
+            <div id="xrp-memo-box" hidden>
+              <div class="alert warn coin-memo-warn" role="status">
+                <p>Always include memo <strong id="xrp-memo-val"></strong> when sending XRP to this address. If you leave the memo out, the funds can be delayed or lost.</p>
+                <div class="wallet-recv-row">
+                  <code id="xrp-memo"></code>
+                  <button type="button" id="xrp-memo-copy">Copy memo</button>
+                </div>
+              </div>
+            </div>
             <div class="wallet-recv coin-addr">
               <div class="wallet-recv-row">
                 <code id="xrp-addr"></code>
                 <button type="button" id="xrp-copy">Copy</button>
               </div>
-              <p class="muted small" id="xrp-note">XRP only. Use a classic address that does not need a destination tag. Don't send Bitcoin, ETH, BNB, or Solana to this address.</p>
+              <p class="muted small" id="xrp-note">XRP only. If this address needs a destination tag, include the memo on every send. Don't send Bitcoin, ETH, BNB, or Solana to this address.</p>
             </div>
             <div class="coin-btns" role="group" aria-label="XRP wallet actions">
               <button type="button" id="xrp-recv" class="cb-btn">Receive</button>
@@ -537,6 +547,11 @@
       <p class="muted small" id="rv-qr-note">This QR is drawn on this page. The address is not sent to any QR service.</p>
       <label class="wd-amt">Address</label>
       <p class="rv-addr" id="rv-addr"></p>
+      <div id="rv-memo-box" hidden>
+        <p class="muted small">Memo / destination tag</p>
+        <p class="rv-addr" id="rv-memo"></p>
+        <div class="cm-actions"><button type="button" class="recv" id="rv-memo-copy">Copy memo</button></div>
+      </div>
       <div class="cm-actions"><button type="button" class="recv" id="rv-copy">Copy address</button></div>
       <p class="small wd-msg" id="rv-msg" role="status" hidden></p>
     </div>
@@ -625,6 +640,6 @@
   </div>
   <div class="toast" id="toast" role="status" hidden></div>
   <script src="qrcode-generator.js?v=55"></script>
-  <script type="module" src="dashboard.js?v=64"></script>
+  <script type="module" src="dashboard.js?v=65"></script>
 </body>
 </html>

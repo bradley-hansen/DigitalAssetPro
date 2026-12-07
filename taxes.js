@@ -369,6 +369,10 @@ function render() {
 }
 
 function balText(card) {
+  if (card && (card.memo || card.balanceHeldElsewhere)) {
+    const place = (card.heldAt && String(card.heldAt).trim()) || "Coinbase";
+    return card.balanceNote || ("Balance held at " + place + "; view it there");
+  }
   if (!card || !card.balance) return "Balance: —";
   const qty = card.symbol === "XRP" ? card.balance.xrp : card.balance.btc;
   const q = qty != null ? String(qty) : "—";

@@ -273,20 +273,25 @@ function askForCode() {
     const err = (m) => { $("code-error").textContent = m; $("code-error").hidden = !m; };
     sel.innerHTML = "";
     const add = (v, t) => { const o = document.createElement("option"); o.value = v; o.textContent = t; sel.appendChild(o); };
-    if (status.passkey && status.passkey.enabled && passkeySupported()) add("passkey", "Passkey");
     if (status.totp.enabled) add("totp", "Authenticator app");
     if (status.sms.enabled) add("sms", `Text message to ${status.sms.phone}`);
+    if (status.passkey && status.passkey.enabled && passkeySupported()) add("passkey", "Passkey");
     add("recovery", "Recovery code");
+    if (status.totp.enabled) sel.value = "totp";
+    else if (status.sms.enabled) sel.value = "sms";
     const sync = () => {
       $("code-send").hidden = sel.value !== "sms";
       $("code-input").value = "";
-      $("code-input").closest(".field").hidden = sel.value === "passkey";
-      $("code-ok").textContent = sel.value === "passkey" ? "Use passkey" : "Confirm";
+      const hideCode = sel.value === "passkey";
+      $("code-input").closest(".field").hidden = hideCode;
+      $("code-ok").textContent = hideCode ? "Use passkey" : "Confirm";
     };
     sel.onchange = sync; sync();
     err("");
     dlg.hidden = false;
-    $("code-input").focus();
+    const hideCode = sel.value === "passkey";
+    if (!hideCode) $("code-input").focus();
+    else $("code-ok").focus();
     const close = (v) => { dlg.hidden = true; err(""); resolve(v); };
     $("code-send").onclick = async () => {
       err("");
@@ -820,60 +825,130 @@ $("btc-remove").addEventListener("click", () => { if (confirm("Remove the Bitcoi
 
 
 
-/* ------------------------- XRP wallet address (view only, tag-free classic r-address) ------------------------- */
+/* ------------------------- XRP wallet address (view only, classic r-address + optional memo) ------------------------- */
 const XRP_ERR = {
   invalid_xrp_address: "That isn't a valid classic XRP address. Use an address that starts with r (copy it again to avoid typos).",
-  xrp_tag_not_supported: "A destination tag isn't saved here. Use a classic r-address that does not need a destination tag.",
-  xrp_xaddress: "That's an X-address (it can include a destination tag). Use a classic address that starts with r, with no tag.",
+  invalid_xrp_memo: "Memo / destination tag must be digits only, from 0 to 4294967295.",
+  xrp_memo_mismatch: "The memo in the address and the Memo field don't match.",
+  xrp_xaddress: "That's an X-address. Paste the classic r-address and put the destination tag in the Memo field.",
   nothing_to_change: "That's already saved.",
   mfa_not_enabled: "Turn on two-factor authentication above first. This setting needs a 2FA check.",
   rate_limited: "Too many changes. Try again later.",
 };
-const xrpMsg = (e) => XRP_ERR[e] || mfaMessage(e) || `Something went wrong (${e || "error"}).`;
-let xrpSaved = null, xrpHeld = "";
+const xrpMsg = (e, d) => (d && d.hint) || XRP_ERR[e] || mfaMessage(e) || `Something went wrong (${e || "error"}).`;
+let xrpSaved = null, xrpHeld = "", xrpMemo = "";
+function xrpMemoOk(raw) {
+  if (raw == null) return { memo: "" };
+  const s = String(raw).trim();
+  if (!s) return { memo: "" };
+  if (!/^\d+$/.test(s)) return { error: "invalid_xrp_memo" };
+  try {
+    const n = BigInt(s);
+    if (n < 0n || n > 4294967295n) return { error: "invalid_xrp_memo" };
+    return { memo: n.toString() };
+  } catch { return { error: "invalid_xrp_memo" }; }
+}
+function xrpSplitInput(raw) {
+  const s = String(raw == null ? "" : raw).trim();
+  if (!s) return { address: "", memo: "" };
+  const colon = /^(r[1-9A-HJ-NP-Za-km-z]+):(\d+)$/.exec(s);
+  if (colon) return { address: colon[1], memo: colon[2] };
+  const q = /^(r[1-9A-HJ-NP-Za-km-z]+)\?(.+)$/.exec(s);
+  if (q) {
+    try {
+      const params = new URLSearchParams(q[2]);
+      const dt = params.get("dt") || params.get("destinationTag") || params.get("destination_tag") || "";
+      if (dt !== "") return { address: q[1], memo: dt };
+    } catch { /* fall through */ }
+  }
+  return { address: s, memo: "" };
+}
 function xrpRender() {
   const cur = $("xrp-cur");
   if (!cur) return;
   cur.hidden = !xrpSaved;
-  cur.textContent = xrpSaved ? ("Saved address: " + xrpSaved + " · Held at: " + (xrpHeld || "Not set")) : "";
+  cur.textContent = xrpSaved ? ("Saved address: " + xrpSaved + " · Held at: " + (xrpHeld || "Not set") + (xrpMemo ? " · Memo: " + xrpMemo : "")) : "";
   $("xrp-remove").hidden = !xrpSaved;
   $("xrp-save").textContent = xrpSaved ? "Save XRP changes" : "Save XRP address";
+  if ($("xrp-memo")) $("xrp-memo").value = xrpMemo;
+  const warn = $("xrp-memo-warn");
+  if (warn) {
+    warn.hidden = !xrpMemo;
+    if ($("xrp-memo-warn-val")) $("xrp-memo-warn-val").textContent = xrpMemo;
+    if ($("xrp-memo-cur")) $("xrp-memo-cur").textContent = xrpMemo;
+  }
 }
 async function loadXrpAddr() {
   try {
     const r = await fetch(API + "/wallet/xrp?config=1&t=" + Date.now(), { headers: mfaHeaders(user.uid, await user.getIdToken()), cache: "no-store" });
     const d = await r.json().catch(() => ({}));
-    if (r.ok) { xrpSaved = d.address || null; xrpHeld = d.heldAt || ""; if ($("xrp-held")) $("xrp-held").value = xrpHeld; xrpRender(); }
+    if (r.ok) { xrpSaved = d.address || null; xrpHeld = d.heldAt || ""; xrpMemo = d.memo || ""; if ($("xrp-held")) $("xrp-held").value = xrpHeld; xrpRender(); }
   } catch { /* leave the form usable */ }
   if (location.hash === "#xrp") $("xrp").scrollIntoView({ block: "start" });
 }
 function xrpLooksRight(a) {
-  if (/[:?#]/.test(a) || /dt=|destination.?tag/i.test(a)) return { error: "xrp_tag_not_supported" };
-  if (/^[XT][1-9A-HJ-NP-Za-km-z]{20,}$/.test(a)) return { error: "xrp_xaddress" };
-  if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(a)) return { error: "invalid_xrp_address" };
-  return {};
+  const raw = String(a || "").trim();
+  if (/^[XT][1-9A-HJ-NP-Za-km-z]{20,}$/.test(raw)) return { error: "xrp_xaddress" };
+  const split = xrpSplitInput(raw);
+  if (/^[XT][1-9A-HJ-NP-Za-km-z]{20,}$/.test(split.address)) return { error: "xrp_xaddress" };
+  const m = xrpMemoOk(split.memo);
+  if (m.error) return m;
+  if (/[:?#]/.test(split.address) || /destination.?tag/i.test(split.address)) return { error: "invalid_xrp_address" };
+  if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(split.address)) return { error: "invalid_xrp_address" };
+  return { address: split.address, memo: m.memo || "" };
+}
+async function copyXrpMemo() {
+  if (!xrpMemo) return;
+  let ok = false;
+  try { await navigator.clipboard.writeText(xrpMemo); ok = true; } catch {
+    try {
+      const ta = document.createElement("textarea"); ta.value = xrpMemo; document.body.appendChild(ta); ta.select();
+      ok = document.execCommand("copy"); ta.remove();
+    } catch { ok = false; }
+  }
+  const btn = $("xrp-memo-copy");
+  if (btn) { btn.textContent = ok ? "Copied" : "Copy failed"; setTimeout(() => { btn.textContent = "Copy memo"; }, 1500); }
 }
 async function xrpSave(address, removing) {
   if (busy) return;
   clear(); show("xrp-error", "");
   const heldAt = ($("xrp-held") && $("xrp-held").value || "").trim();
-  if (!removing && address) { const c = xrpLooksRight(address); if (c.error) return show("xrp-error", xrpMsg(c.error)); }
-  if (!removing && !address && !xrpSaved) return show("xrp-error", xrpMsg("invalid_xrp_address"));
+  let addr = address;
+  let memoField = ($("xrp-memo") && $("xrp-memo").value || "").trim();
+  if (!removing && address) {
+    const c = xrpLooksRight(address);
+    if (c.error) return show("xrp-error", xrpMsg(c.error));
+    addr = c.address;
+    if (c.memo) {
+      const field = xrpMemoOk(memoField);
+      if (field.memo && field.memo !== c.memo) return show("xrp-error", xrpMsg("xrp_memo_mismatch"));
+      if (!memoField) { memoField = c.memo; if ($("xrp-memo")) $("xrp-memo").value = c.memo; }
+    }
+  }
+  const mm = xrpMemoOk(memoField);
+  if (!removing && mm.error) return show("xrp-error", xrpMsg(mm.error));
+  if (!removing && !addr && !xrpSaved) return show("xrp-error", xrpMsg("invalid_xrp_address"));
   busy = true;
   try {
     const body = { heldAt };
-    if (removing) body.address = null;
-    else if (address) body.address = address;
+    if (removing) { body.address = null; body.memo = ""; }
+    else {
+      if (addr) body.address = addr;
+      body.memo = mm.memo || "";
+    }
     const r = await withFresh("/wallet/xrp/address", body);
     if (!r) return;
-    if (!r.ok) return show("xrp-error", xrpMsg(r.data && r.data.error));
-    xrpSaved = r.data.address || null; xrpHeld = r.data.heldAt || ""; xrpRender(); $("xrp-input").value = ""; if ($("xrp-held")) $("xrp-held").value = xrpHeld;
+    if (!r.ok) return show("xrp-error", xrpMsg(r.data && r.data.error, r.data));
+    xrpSaved = r.data.address || null; xrpHeld = r.data.heldAt || ""; xrpMemo = r.data.memo || "";
+    xrpRender(); $("xrp-input").value = ""; if ($("xrp-held")) $("xrp-held").value = xrpHeld;
     show("sec-info", xrpSaved ? "XRP address saved. Your dashboard XRP card will show it." : "XRP address removed.");
   } finally { busy = false; }
 }
 $("xrp-save").addEventListener("click", () => xrpSave(($("xrp-input").value || "").trim(), false));
 $("xrp-input").addEventListener("keydown", (ev) => { if (ev.key === "Enter") $("xrp-save").click(); });
+if ($("xrp-memo")) $("xrp-memo").addEventListener("keydown", (ev) => { if (ev.key === "Enter") $("xrp-save").click(); });
 $("xrp-remove").addEventListener("click", () => { if (confirm("Remove the XRP address from your dashboard?")) xrpSave("", true); });
+if ($("xrp-memo-copy")) $("xrp-memo-copy").addEventListener("click", () => copyXrpMemo());
 
 
 /* ------------------------- Coinbase access check (read only) ------------------------- */
@@ -895,8 +970,9 @@ function cbcUse(a) {
   const isBtc = a.currency === "BTC";
   const input = $(isBtc ? "btc-input" : "xrp-input"), held = $(isBtc ? "btc-held" : "xrp-held");
   input.value = a.address; held.value = "Coinbase";
+  if (!isBtc && $("xrp-memo")) $("xrp-memo").value = a.destination_tag != null && a.destination_tag !== "" ? String(a.destination_tag) : "";
   clear(); show(isBtc ? "btc-error" : "xrp-error", "");
-  show("sec-info", (isBtc ? "Bitcoin" : "XRP") + " address filled in with Held at: Coinbase. Press Save below and enter your code to keep it.");
+  show("sec-info", (isBtc ? "Bitcoin" : "XRP") + " address filled in with Held at: Coinbase" + (!isBtc && a.destination_tag ? " and the destination tag" : "") + ". Press Save below and enter your code to keep it.");
   $(isBtc ? "bitcoin" : "xrp").scrollIntoView({ block: "start" });
   input.focus({ preventScroll: true });
 }
@@ -916,18 +992,19 @@ function cbcRenderAddrs(list, err) {
       const net = document.createElement("span"); net.className = "cbc-net"; net.textContent = "Network: " + (a.network || "unknown");
       const code = document.createElement("code"); code.textContent = a.address;
       info.append(t, net, code);
-      const tagged = !!a.destination_tag;
+      const tagged = a.destination_tag != null && String(a.destination_tag) !== "";
       if (tagged) { const tg = document.createElement("span"); tg.className = "cbc-net"; tg.textContent = "Destination tag: " + a.destination_tag; info.append(tg); }
       li.append(info);
       const btn = document.createElement("button"); btn.type = "button"; btn.className = "btn-ghost";
-      if (tagged) {
-        btn.textContent = "Can't use (tag)"; btn.disabled = true;
-        const w = document.createElement("p"); w.className = "sub"; w.textContent = "This XRP address is shared and needs a destination tag. Its balance and history would show everyone's activity, so it can't be used as a view-only address here.";
-        info.append(w);
-      } else {
-        const looks = cur === "BTC" ? btcLooksRight(a.address) : xrpLooksRight(a.address);
-        if (looks.error) { btn.textContent = "Can't use"; btn.disabled = true; const w = document.createElement("p"); w.className = "sub"; w.textContent = cur === "BTC" ? btcMsg(looks.error) : xrpMsg(looks.error); info.append(w); }
-        else { btn.textContent = "Use this address"; btn.addEventListener("click", () => cbcUse(a)); }
+      const looks = cur === "BTC" ? btcLooksRight(a.address) : xrpLooksRight(a.address);
+      if (looks.error) { btn.textContent = "Can't use"; btn.disabled = true; const w = document.createElement("p"); w.className = "sub"; w.textContent = cur === "BTC" ? btcMsg(looks.error) : xrpMsg(looks.error); info.append(w); }
+      else {
+        btn.textContent = "Use this address"; btn.addEventListener("click", () => cbcUse(a));
+        if (tagged) {
+          const w = document.createElement("p"); w.className = "sub";
+          w.textContent = "This address needs a destination tag. We'll fill the Memo field too. Always include the memo when sending XRP, or the funds can be delayed or lost.";
+          info.append(w);
+        }
       }
       li.append(btn);
       ul.append(li);

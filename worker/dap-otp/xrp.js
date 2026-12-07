@@ -50,10 +50,77 @@ export async function normalizeXrpAddress(raw) {
   return c.address || null;
 }
 
+export function normalizeXrpMemo(raw) {
+  if (raw == null) return { memo: "" };
+  const s = String(raw).trim();
+  if (!s) return { memo: "" };
+  if (!/^\d+$/.test(s)) return { error: "invalid_xrp_memo" };
+  let n;
+  try { n = BigInt(s); } catch { return { error: "invalid_xrp_memo" }; }
+  if (n < 0n || n > 4294967295n) return { error: "invalid_xrp_memo" };
+  return { memo: n.toString() };
+}
+
+export function splitXrpAddressInput(raw) {
+  const s = String(raw == null ? "" : raw).trim();
+  if (!s) return { address: "", memo: "" };
+  const colon = /^(r[1-9A-HJ-NP-Za-km-z]+):(\d+)$/.exec(s);
+  if (colon) return { address: colon[1], memo: colon[2] };
+  const q = /^(r[1-9A-HJ-NP-Za-km-z]+)\?(.+)$/.exec(s);
+  if (q) {
+    try {
+      const params = new URLSearchParams(q[2]);
+      const dt = params.get("dt") || params.get("destinationTag") || params.get("destination_tag") || "";
+      if (dt !== "") return { address: q[1], memo: dt };
+    } catch { /* fall through */ }
+  }
+  return { address: s, memo: "" };
+}
+
+export async function parseXrpDestination(addressRaw, memoRaw) {
+  const s = String(addressRaw == null ? "" : addressRaw).trim();
+  if (/^[XT][1-9A-HJ-NP-Za-km-z]{20,}$/.test(s)) return { error: "xrp_xaddress" };
+  const split = splitXrpAddressInput(s);
+  if (/^[XT][1-9A-HJ-NP-Za-km-z]{20,}$/.test(split.address)) return { error: "xrp_xaddress" };
+  const fromAddr = normalizeXrpMemo(split.memo);
+  if (fromAddr.error) return fromAddr;
+  const fromField = normalizeXrpMemo(memoRaw);
+  if (fromField.error) return fromField;
+  if (fromAddr.memo && fromField.memo && fromAddr.memo !== fromField.memo) return { error: "xrp_memo_mismatch" };
+  if (!split.address && !fromField.memo && !fromAddr.memo) return { address: "", memo: "" };
+  const c = await classifyXrpAddress(split.address);
+  if (c.error) return c;
+  return { address: c.address, memo: fromField.memo || fromAddr.memo || "" };
+}
+
+function memoHint(err) {
+  if (err === "xrp_xaddress") return "Use the classic r-address and enter the destination tag in the Memo field. X-addresses are not accepted.";
+  if (err === "invalid_xrp_memo") return "Memo / destination tag must be digits only, from 0 to 4294967295.";
+  if (err === "xrp_memo_mismatch") return "The memo in the address and the Memo field don't match.";
+  return "";
+}
+
+function publicCfg(cfg) {
+  const memoVal = (cfg && cfg.memo) || "";
+  return {
+    configured: !!(cfg && cfg.address),
+    address: (cfg && cfg.address) || null,
+    heldAt: (cfg && cfg.heldAt) || "",
+    heldAtLabel: heldAtLabel(cfg && cfg.heldAt),
+    memo: memoVal,
+    hasMemo: !!memoVal,
+    shared: !!memoVal,
+  };
+}
+
+function balanceNoteFor(cfg) {
+  const place = (cfg && cfg.heldAt && String(cfg.heldAt).trim()) || "Coinbase";
+  return "Balance held at " + place + "; view it there";
+}
+
 export async function classifyXrpAddress(raw) {
   const s = String(raw == null ? "" : raw).trim();
   if (!s) return { error: "invalid_xrp_address" };
-  if (/[:?#]/.test(s) || /dt=|dest(?:ination)?[_\s-]?tag/i.test(s) || /\s+\d+$/.test(s)) return { error: "xrp_tag_not_supported" };
   if (/^[XT][1-9A-HJ-NP-Za-km-z]{20,}$/.test(s)) return { error: "xrp_xaddress" };
   if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(s)) return { error: "invalid_xrp_address" };
   const dec = b58decode(s);
@@ -177,15 +244,26 @@ async function loadConfig(env) {
   try {
     const c = JSON.parse((await env.OTP_KV.get(CFG_KEY)) || "null") || {};
     const address = (await normalizeXrpAddress(c.address)) || null;
-    const heldAt = cleanHeldAt(c.heldAt) || "";
-    return { address, heldAt, updatedAt: c.updatedAt || null };
-  } catch { return { address: null, heldAt: "", updatedAt: null }; }
+    const heldAt = address ? (cleanHeldAt(c.heldAt) || "") : "";
+    const m = normalizeXrpMemo(c.memo);
+    const memoVal = address && !m.error ? m.memo : "";
+    return { address, heldAt, memo: memoVal, updatedAt: c.updatedAt || null };
+  } catch { return { address: null, heldAt: "", memo: "", updatedAt: null }; }
 }
 
 const memo = new Map();
 async function readView(env, cfg) {
   const address = cfg.address;
-  const extras = { heldAt: cfg.heldAt || "", heldAtLabel: heldAtLabel(cfg.heldAt) };
+  const extras = { ...publicCfg(cfg) };
+  if (cfg.memo) {
+    return {
+      ...extras, chain: "xrp", symbol: "XRP",
+      addressUrl: ADDR_URL + encodeURIComponent(address),
+      asOf: new Date().toISOString(),
+      balance: null, priceUsd: null, valueUsd: null, txs: [], errors: [], stale: false,
+      balanceHeldElsewhere: true, balanceNote: balanceNoteFor(cfg),
+    };
+  }
   const hit = memo.get(address);
   if (hit && Date.now() - hit.at < 20000) return { ...hit.v, ...extras };
   const errors = [];
@@ -222,6 +300,14 @@ async function readView(env, cfg) {
 }
 
 async function readActivity(env, cfg) {
+  if (cfg.memo) {
+    return {
+      ...publicCfg(cfg), chain: "xrp", symbol: "XRP",
+      addressUrl: ADDR_URL + encodeURIComponent(cfg.address),
+      asOf: new Date().toISOString(), txs: [], errors: [], stale: false, truncated: false,
+      balanceHeldElsewhere: true, balanceNote: balanceNoteFor(cfg),
+    };
+  }
   const address = cfg.address;
   const errors = [];
   let all = [];
@@ -248,7 +334,7 @@ async function readActivity(env, cfg) {
     const px = s.at ? priceAt(hist, s.at) : null;
     txs.push({ ...s, priceUsd: px, usd: px != null ? Math.round(s.xrp * px * 100) / 100 : null });
   }
-  return { configured: true, chain: "xrp", symbol: "XRP", address, heldAt: cfg.heldAt || "", heldAtLabel: heldAtLabel(cfg.heldAt), asOf: new Date().toISOString(), txs, errors, truncated: all.length >= MAX_ACTIVITY_TXS };
+  return { ...publicCfg(cfg), chain: "xrp", symbol: "XRP", address, asOf: new Date().toISOString(), txs, errors, truncated: all.length >= MAX_ACTIVITY_TXS };
 }
 
 export function resetXrpMemo() { memo.clear(); priceMemo = { at: 0, v: null }; histMemo = { at: 0, rows: null }; }
@@ -262,14 +348,14 @@ export function createXrpRoutes({ json, rateLimit }) {
 
     if (path === "/wallet/xrp" && request.method === "GET") {
       const cfg = await loadConfig(env);
-      if (!cfg.address) return json({ configured: false, address: null, heldAt: "", heldAtLabel: "Not set", txs: [], errors: [] }, 200, corsNs);
-      if (url.searchParams.get("config") === "1") return json({ configured: true, address: cfg.address, heldAt: cfg.heldAt || "", heldAtLabel: heldAtLabel(cfg.heldAt), updatedAt: cfg.updatedAt }, 200, corsNs);
+      if (!cfg.address) return json({ ...publicCfg(cfg), txs: [], errors: [] }, 200, corsNs);
+      if (url.searchParams.get("config") === "1") return json({ ...publicCfg(cfg), updatedAt: cfg.updatedAt }, 200, corsNs);
       return json(await readView(env, cfg), 200, corsNs);
     }
 
     if (path === "/wallet/xrp/activity" && request.method === "GET") {
       const cfg = await loadConfig(env);
-      if (!cfg.address) return json({ configured: false, txs: [], heldAt: "", heldAtLabel: "Not set", errors: [] }, 200, corsNs);
+      if (!cfg.address) return json({ ...publicCfg(cfg), txs: [], errors: [] }, 200, corsNs);
       return json(await readActivity(env, cfg), 200, corsNs);
     }
 
@@ -280,30 +366,39 @@ export function createXrpRoutes({ json, rateLimit }) {
       const cur = await loadConfig(env);
       const addrIn = body && body.address !== undefined;
       const heldIn = body && body.heldAt !== undefined;
-      if (!addrIn && !heldIn) return json({ error: "nothing_to_change" }, 400, cors);
+      const memoIn = body && body.memo !== undefined;
+      if (!addrIn && !heldIn && !memoIn) return json({ error: "nothing_to_change" }, 400, cors);
       let address = cur.address;
+      let memoVal = cur.memo || "";
       if (addrIn) {
         const raw = body.address;
-        if (raw === null || raw === "") address = null;
+        if (raw === null || raw === "") { address = null; memoVal = ""; }
         else {
-          if (typeof raw !== "string") return json({ error: "invalid_xrp_address" }, 400, cors);
-          const c = await classifyXrpAddress(raw);
-          if (c.error) return json({ error: c.error }, 400, cors);
-          address = c.address;
+          if (typeof raw !== "string" && typeof raw !== "number") return json({ error: "invalid_xrp_address" }, 400, cors);
+          const parsed = await parseXrpDestination(raw, memoIn ? body.memo : "");
+          if (parsed.error) return json({ error: parsed.error, hint: memoHint(parsed.error) }, 400, cors);
+          address = parsed.address;
+          memoVal = parsed.memo;
         }
+      } else if (memoIn) {
+        const m = normalizeXrpMemo(body.memo);
+        if (m.error) return json({ error: m.error, hint: memoHint(m.error) }, 400, cors);
+        if (!address && m.memo) return json({ error: "invalid_xrp_address" }, 400, cors);
+        memoVal = address ? m.memo : "";
       }
       let heldAt = cur.heldAt || "";
       if (heldIn) heldAt = cleanHeldAt(body.heldAt) || "";
-      if (!address) heldAt = addrIn ? "" : heldAt;
-      if (address === cur.address && heldAt === (cur.heldAt || "")) return json({ error: "nothing_to_change" }, 400, cors);
+      if (!address) { heldAt = addrIn ? "" : heldAt; memoVal = ""; }
+      if (address === cur.address && heldAt === (cur.heldAt || "") && memoVal === (cur.memo || "")) return json({ error: "nothing_to_change" }, 400, cors);
       if (!address && !cur.address) return json({ error: "nothing_to_change" }, 400, cors);
       if (!auth.fresh) return json({ error: "totp_not_configured" }, 503, cors);
       const f = await auth.fresh(request, a.payload, body);
       if (f.response) return f.response;
-      const next = { address, heldAt, updatedAt: new Date().toISOString() };
+      const next = { address, heldAt, memo: address ? memoVal : "", updatedAt: new Date().toISOString() };
       await env.OTP_KV.put(CFG_KEY, JSON.stringify(next));
       memo.clear();
-      return json({ ok: true, configured: !!address, address, heldAt, heldAtLabel: heldAtLabel(heldAt), updatedAt: next.updatedAt, ...(f.sess || {}) }, 200, corsNs);
+      try { if (!address || memoVal) await env.OTP_KV.delete(LAST_KEY); } catch { /* ignore */ }
+      return json({ ok: true, ...publicCfg(next), updatedAt: next.updatedAt, ...(f.sess || {}) }, 200, corsNs);
     }
 
     return json({ error: "not_found" }, 404, cors);

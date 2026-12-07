@@ -3023,9 +3023,33 @@ function renderXrpCard() {
   $("xrp-body").hidden = !configured;
   if (!xrpLoaded && !configured) { $("xrp-empty").hidden = true; }
   if (!configured) return;
-  const qty = v.balance && (v.balance.xrp != null ? v.balance.xrp : v.balance.btc);
-  $("xrp-bal").textContent = v.balance && qty != null ? `${xrpFmt(qty)} XRP` : "— XRP";
-  $("xrp-usd").textContent = v.valueUsd != null ? money(v.valueUsd) : (v.balance && qty === 0 ? "$0.00" : "");
+  const shared = !!(v.memo);
+  const place = (v.heldAt && String(v.heldAt).trim()) || "Coinbase";
+  const note = $("xrp-bal-note");
+  if (shared) {
+    if ($("xrp-amt")) $("xrp-amt").hidden = true;
+    $("xrp-bal").hidden = true;
+    $("xrp-usd").hidden = true;
+    $("xrp-bal").textContent = "";
+    $("xrp-usd").textContent = "";
+    if (note) { note.hidden = false; note.textContent = v.balanceNote || ("Balance held at " + place + "; view it there"); }
+  } else {
+    if ($("xrp-amt")) $("xrp-amt").hidden = false;
+    $("xrp-bal").hidden = false;
+    $("xrp-usd").hidden = false;
+    const qty = v.balance && (v.balance.xrp != null ? v.balance.xrp : v.balance.btc);
+    $("xrp-bal").textContent = v.balance && qty != null ? `${xrpFmt(qty)} XRP` : "— XRP";
+    $("xrp-usd").textContent = v.valueUsd != null ? money(v.valueUsd) : (v.balance && qty === 0 ? "$0.00" : "");
+    if (note) { note.hidden = true; note.textContent = ""; }
+  }
+  const box = $("xrp-memo-box");
+  if (box) {
+    box.hidden = !shared;
+    if (shared) {
+      if ($("xrp-memo-val")) $("xrp-memo-val").textContent = v.memo;
+      if ($("xrp-memo")) $("xrp-memo").textContent = v.memo;
+    }
+  }
   const code = $("xrp-addr");
   code.textContent = shortAddr(v.address); code.title = v.address; code.dataset.full = v.address;
   const txs = Array.isArray(v.txs) ? v.txs : [];
@@ -3033,15 +3057,17 @@ function renderXrpCard() {
   if (!txs.length) {
     list.hidden = true; list.replaceChildren();
     empty.hidden = false;
-    empty.textContent = (v.errors || []).includes("transactions") ? "Couldn't load transactions. Try again in a moment." : "No transactions yet.";
+    empty.textContent = shared
+      ? ("Activity is at " + place + "; it isn't listed here.")
+      : ((v.errors || []).includes("transactions") ? "Couldn't load transactions. Try again in a moment." : "No transactions yet.");
   } else {
     list.replaceChildren(...txs.map(xrpTxRow));
     list.hidden = false; empty.hidden = true;
   }
   const bits = [];
-  if (v.priceUsd) bits.push(`XRP ${money(v.priceUsd)}`);
+  if (!shared && v.priceUsd) bits.push(`XRP ${money(v.priceUsd)}`);
   if (v.asOf) bits.push(formatEt(v.asOf));
-  if (v.errors && v.errors.length) bits.push(v.stale ? "last good data" : "some data didn't load");
+  if (!shared && v.errors && v.errors.length) bits.push(v.stale ? "last good data" : "some data didn't load");
   $("xrp-status").textContent = bits.join(" · ");
 }
 function xrpTxRow(t) {
@@ -3094,6 +3120,12 @@ function initCoinCards() {
     const ok = await copyText(addr);
     xcopy.textContent = ok ? "Copied" : "Copy failed";
     setTimeout(() => { xcopy.textContent = "Copy"; }, 1500);
+  });
+  const xmc = $("xrp-memo-copy"); if (xmc) xmc.addEventListener("click", async () => {
+    const tag = xrpView && xrpView.memo; if (!tag) return;
+    const ok = await copyText(tag);
+    xmc.textContent = ok ? "Copied" : "Copy failed";
+    setTimeout(() => { xmc.textContent = "Copy memo"; }, 1500);
   });
   syncCoinCards();
 }
@@ -3346,7 +3378,7 @@ const RECV_NET = {
   base: { name: "Base", warn: "Send only Base assets here. Don't send Ethereum, BNB Smart Chain, Solana, or Bitcoin to this QR." },
   solana: { name: "Solana", warn: "Send only Solana assets here. Don't send ETH, BNB, or Bitcoin to this QR." },
   btc: { name: "Bitcoin", warn: "Send only Bitcoin (BTC) here. Don't send Ethereum, BNB, Solana, or any other coin to this QR." },
-  xrp: { name: "XRP", warn: "Send only XRP here, and only to a classic address that does not need a destination tag. Don't send Bitcoin, ETH, BNB, or Solana to this QR." },
+  xrp: { name: "XRP", warn: "Send only XRP here. If this address needs a destination tag, include the memo on every send. Don't send Bitcoin, ETH, BNB, or Solana to this QR." },
   evm: { name: "BNB Smart Chain, Ethereum, and Base", warn: "This same address works on BNB Smart Chain, Ethereum, and Base. Send only those EVM assets here. Don't send Solana, TON, or Bitcoin." },
 };
 const rv = { open: false, opener: null, nets: [], chain: null, sym: null };
@@ -3385,9 +3417,20 @@ function renderRecvSheet() {
   const meta = RECV_NET[chain] || { name: (chain || "").toUpperCase(), warn: "Send only assets for this network here." };
   const addr = recvAddress(chain === "evm" ? "eth" : chain);
   $("rv-net-name").textContent = meta.name;
-  $("rv-warn").textContent = meta.warn;
-  $("rv-warn").hidden = !meta.warn;
+  const xrpMemo = chain === "xrp" && xrpView && xrpView.memo ? String(xrpView.memo) : "";
+  if (xrpMemo) {
+    $("rv-warn").textContent = "Always include memo " + xrpMemo + " when sending XRP to this address. If you leave the memo out, the funds can be delayed or lost. Send only XRP. Don't send Bitcoin, ETH, BNB, or Solana to this QR.";
+    $("rv-warn").hidden = false;
+  } else {
+    $("rv-warn").textContent = meta.warn;
+    $("rv-warn").hidden = !meta.warn;
+  }
   $("rv-addr").textContent = addr || "—";
+  const memoBox = $("rv-memo-box");
+  if (memoBox) {
+    memoBox.hidden = !xrpMemo;
+    if ($("rv-memo")) $("rv-memo").textContent = xrpMemo || "";
+  }
   $("rv-sub").textContent = rv.sym ? `Receive ${rv.sym} on ${meta.name}` : `Receive on ${meta.name}`;
   $("rv-msg").hidden = true;
   const multi = rv.nets.length > 1;
@@ -3428,6 +3471,15 @@ function initReceive() {
     $("rv-msg").hidden = false;
     $("rv-copy").textContent = ok ? "Copied" : "Copy failed";
     setTimeout(() => { $("rv-copy").textContent = "Copy address"; }, 1500);
+  });
+  const rvm = $("rv-memo-copy");
+  if (rvm) rvm.addEventListener("click", async () => {
+    const tag = xrpView && xrpView.memo;
+    const ok = tag && await copyText(tag);
+    $("rv-msg").textContent = ok ? "Memo copied." : "Couldn't copy the memo.";
+    $("rv-msg").hidden = false;
+    rvm.textContent = ok ? "Copied" : "Copy failed";
+    setTimeout(() => { rvm.textContent = "Copy memo"; }, 1500);
   });
   $("wd-recv").addEventListener("click", () => {
     if ($("wd-recv").disabled) return;

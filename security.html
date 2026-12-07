@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=64" />
+  <link rel="stylesheet" href="styles.css?v=65" />
   <!-- Small QR code library (renders the authenticator-app QR locally, in the browser) -->
   <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
@@ -234,14 +234,20 @@
       </section>
 
 
-      <!-- XRP view-only address: classic r-address, tag-free. May be a Coinbase deposit address. No key. Fresh 2FA required. -->
+      <!-- XRP view-only address: classic r-address + optional memo / destination tag. May be a Coinbase deposit address. No key. Fresh 2FA required. -->
       <section class="card sec-card" id="xrp">
         <h2>XRP wallet address</h2>
-        <p class="sub">The address your dashboard XRP card reads. Paste a <b>classic</b> XRP address (starts with <b>r</b>). A Coinbase deposit address is fine if it does not use a destination tag — a tag is not saved here. You don't have to generate a new wallet. <b>Never paste a secret key or seed phrase here.</b> This is view only: the dashboard can't send XRP. Changing it needs a 2FA check.</p>
+        <p class="sub">The address your dashboard XRP card reads. Paste a <b>classic</b> XRP address (starts with <b>r</b>). If this is a Coinbase (or other exchange) deposit address, also enter the Memo / destination tag. You don't have to generate a new wallet. <b>Never paste a secret key or seed phrase here.</b> This is view only: the dashboard can't send XRP. Changing it needs a 2FA check.</p>
         <p class="sub" id="xrp-cur" hidden></p>
+        <div id="xrp-memo-warn" class="alert warn sec-memo-warn" role="status" hidden>
+          <p><strong>Always include memo <span id="xrp-memo-warn-val"></span> when sending XRP to this address.</strong> If you leave the memo out, the funds can be delayed or lost.</p>
+          <div class="sec-memo-row"><code id="xrp-memo-cur"></code><button type="button" class="btn-ghost" id="xrp-memo-copy">Copy memo</button></div>
+        </div>
         <div class="setup" id="xrp-form">
           <div class="field"><label for="xrp-input">XRP address</label><input id="xrp-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="r…" /></div>
+          <div class="field"><label for="xrp-memo">Memo / destination tag</label><input id="xrp-memo" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="Optional. Digits only, if your exchange requires one." /></div>
           <div class="field"><label for="xrp-held">Held at</label><input id="xrp-held" type="text" maxlength="40" autocomplete="off" placeholder="Coinbase, … (optional)" /></div>
+          <p class="sub">Leave the memo blank only if this address is yours and does not need a destination tag.</p>
           <div id="xrp-error" class="alert error" role="alert" hidden></div>
           <div class="sec-actions"><button id="xrp-save" class="btn-primary" type="button">Save XRP address</button><button id="xrp-remove" class="btn-danger" type="button" hidden>Remove address</button></div>
         </div>
@@ -273,6 +279,6 @@
     </main>
   </div>
 
-  <script type="module" src="security.js?v=61"></script>
+  <script type="module" src="security.js?v=62"></script>
 </body>
 </html>
