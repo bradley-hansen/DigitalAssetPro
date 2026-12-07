@@ -89,7 +89,7 @@ export const TOKEN_EXPLORERS = { bsc: ["BscScan", "https://bscscan.com/token/"],
 export const DEFAULT_CONFIG = { address: null, solAddress: null, maxTradeUsd: 25, maxDailyUsd: 50, slippagePct: 3, gasReserveBnb: 0.002, gasReserveEth: 0.002, costBasisUsd: {} };
 const HARD = { maxTradeUsd: 100, maxDailyUsd: 250, slippagePct: 15 };   // config ceilings
 const CFG_KEY = "wallet:config", LIST_KEY = "wallet:orders", POS_KEY = "wallet:positions", WATCH_KEY = "wallet:watchlist";
-const WATCH_SYMS = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "USDAILY"];
+const WATCH_SYMS = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "BTC", "USDAILY"];
 const ACTIVE = ["executing", "approving", "submitted", "swapping"];          // "swapping": THORChain deposit confirmed, BTC not out yet
 const SPENT = ["executing", "approving", "submitted", "swapping", "confirmed", "refunded"];
 

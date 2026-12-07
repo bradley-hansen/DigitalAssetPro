@@ -1158,7 +1158,7 @@ let walletListTab = "holdings";
 let walletStars = [];
 let walletQuotes = {};
 let walletQuotesInflight = null;
-const WALLET_GECKO = { BNB: "binancecoin", ETH: "ethereum", SOL: "solana", BABYDOGE: "baby-doge-coin", SHIB: "shiba-inu", PEPE: "pepe" };
+const WALLET_GECKO = { BNB: "binancecoin", ETH: "ethereum", SOL: "solana", BABYDOGE: "baby-doge-coin", SHIB: "shiba-inu", PEPE: "pepe", BTC: "bitcoin" };
 const WALLET_SETUP_MSG = "Your hot wallet isn't set up yet. Run the setup script on your PC, add HOT_WALLET_PK in Cloudflare, then send Grok Bot your wallet's public 0x address.";
 const NET_EXPLORER_TX = { bsc: "https://bscscan.com/address/", eth: "https://etherscan.io/address/", base: "https://basescan.org/address/" };
 const wd = { open: false, sym: null, chain: null, busy: false };
@@ -1460,6 +1460,7 @@ async function toggleWalletStar(sym) {
   sym = String(sym || "").toUpperCase();
   if (!WALLET_ORDER_ROW.includes(sym)) return;
   const starred = !isStarred(sym);
+  const before = walletStars.slice();
   walletStars = walletStars.filter((s) => s !== sym);
   if (starred) walletStars.push(sym);
   writeLocalStars(walletStars);
@@ -1471,8 +1472,13 @@ async function toggleWalletStar(sym) {
     if (r.ok && Array.isArray(d.symbols)) {
       walletStars = d.symbols.map((s) => String(s).toUpperCase()).filter((s) => WALLET_ORDER_ROW.includes(s));
       writeLocalStars(walletStars);
+    } else if (!r.ok && r.status !== 401 && r.status !== 403 && r.status < 500) {
+      // The server refused the change: put the star back the way it was and say so, instead of dropping it silently later.
+      walletStars = before;
+      writeLocalStars(walletStars);
+      toast(`Couldn't ${starred ? "add" : "remove"} ${sym} ${starred ? "to" : "from"} your watchlist (${d.error || r.status}).`);
     }
-  } catch { /* local cache already updated */ }
+  } catch { /* offline: local cache already updated */ }
   syncStarButtons();
   if (acctMode === "wallet" && walletView) renderWalletBalance(walletView);
 }
@@ -2353,8 +2359,7 @@ function thorFromList() {
 }
 function openThorBuy() {
   const list = thorFromList();
-  const best = list.slice().sort((x, y) => y.qty * y.priceUsd - x.qty * x.priceUsd)[0];
-  Object.assign(tb, { open: true, chain: (best && best.chain) || "bsc", quote: null, busy: false });
+  Object.assign(tb, { open: true, chain: "bsc", quote: null, busy: false });   // BNB is the working THORChain route; ETH can be picked in the sheet
   $("tb-amount").value = ""; $("tb-msg").hidden = true;
   const fs = $("tb-from"); fs.replaceChildren();
   for (const x of [{ chain: "bsc", symbol: "BNB" }, { chain: "eth", symbol: "ETH" }]) { const o = document.createElement("option"); o.value = x.chain; o.textContent = `${x.symbol} · ${CHAIN_INFO[x.chain].label}`; fs.append(o); }
@@ -2405,8 +2410,15 @@ function tbRender() {
   const lim = `Max ${money(caps.maxTradeUsd || 25)} per trade · ${money(caps.remainingTodayUsd ?? caps.maxDailyUsd ?? 50)} left today of ${money(caps.maxDailyUsd || 50)}`;
   const capsEl = $("tb-caps");
   capsEl.classList.toggle("err", !!c.err); capsEl.textContent = c.err || lim;
-  if (!c.ok) { tb.quote = null; tbShowQuote(null, c); $("tb-submit").disabled = true; return; }
+  if (!c.ok) { tb.quote = null; tbShowQuote(null, c); $("tb-submit").disabled = true; tbNoFundsNote(c); return; }
   tbQueueQuote(c);
+}
+// With no spendable BNB/ETH to pay with, say so as soon as the sheet opens (before an amount is typed).
+function tbNoFundsNote(c) {
+  if (!c.empty || !(c.f.qty - c.reserve <= 0)) return;
+  const rate = $("tb-rate");
+  rate.textContent = `You need ${c.f.symbol} on ${CHAIN_INFO[c.f.chain].label} in your hot wallet to buy BTC. It has ${fmtCoins(c.f.qty)} ${c.f.symbol}, and ${c.reserve} ${c.f.symbol} is kept for gas.`;
+  rate.classList.add("err");
 }
 function tbShowQuote(res, c) {
   const ids = ["tb-out", "tb-min", "tb-gas", "tb-liq", "tb-outfee", "tb-fees", "tb-slip", "tb-time", "tb-minin"];
@@ -5659,6 +5671,10 @@ function initChartModal() {
       closeChart();
       if (b.dataset.wallet === "1") {   // hot-wallet coin: native coins trade as a swap, tokens open the wallet sheet
         const a = walletAsset(b.dataset.sym);
+        if (a && isBtcAsset(a)) {   // Bitcoin: Buy opens the Buy BTC (THORChain) sheet; the other sides have no route
+          if (side === "buy" && cm.routes && cm.routes.buy && cm.routes.buy.ok) openThorBuy();
+          return;
+        }
         return a && a.native ? openSwap(a.symbol, side) : openWalletDetail(b.dataset.sym);
       }
       prefillTicket(side, b.dataset.sym, b.dataset.asset);   // only fills the ticket; nothing is sent
