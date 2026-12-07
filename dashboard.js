@@ -1148,7 +1148,10 @@ let walletView = null;
 let walletSeq = 0;
 let walletOrders = [];
 const WALLET_TRADABLE = ["BABYDOGE", "SHIB", "PEPE"];
-const WALLET_ORDER_ROW = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "BTC", "USDAILY"];
+const WALLET_ORDER_ROW = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "BTC", "CBBTC", "USDAILY"];
+// Coinbase Wrapped BTC on Base is a token (not native Bitcoin); the code key is upper-case, the display name is cbBTC.
+const SYM_LABEL = { CBBTC: "cbBTC" };
+const symLabel = (s) => SYM_LABEL[s] || s;
 const WALLET_CHAIN_KEY = "dap.walletChain";
 const WALLET_CHAIN_OPTS = ["evm", "bsc", "eth", "base", "solana", "bitcoin"];
 let walletChain = "evm";
@@ -1158,16 +1161,16 @@ let walletListTab = "holdings";
 let walletStars = [];
 let walletQuotes = {};
 let walletQuotesInflight = null;
-const WALLET_GECKO = { BNB: "binancecoin", ETH: "ethereum", SOL: "solana", BABYDOGE: "baby-doge-coin", SHIB: "shiba-inu", PEPE: "pepe", BTC: "bitcoin" };
+const WALLET_GECKO = { BNB: "binancecoin", ETH: "ethereum", SOL: "solana", BABYDOGE: "baby-doge-coin", SHIB: "shiba-inu", PEPE: "pepe", BTC: "bitcoin", CBBTC: "coinbase-wrapped-btc" };
 const WALLET_SETUP_MSG = "Your hot wallet isn't set up yet. Run the setup script on your PC, add HOT_WALLET_PK in Cloudflare, then send Grok Bot your wallet's public 0x address.";
 const NET_EXPLORER_TX = { bsc: "https://bscscan.com/address/", eth: "https://etherscan.io/address/", base: "https://basescan.org/address/" };
 const wd = { open: false, sym: null, chain: null, busy: false };
 
-function coinQty(n, native) {
+function coinQty(n, native, dp) {
   const x = Number(n);
   if (!Number.isFinite(x)) return "—";
-  // Show the exact token amount (e.g. 35,293.992095); only huge meme-coin balances drop the decimals.
-  return x.toLocaleString("en-US", { maximumFractionDigits: native ? 6 : x >= 1e6 ? 0 : 6 });
+  // Show the exact token amount (e.g. 35,293.992095); only huge meme-coin balances drop the decimals. dp lets an 8-decimal coin (cbBTC) show all 8.
+  return x.toLocaleString("en-US", { maximumFractionDigits: dp || (native ? 6 : x >= 1e6 ? 0 : 6) });
 }
 function shortAddr(a) { const s = String(a || ""); return s.length > 14 ? s.slice(0, 6) + "…" + s.slice(-4) : s; }
 
@@ -1245,7 +1248,7 @@ function mergeWalletView(prev, next) {
     const networks = (p.networks || n.networks) ? mergeNet(p.networks, n.networks) : n.networks;
     return { ...p, ...n, qty, priceUsd, value, networks, stale: n.stale || (n.qty == null && p.qty != null), priceStale: n.priceStale || (n.priceUsd == null && p.priceUsd != null) };
   };
-  const pn = bySym(prev.natives, "symbol"), nn = bySym(next.natives, "symbol");
+  const pn = bySym((prev.natives || []).map((x) => ({ ...x, nkey: x.key || x.symbol })), "nkey"), nn = bySym((next.natives || []).map((x) => ({ ...x, nkey: x.key || x.symbol })), "nkey");
   const pt = bySym(prev.tokens, "symbol"), nt = bySym(next.tokens, "symbol");
   const natives = [...new Set([...nn.keys(), ...pn.keys()])].map((s) => mergeAsset(pn.get(s), nn.get(s)));
   const tokens = [...new Set([...nt.keys(), ...pt.keys()])].map((s) => mergeAsset(pt.get(s), nt.get(s)));
@@ -1304,9 +1307,10 @@ async function loadWallet() {
 
 
 const CHAIN_BADGE = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana", bitcoin: "BTC", btc: "BTC" };
-const HOME_CHAINS = { BNB: ["bsc"], ETH: ["eth"], SHIB: ["eth"], PEPE: ["eth"], BABYDOGE: ["bsc", "base"], SOL: ["solana"], USDAILY: ["solana"], BTC: ["bitcoin"] };
+const HOME_CHAINS = { BNB: ["bsc"], ETH: ["eth"], SHIB: ["eth"], PEPE: ["eth"], BABYDOGE: ["bsc", "base"], SOL: ["solana"], USDAILY: ["solana"], BTC: ["bitcoin"], CBBTC: ["base"] };
 
 function evmChainsOf(a) {
+  if (a.native && a.perChain) return Object.keys(a.perChain);        // ETH on Ethereum and on Base
   if (a.native) return a.chain && a.chain !== "solana" && a.chain !== "bitcoin" && a.chain !== "btc" ? [a.chain] : [];
   return (a.networks || []).filter((n) => n.supported && n.chain !== "solana" && n.chain !== "ton").map((n) => n.chain);
 }
@@ -1318,6 +1322,7 @@ function assetOnWalletChain(a, chain) {
     return (a.networks || []).some((n) => n.chain === "solana");
   }
   if (chain === "evm") return evmChainsOf(a).length > 0;
+  if (a.native && a.perChain) return !!a.perChain[chain];
   if (a.native) return a.chain === chain;
   return (a.networks || []).some((n) => n.chain === chain && n.supported);
 }
@@ -1329,6 +1334,7 @@ function assetQtyOnChain(a, chain) {
     if (nets.every((n) => n.qty == null)) return null;
     return nets.reduce((s, n) => s + (Number(n.qty) || 0), 0);
   }
+  if (a.native && a.perChain) return a.perChain[chain] ? a.perChain[chain].qty : null;
   if (a.native) return a.chain === chain ? a.qty : null;
   const n = (a.networks || []).find((x) => x.chain === chain);
   return n ? n.qty : null;
@@ -1340,13 +1346,16 @@ function assetValueOnChain(a, chain, qty) {
     if (Number.isFinite(v)) return v;
   }
   if (chain === "evm") return evmChainsOf(a).length ? a.value : null;
+  if (a.native && a.perChain) return a.perChain[chain] ? a.perChain[chain].value : null;
   if (a.native && a.chain === chain) return a.value;
   const n = (a.networks || []).find((x) => x.chain === chain);
   return n && n.value != null ? n.value : null;
 }
 function badgeChainsFor(a) {
   const held = [];
-  if (a.native) {
+  if (a.native && a.perChain) {
+    for (const [c, x] of Object.entries(a.perChain)) if (x.qty != null && Number(x.qty) > 0) held.push(c);
+  } else if (a.native) {
     if (a.qty != null && Number(a.qty) > 0 && a.chain) held.push(a.chain);
   } else {
     for (const n of a.networks || []) {
@@ -1354,9 +1363,10 @@ function badgeChainsFor(a) {
       if (n.supported && n.qty != null && Number(n.qty) > 0) held.push(n.chain);
     }
   }
-  const home = HOME_CHAINS[a.symbol] || [];
+  const home = (a.native && a.perChain) ? [] : (HOME_CHAINS[a.symbol] || []);        // ETH: badge only the network(s) it is on
   const out = [];
-  for (const c of [...held, ...home]) if (!out.includes(c)) out.push(c);
+  for (const c of (a.native && a.perChain && a.perChain[walletChain]) ? [walletChain] : [...held, ...home]) if (!out.includes(c)) out.push(c);
+  if (!out.length && a.native && a.perChain) out.push("eth");
   if (walletChain === "solana" && (a.networks || []).some((n) => n.chain === "solana" && n.address) && !out.includes("solana")) out.push("solana");
   return out;
 }
@@ -1389,7 +1399,17 @@ function selfCustodyBtcAsset() {
 
 function walletAssets(v) {
   const out = [];
-  for (const n of v.natives || []) out.push({ symbol: n.symbol, native: true, qty: n.qty, value: n.value, costBasis: null, chain: n.chain, note: n.note, name: n.name, priceUsd: n.priceUsd });
+  const addN = (x, y) => (x == null && y == null ? null : (Number(x) || 0) + (Number(y) || 0));
+  for (const n of v.natives || []) {
+    const ex = n.chain !== "solana" ? out.find((x) => x.native && x.symbol === n.symbol) : null;
+    if (ex) {      // the same coin on a second EVM network (ETH on Base): one asset, with per-network amounts
+      ex.perChain = ex.perChain || { [ex.chain]: { qty: ex.qty, value: ex.value } };
+      ex.perChain[n.chain] = { qty: n.qty, value: n.value };
+      ex.qty = addN(ex.qty, n.qty); ex.value = n.value == null && ex.value == null ? null : Math.round(addN(ex.value, n.value) * 100) / 100;
+      continue;
+    }
+    out.push({ symbol: n.symbol, native: true, qty: n.qty, value: n.value, costBasis: null, chain: n.chain, note: n.note, name: n.name, priceUsd: n.priceUsd });
+  }
   for (const t of v.tokens || []) out.push({ symbol: t.symbol, native: false, qty: t.qty, value: t.value, costBasis: t.costBasis, name: t.name, title: t.title, networks: t.networks, tradeChain: t.tradeChain, priceUsd: t.priceUsd });
   const btc = selfCustodyBtcAsset();
   if (btc && !out.some((a) => a.symbol === "BTC")) out.push(btc);
@@ -1525,12 +1545,12 @@ function walletWatchRow(a) {
   li.dataset.wallet = a.symbol;
   const left = document.createElement("span");
   const sym = document.createElement("span"); sym.className = "sym";
-  const tick = document.createElement("span"); tick.className = "ticker"; tick.textContent = a.symbol; tick.dataset.walletChart = a.symbol;
+  const tick = document.createElement("span"); tick.className = "ticker"; tick.textContent = symLabel(a.symbol); tick.dataset.walletChart = a.symbol;
   tick.setAttribute("role", "link"); tick.setAttribute("aria-label", `${a.symbol} price chart`);
   sym.append(tick);
   left.append(sym);
   if (held) {
-    const qty = document.createElement("span"); qty.className = "qty"; qty.textContent = ` ${coinQty(qtyN, a.native)} coins`;
+    const qty = document.createElement("span"); qty.className = "qty"; qty.textContent = ` ${coinQty(qtyN, a.native, a.symbol === "CBBTC" ? 8 : 0)} coins`;
     left.append(qty);
   }
   const badges = document.createElement("div"); badges.className = "chain-badges";
@@ -1695,10 +1715,10 @@ function renderWalletBalance(v) {
     li.dataset.wallet = a.symbol;
     const left = document.createElement("span");
     const sym = document.createElement("span"); sym.className = "sym";
-    const tick = document.createElement("span"); tick.className = "ticker"; tick.textContent = a.symbol; tick.dataset.walletChart = a.symbol;
+    const tick = document.createElement("span"); tick.className = "ticker"; tick.textContent = symLabel(a.symbol); tick.dataset.walletChart = a.symbol;
     tick.setAttribute("role", "link"); tick.setAttribute("aria-label", `${a.symbol} price chart`);
     sym.append(tick);
-    const qty = document.createElement("span"); qty.className = "qty"; qty.textContent = ` ${qtyN == null ? "—" : coinQty(qtyN, a.native)} coins`;
+    const qty = document.createElement("span"); qty.className = "qty"; qty.textContent = ` ${qtyN == null ? "—" : coinQty(qtyN, a.native, a.symbol === "CBBTC" ? 8 : 0)} coins`;
     const badges = document.createElement("div"); badges.className = "chain-badges";
     for (const c of badgeChainsFor(a)) {
       const b = document.createElement("span"); b.className = "chain-badge"; b.textContent = CHAIN_BADGE[c] || c;
@@ -1725,7 +1745,8 @@ function openWalletDetail(sym) {
   if (!walletView || !walletView.address) { toast(WALLET_SETUP_MSG); return; }
   const a = walletAsset(sym);
   if (!a) return;
-  Object.assign(wd, { open: true, sym, chain: a.native ? a.chain : a.tradeChain || (a.networks && a.networks[0] && a.networks[0].chain) });
+  const viewChain = a.native && a.perChain && a.perChain[walletChain] ? walletChain : null;     // open ETH on the network picked in the Wallet dropdown
+  Object.assign(wd, { open: true, sym, chain: viewChain || (a.native ? a.chain : a.tradeChain || (a.networks && a.networks[0] && a.networks[0].chain)) });
   $("wd-amount").value = "";
   $("wd-msg").hidden = true;
   renderWalletDetail();
@@ -1765,16 +1786,19 @@ function renderWalletDetail() {
   syncStarButton($("wd-star"), a.symbol);
   const v = walletView;
   $("wd-ico").textContent = a.symbol.slice(0, 2);
-  $("wd-title").textContent = a.native ? `${a.name || a.symbol} (${a.symbol})` : (a.title || a.symbol + " Wallet");
-  if (a.native) $("wd-sub").textContent = "Native coin · " + (a.chain === "bsc" ? "BSC" : a.chain === "solana" ? "Solana" : a.chain === "bitcoin" || a.chain === "btc" ? "Bitcoin" : "ETH");
+  $("wd-title").textContent = a.native ? `${a.name || a.symbol} (${a.symbol})` : (a.title || symLabel(a.symbol) + " Wallet");
+  if (a.native) $("wd-sub").textContent = "Native coin · " + (a.perChain ? (wd.chain === "base" ? "Base" : "Ethereum") : a.chain === "bsc" ? "BSC" : a.chain === "solana" ? "Solana" : a.chain === "bitcoin" || a.chain === "btc" ? "Bitcoin" : "ETH");
   else if (a.tradeChain === "solana" || (a.networks || []).every((n) => n.chain === "solana")) {
     $("wd-sub").textContent = v.solAddress ? `${a.symbol} · Solana ${shortAddr(v.solAddress)}` : `${a.symbol} · Solana wallet not set up yet`;
-  } else $("wd-sub").textContent = `${a.symbol} · Hot wallet ${shortAddr(v.address)}`;
+  } else if (a.symbol === "CBBTC") $("wd-sub").textContent = `cbBTC · Coinbase Wrapped BTC on Base (a token, not native Bitcoin) · Hot wallet ${shortAddr(v.address)}`;
+  else $("wd-sub").textContent = `${a.symbol} · Hot wallet ${shortAddr(v.address)}`;
   $("wd-total").textContent = a.value == null ? "—" : money(a.value);
   const g = a.native ? { text: "", cls: "na" } : formatHoldingGain({ value: a.value, costBasis: a.costBasis, qty: a.qty });
-  const ge = $("wd-gain"); ge.className = g.cls; ge.textContent = a.native ? `${coinQty(a.qty, true)} ${a.symbol}` : `${coinQty(a.qty)} coins ·${g.text}`;
+  const ge = $("wd-gain"); ge.className = g.cls; ge.textContent = a.native ? `${coinQty(a.qty, true)} ${a.symbol}` : `${coinQty(a.qty, false, a.symbol === "CBBTC" ? 8 : 0)} ${a.symbol === "CBBTC" ? "cbBTC" : "coins"} ·${g.text}`;
   // Network chips + per-network rows
-  const nets = a.native ? [{ chain: a.chain, label: a.chain === "bsc" ? "BSC (BEP-20)" : a.chain === "solana" ? "Solana" : a.chain === "bitcoin" || a.chain === "btc" ? "Bitcoin" : "ETH (ERC-20)", qty: a.qty, value: a.value, supported: true }] : a.networks || [];
+  const NATIVE_NET_LABEL = { eth: "Ethereum", base: "Base" };
+  const nets = a.native && a.perChain ? Object.entries(a.perChain).map(([c, x]) => ({ chain: c, label: NATIVE_NET_LABEL[c] || c, qty: x.qty, value: x.value, supported: true }))
+    : a.native ? [{ chain: a.chain, label: a.chain === "bsc" ? "BSC (BEP-20)" : a.chain === "solana" ? "Solana" : a.chain === "bitcoin" || a.chain === "btc" ? "Bitcoin" : "ETH (ERC-20)", qty: a.qty, value: a.value, supported: true }] : a.networks || [];
   const CHIP = { bsc: "BSC", eth: "ETH", base: "BASE", solana: "SOLANA", bitcoin: "BTC", btc: "BTC" };
   const chips = $("wd-chips"); chips.replaceChildren();
   const chipNets = a.symbol === "BABYDOGE" ? ["bsc", "eth", "base", "solana"] : nets.map((n) => n.chain);
@@ -1791,7 +1815,7 @@ function renderWalletDetail() {
     else if (n.note) l.append(el("div", "na", n.note));
     else if (n.tradable) l.append(el("div", "na", "Buy / Sell here"));
     const r = el("span", "r");
-    r.append(el("span", null, `${coinQty(n.qty, a.native)} ${a.native ? a.symbol : "coins"}`), el("small", null, n.value == null ? "—" : money(n.value)));
+    r.append(el("span", null, `${coinQty(n.qty, a.native, a.symbol === "CBBTC" ? 8 : 0)} ${a.native || a.symbol === "CBBTC" ? symLabel(a.symbol) : "coins"}`), el("small", null, n.value == null ? "—" : money(n.value)));
     li.append(l, r); ul.append(li);
   }
   // Contract addresses (native coins have none)
@@ -1808,9 +1832,9 @@ function renderWalletDetail() {
   const swapOnly = a.native && routes.swap.ok;
   $("wd-amount").hidden = !direct; $("wd-amt-label").hidden = !direct;
   if (direct) {
-    const onChain = a.tradeChain === "bsc" ? "BSC" : "Ethereum";
-    $("wd-trade-title").textContent = `Trade on ${onChain} (${a.tradeChain === "bsc" ? "PancakeSwap" : "Uniswap"})`;
-  } else $("wd-trade-title").textContent = isBtcAsset(a) ? "Buy BTC with BNB or ETH (THORChain)" : swapOnly ? `Trade ${a.symbol} (${a.chain === "bsc" ? "PancakeSwap on BSC" : "Uniswap on Ethereum"})` : "Trade";
+    const onChain = a.tradeChain === "bsc" ? "BSC" : a.tradeChain === "base" ? "Base" : "Ethereum";
+    $("wd-trade-title").textContent = `Trade on ${onChain} (${a.tradeChain === "bsc" ? "PancakeSwap" : a.tradeChain === "base" ? "Uniswap V3" : "Uniswap"})`;
+  } else $("wd-trade-title").textContent = isBtcAsset(a) ? "Buy BTC with BNB or ETH (THORChain)" : swapOnly ? `Trade ${a.symbol} (${a.chain === "bsc" ? "PancakeSwap on BSC" : wd.chain === "base" && a.perChain ? "Uniswap V3 on Base" : "Uniswap on Ethereum"})` : "Trade";
   const caps = v.caps || {};
   if (direct) {
     const gasCoin = a.tradeChain === "bsc" ? "BNB" : "ETH";
@@ -1839,6 +1863,7 @@ const WALLET_ERR = {
   insufficient_gas: "Not enough gas coin to pay for the swap.", amount_too_small: "Minimum is $1.", invalid_amount: "Enter a dollar amount like 10 or 10.50.",
   too_many_pending: "Too many wallet requests are waiting. Approve or cancel some first.", rate_limited: "Too many requests. Try again later.", quote_unavailable: "Couldn't get a price right now. Try again.",
   no_liquidity_quote: "The DEX didn't return a price. Try again.",
+  price_impact_high: "The pool's price is too far from the market price right now. Try again in a bit or with a smaller amount.",
   robinhood_entry_transfer_only: "That's a Robinhood deposit address. Use the Transfer button to send to it.",
   recipient_not_allowlisted: "That address isn't on your Allow list. Add it in Security → Allow list first.", recipient_pending: "That address is still in its 48-hour hold.",
   wrong_network_address: "That's not an EVM address (for example a Solana address).", bad_checksum: "The address checksum doesn't match.", invalid_address: "That isn't a valid address.",
@@ -1906,7 +1931,7 @@ const CHAIN_INFO = {
     rpcs: ["https://bsc-rpc.publicnode.com", "https://bsc-dataseed.bnbchain.org", "https://bsc-dataseed1.defibit.io", "https://1rpc.io/bnb"] },
   eth: { label: "Ethereum", native: "ETH", dex: "Uniswap", wrapped: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", reserveKey: "ETH", explorer: "https://etherscan.io/tx/",
     rpcs: ["https://ethereum-rpc.publicnode.com", "https://1rpc.io/eth", "https://cloudflare-eth.com", "https://eth.drpc.org"] },
-  base: { label: "Base", native: "ETH", dex: null, wrapped: null, reserveKey: "ETH", explorer: "https://basescan.org/tx/",
+  base: { label: "Base", native: "ETH", dex: "Uniswap", wrapped: "0x4200000000000000000000000000000000000006", reserveKey: "BASE", explorer: "https://basescan.org/tx/",
     rpcs: ["https://mainnet.base.org", "https://base-rpc.publicnode.com", "https://1rpc.io/base"] },
   // Solana sends are signed by the Worker (fees/rent come from POST /wallet/sol-quote); there is no Solana trade route.
   solana: { label: "Solana", native: "SOL", dex: null, wrapped: null, reserveKey: "SOL", explorer: "https://solscan.io/tx/", rpcs: [] },
@@ -1922,6 +1947,8 @@ function solSendRoute(sym, qty) {
   return { ok: true };
 }
 const SEND_CHAIN_KEYS = ["bsc", "eth", "base"];
+// Native gas the wallet keeps on a network (server-enforced): BNB on BSC, ETH on Ethereum, a smaller ETH reserve on Base.
+function gasReserveFor(caps, chain) { return Number(((caps || {}).gasReserve || {})[chain === "base" ? "BASE" : (CHAIN_INFO[chain] || {}).native]) || 0; }
 
 function setActBtn(btn, route, busy) {
   if (!btn) return;
@@ -1933,15 +1960,18 @@ function actNote(routes) {
   const reasons = [...new Set(["buy", "sell", "swap", "send", "receive"].map((k) => routes[k]).filter((r) => r && !r.ok).map((r) => r.reason))];
   return [routes.info, ...reasons].filter(Boolean).join(" ");
 }
+// The swap sheet tells assets apart by id: ETH on Base is "ETH@base" (same symbol as ETH on Ethereum).
+const swId = (x) => (x.native && x.chain === "base" ? x.symbol + "@base" : x.symbol);
 function swapAssetList() {
   const v = walletView; if (!v) return [];
   const out = [];
-  for (const n of v.natives || []) if (n.chain === "bsc" || n.chain === "eth") out.push({ symbol: n.symbol, chain: n.chain, native: true, address: null, decimals: 18, qty: n.qty, priceUsd: n.priceUsd });
+  for (const n of v.natives || []) if (n.chain === "bsc" || n.chain === "eth" || n.chain === "base") out.push({ symbol: n.symbol, chain: n.chain, native: true, address: null, decimals: 18, qty: n.qty, priceUsd: n.priceUsd });
   for (const t of v.tokens || []) {
-    if (t.tradeChain !== "bsc" && t.tradeChain !== "eth") continue;
+    if (t.tradeChain !== "bsc" && t.tradeChain !== "eth" && t.tradeChain !== "base") continue;
     const net = (t.networks || []).find((x) => x.chain === t.tradeChain);
     if (net && net.address) out.push({ symbol: t.symbol, chain: t.tradeChain, native: false, address: net.address, decimals: t.decimals, qty: net.qty, priceUsd: t.priceUsd });
   }
+  for (const x of out) x.id = swId(x);
   return out;
 }
 function sendAssetList() {
@@ -1949,7 +1979,7 @@ function sendAssetList() {
   const out = [];
   for (const n of v.natives || []) if ((n.chain === "bsc" || n.chain === "eth") && Number(n.qty) > 0) out.push({ symbol: n.symbol, chain: n.chain, native: true, address: null, decimals: 18, qty: n.qty, priceUsd: n.priceUsd });
   for (const t of v.tokens || []) for (const net of t.networks || []) {
-    if (!SEND_CHAIN_KEYS.includes(net.chain) || !net.supported || !net.address || !(Number(net.qty) > 0)) continue;
+    if (!SEND_CHAIN_KEYS.includes(net.chain) || !net.supported || !net.address || !(Number(net.qty) > 0) || t.symbol === "CBBTC") continue;
     out.push({ symbol: t.symbol, chain: net.chain, native: false, address: net.address, decimals: t.decimals, qty: net.qty, priceUsd: t.priceUsd });
   }
   if (v.solAddress && v.solSend && v.solSend.ready) {
@@ -1980,20 +2010,24 @@ function walletRoutes(a, chain) {
   }
   if (a.native) {
     if (a.chain === "bitcoin" || a.chain === "btc") { const m = no("Bitcoin sends coming after you add your key"); return { buy: thorBuyRoute(), sell: m, swap: m, send: m, receive: recvFor("bitcoin") }; }
-    if (a.chain !== "bsc" && a.chain !== "eth") { const m = no(SOL_NO_ROUTE); return { buy: m, sell: m, swap: m, send: m, receive: recvFor(a.chain) }; }
-    const ci = CHAIN_INFO[a.chain];
-    const partners = swapAssetList().filter((x) => !x.native && x.chain === a.chain).map((x) => x.symbol);
-    const held = Number(a.qty) > 0;
-    return { buy: yes, sell: yes, swap: yes, send: held ? yes : no(`You don't hold any ${a.symbol} to send.`), receive: recvFor(a.chain),
-      info: `${a.symbol} trades as a swap with ${partners.join(" or ")} on ${ci.dex}.` };
+    const nc = a.perChain && chain && a.perChain[chain] ? chain : a.chain;          // ETH is held on Ethereum and on Base: use the network picked in the detail
+    if (nc !== "bsc" && nc !== "eth" && nc !== "base") { const m = no(SOL_NO_ROUTE); return { buy: m, sell: m, swap: m, send: m, receive: recvFor(a.chain) }; }
+    const ci = CHAIN_INFO[nc];
+    const partners = swapAssetList().filter((x) => !x.native && x.chain === nc).map((x) => symLabel(x.symbol));
+    const qtyHere = a.perChain ? (a.perChain[nc] || {}).qty : a.qty;
+    const held = Number(qtyHere) > 0;
+    const send = nc === "base" ? no("Sending ETH from the Base network isn't available yet.") : (held ? yes : no(`You don't hold any ${a.symbol} to send.`));
+    return { buy: yes, sell: yes, swap: yes, send, receive: recvFor(nc),
+      info: `${a.symbol} trades as a swap with ${partners.join(" or ")} on ${ci.dex}${nc === "base" ? " V3 (Base)" : ""}.` };
   }
   const tc = a.tradeChain;
-  const trade = tc === "bsc" || tc === "eth"
+  const trade = tc === "bsc" || tc === "eth" || tc === "base"
     ? (chain === tc || !chain ? yes : no(`No trade route on ${CHAIN_INFO[chain] ? CHAIN_INFO[chain].label : chain}: ${a.symbol} trades on ${CHAIN_INFO[tc].label}.`))
     : no(`No trade route: ${a.symbol} is on Solana, and there's no Solana swap route.`);
   let send;
   const net = (a.networks || []).find((n) => n.chain === chain);
-  if (chain === "solana") send = tc === "solana" && net ? solSendRoute(a.symbol, net.qty) : no(`${a.symbol} can't be sent on Solana from this wallet.`);
+  if (a.symbol === "CBBTC") send = no("Sending cbBTC from this wallet isn't available yet.");
+  else if (chain === "solana") send = tc === "solana" && net ? solSendRoute(a.symbol, net.qty) : no(`${a.symbol} can't be sent on Solana from this wallet.`);
   else if (!SEND_CHAIN_KEYS.includes(chain) || !net || !net.supported) send = no(`${a.symbol} can't be sent on that network from this wallet.`);
   else if (!(Number(net.qty) > 0)) send = no(`You don't hold any ${a.symbol} on ${CHAIN_INFO[chain].label}.`);
   else send = yes;
@@ -2039,6 +2073,25 @@ async function routerAmountsOut(chain, router, amountIn, path) {
   const h = String(out || "").replace(/^0x/, "");
   if (h.length < 64 * 4) throw new Error("no_quote");
   return BigInt("0x" + h.slice(-64));
+}
+
+// Uniswap V3 QuoterV2.quoteExactInputSingle((tokenIn, tokenOut, amountIn, fee, sqrtPriceLimitX96)) via eth_call; returns the best fee tier.
+const V3_QUOTE_SELECTOR = "0xc6a5026a";
+async function v3QuoteBest(tokenIn, tokenOut, amountIn, b) {
+  if (!b || !b.quoter) throw new Error("no_quoter");
+  const tiers = await Promise.all((b.fees || [500]).map(async (fee) => {
+    try {
+      const data = V3_QUOTE_SELECTOR + hex32(tokenIn) + hex32(tokenOut) + hex32(amountIn.toString(16)) + hex32(fee.toString(16)) + hex32("0");
+      const out = await publicRpc("base", "eth_call", [{ to: b.quoter, data }, "latest"]);
+      const h = String(out || "").replace(/^0x/, "");
+      if (h.length < 64) return null;
+      const amt = BigInt("0x" + h.slice(0, 64));
+      return amt > 0n ? { fee, out: amt } : null;
+    } catch { return null; }              // no pool at that tier
+  }));
+  const ok = tiers.filter(Boolean).sort((x, y) => (y.out > x.out ? 1 : y.out < x.out ? -1 : 0));
+  if (!ok.length) throw new Error("no_quote");
+  return ok[0];
 }
 
 // Keccak-256 (for EIP-55 address checksums). Verified against known vectors in the headless tests.
@@ -2120,8 +2173,8 @@ function orderTitle(o) {
   if (o.side === "send") return `Send ${fmtCoins(o.amount)} ${o.symbol} to ${shortAddr(o.to)}`;
   const nat = (CHAIN_INFO[o.chain] || {}).native || "";
   if (o.kind === "thorchain") return `Buy ${money(Number(o.usdEstimate) || Number(o.amount) || 0)} BTC with ${nat} · THORChain`;
-  if (o.kind === "swap") return o.side === "buy" ? `Swap ${nat} → ${o.symbol}` : `Swap ${o.symbol} → ${nat}`;
-  return `${o.side === "buy" ? "Buy" : "Sell"} ${money(Number(o.usdEstimate) || Number(o.amount) || 0)} ${o.symbol}`;
+  if (o.kind === "swap") return o.side === "buy" ? `Swap ${nat} → ${symLabel(o.symbol)}` : `Swap ${symLabel(o.symbol)} → ${nat}`;
+  return `${o.side === "buy" ? "Buy" : "Sell"} ${money(Number(o.usdEstimate) || Number(o.amount) || 0)} ${symLabel(o.symbol)}`;
 }
 function fillOrderList(ul, orders) {
   ul.replaceChildren();
@@ -2196,19 +2249,19 @@ function closeSheet(id) {
 
 /* ------------------------------ Swap sheet (DEX quote; creates an approval request only) ------------------------------ */
 const sw = { open: false, from: null, to: null, seq: 0, busy: false, quote: null, timer: 0, opener: null };
-function swapPair(fromSym) {
-  const list = swapAssetList(); const f = list.find((x) => x.symbol === fromSym); if (!f) return [];
+function swapPair(fromId) {
+  const list = swapAssetList(); const f = list.find((x) => x.id === fromId); if (!f) return [];
   return list.filter((x) => x.chain === f.chain && x.native !== f.native);
 }
-function openSwap(sym, side) {
-  const list = swapAssetList(); const a = list.find((x) => x.symbol === sym);
+function openSwap(sym, side, chain) {
+  const list = swapAssetList(); const a = list.find((x) => x.symbol === sym && (!chain || x.chain === chain));
   if (!a) return;
   const partner = list.find((x) => !x.native && x.chain === a.chain && Number(x.qty) > 0) || list.find((x) => !x.native && x.chain === a.chain);
   let from = a, to;
   if (a.native) { to = partner; if (side === "buy") { from = partner; to = a; } }
   else to = list.find((x) => x.native && x.chain === a.chain);
   if (!from || !to) return;
-  Object.assign(sw, { open: true, from: from.symbol, to: to.symbol, quote: null, busy: false });
+  Object.assign(sw, { open: true, from: from.id, to: to.id, quote: null, busy: false });
   $("sw-amount").value = ""; $("sw-msg").hidden = true;
   swFillSelects(); swRender(); loadWalletOrders().then(renderSwapOrders);
   sw.opener = openSheet("sw", "sw-close");
@@ -2217,15 +2270,15 @@ function closeSwap() { if (!sw.open) return; sw.open = false; sw.seq++; closeShe
 function swFillSelects() {
   const list = swapAssetList();
   const fs = $("sw-from"); fs.replaceChildren();
-  for (const x of list) { const o = document.createElement("option"); o.value = x.symbol; o.textContent = `${x.symbol} · ${CHAIN_INFO[x.chain].label}`; fs.append(o); }
+  for (const x of list) { const o = document.createElement("option"); o.value = x.id; o.textContent = `${symLabel(x.symbol)} · ${CHAIN_INFO[x.chain].label}`; fs.append(o); }
   fs.value = sw.from;
   const ts = $("sw-to"); ts.replaceChildren();
-  for (const x of swapPair(sw.from)) { const o = document.createElement("option"); o.value = x.symbol; o.textContent = `${x.symbol} · ${CHAIN_INFO[x.chain].label}`; ts.append(o); }
-  if (!swapPair(sw.from).some((x) => x.symbol === sw.to)) sw.to = (swapPair(sw.from)[0] || {}).symbol;
+  for (const x of swapPair(sw.from)) { const o = document.createElement("option"); o.value = x.id; o.textContent = `${symLabel(x.symbol)} · ${CHAIN_INFO[x.chain].label}`; ts.append(o); }
+  if (!swapPair(sw.from).some((x) => x.id === sw.to)) sw.to = (swapPair(sw.from)[0] || {}).id;
   ts.value = sw.to;
 }
 function swCheck() {
-  const list = swapAssetList(); const f = list.find((x) => x.symbol === sw.from), t = list.find((x) => x.symbol === sw.to);
+  const list = swapAssetList(); const f = list.find((x) => x.id === sw.from), t = list.find((x) => x.id === sw.to);
   const v = walletView || {}, caps = v.caps || {};
   if (!f || !t) return { err: "Pick a supported pair." };
   const raw = $("sw-amount").value.trim();
@@ -2233,12 +2286,12 @@ function swCheck() {
   const base = parseUnitsStr(raw, f.decimals);
   if (base == null || base <= 0n) return { err: f.decimals && /\./.test(raw) && raw.split(".")[1].length > f.decimals ? `${f.symbol} has at most ${f.decimals} decimals.` : "Enter an amount like 0.01.", f, t };
   const nat = CHAIN_INFO[f.chain].native;
-  const reserve = Number((caps.gasReserve || {})[nat]) || 0;
+  const reserve = gasReserveFor(caps, f.chain);
   const bal = parseUnitsStr(String(f.qty == null ? 0 : Number(f.qty).toFixed(Math.min(f.decimals, 18))), f.decimals) || 0n;
   if (f.native) {
     const keep = parseUnitsStr(reserve.toFixed(8), 18) || 0n;
     if (base > bal - keep) return { err: `Keep ${reserve} ${nat} for gas. You can swap up to ${bal > keep ? formatUnitsStr(bal - keep, 18, 6) : "0"} ${nat}.`, f, t };
-  } else if (base > bal) return { err: `You only have ${fmtCoins(f.qty)} ${f.symbol}.`, f, t };
+  } else if (base > bal) return { err: `You only have ${fmtCoins(f.qty, f.decimals === 8 ? 8 : 6)} ${symLabel(f.symbol)}.`, f, t };
   const usd = Number(raw) * Number(f.priceUsd);
   if (!(usd > 0)) return { err: "No price for that asset right now. Try again.", f, t };
   if (usd < 1) return { err: `Minimum is $1 (this is about ${money(usd)}).`, f, t, usd };
@@ -2253,8 +2306,8 @@ function swRender() {
   const ci = f ? CHAIN_INFO[f.chain] : null;
   $("sw-sub").textContent = ci ? `${ci.dex} on ${ci.label}` : "";
   if (f) {
-    const nat = ci.native, reserve = Number((caps.gasReserve || {})[nat]) || 0;
-    $("sw-bal").textContent = `Balance: ${fmtCoins(f.qty)} ${f.symbol}` + (f.native ? ` · keeps ${reserve} ${nat} for gas` : "");
+    const nat = ci.native, reserve = gasReserveFor(caps, f.chain);
+    $("sw-bal").textContent = `Balance: ${fmtCoins(f.qty, f.decimals === 8 ? 8 : 6)} ${symLabel(f.symbol)}` + (f.native ? ` · keeps ${reserve} ${nat} for gas` : "");
     $("sw-reserve").textContent = `${reserve} ${nat}`;
     $("sw-slip").textContent = `${caps.slippagePct != null ? caps.slippagePct : 3}%`;
   }
@@ -2267,7 +2320,7 @@ function swRender() {
   if (!c.ok) { sw.quote = null; swShowQuote(null, c); }
   else swQueueQuote(c);
 }
-const swKey = (c) => `${c.f && c.f.symbol}>${c.t && c.t.symbol}:${c.raw}`;
+const swKey = (c) => `${c.f && c.f.id}>${c.t && c.t.id}:${c.raw}`;
 function swShowQuote(q, c) {
   const caps = (walletView || {}).caps || {};
   if (!q || q.out == null) {
@@ -2277,10 +2330,13 @@ function swShowQuote(q, c) {
   const slipBps = BigInt(Math.round((caps.slippagePct != null ? caps.slippagePct : 3) * 100));
   const min = q.out * (10000n - slipBps) / 10000n;
   const td = c.t.decimals;
-  $("sw-out").textContent = `≈ ${formatUnitsStr(q.out, td, 6)} ${c.t.symbol}`;
-  $("sw-min").textContent = `${formatUnitsStr(min, td, 6)} ${c.t.symbol}`;
-  const perOne = q.unit != null ? `1 ${c.f.symbol} ≈ ${formatUnitsStr(q.unit, td, 6)} ${c.t.symbol} · ` : "";
-  $("sw-rate").textContent = `${perOne}live ${CHAIN_INFO[c.f.chain].dex} V2 router quote (getAmountsOut via public RPC).`;
+  const tdp = td === 8 ? 8 : 6, tsym = symLabel(c.t.symbol);
+  $("sw-out").textContent = `≈ ${formatUnitsStr(q.out, td, tdp)} ${tsym}`;
+  $("sw-min").textContent = `${formatUnitsStr(min, td, tdp)} ${tsym}`;
+  const perOne = q.unit != null ? `1 ${symLabel(c.f.symbol)} ≈ ${formatUnitsStr(q.unit, td, tdp)} ${tsym} · ` : "";
+  $("sw-rate").textContent = c.f.chain === "base"
+    ? `${perOne}live Uniswap V3 quote on Base${q.fee ? ` (${q.fee / 10000}% pool fee, best of the fee tiers)` : ""} via public RPC. Network fee is a few cents.`
+    : `${perOne}live ${CHAIN_INFO[c.f.chain].dex} V2 router quote (getAmountsOut via public RPC).`;
 }
 function swQueueQuote(c) {
   clearTimeout(sw.timer);
@@ -2294,12 +2350,19 @@ function swQueueQuote(c) {
       const ci = CHAIN_INFO[c.f.chain], router = ((walletView || {}).routers || {})[c.f.chain];
       if (!router) throw new Error("no_router");
       const path = c.f.native ? [ci.wrapped, c.t.address] : [c.f.address, ci.wrapped];
-      const out = await routerAmountsOut(c.f.chain, router, c.base, path);
-      let unit = null;
-      try { unit = await routerAmountsOut(c.f.chain, router, 10n ** BigInt(c.f.decimals), path); } catch { /* optional */ }
+      let out, unit = null, fee = null;
+      if (c.f.chain === "base") {        // Uniswap V3: QuoterV2 across the fee tiers the Worker also uses; keep the best
+        const b = (walletView || {}).base || {};
+        const best = await v3QuoteBest(path[0], path[1], c.base, b);
+        out = best.out; fee = best.fee;
+        try { unit = (await v3QuoteBest(path[0], path[1], 10n ** BigInt(c.f.decimals), { ...b, fees: [best.fee] })).out; } catch { /* optional */ }
+      } else {
+        out = await routerAmountsOut(c.f.chain, router, c.base, path);
+        try { unit = await routerAmountsOut(c.f.chain, router, 10n ** BigInt(c.f.decimals), path); } catch { /* optional */ }
+      }
       if (mine !== sw.seq || !sw.open) return;
       if (out <= 0n) throw new Error("zero");
-      sw.quote = { key, out, unit };
+      sw.quote = { key, out, unit, fee };
       swShowQuote(sw.quote, c); $("sw-submit").disabled = sw.busy;
     } catch {
       if (mine !== sw.seq || !sw.open) return;
@@ -2317,7 +2380,7 @@ async function submitSwap() {
   if (!c.ok || sw.busy || !sw.quote) return;
   const msg = $("sw-msg"); const show = (t, err) => { msg.textContent = t; msg.hidden = false; msg.classList.toggle("err", !!err); };
   sw.busy = true; $("sw-submit").disabled = true;
-  const note = `Swap ${c.raw} ${c.f.symbol} → ${c.t.symbol} on ${CHAIN_INFO[c.f.chain].dex} (swap sheet)`;
+  const note = `Swap ${c.raw} ${symLabel(c.f.symbol)} → ${symLabel(c.t.symbol)} on ${CHAIN_INFO[c.f.chain].dex}${c.f.chain === "base" ? " V3 (Base)" : ""} (swap sheet)`;
   const body = c.f.native
     ? { symbol: c.t.symbol, side: "buy", amountType: "dollars", amount: Number(c.usd.toFixed(2)), kind: "swap", note }
     : { symbol: c.f.symbol, side: "sell", amountType: "coins", amount: Number(c.raw), kind: "swap", note };
@@ -2570,7 +2633,7 @@ function snCheck() {
     else {
       r.base = base; r.raw = raw;
       const bal = parseUnitsStr(String(Number(a.qty).toFixed(Math.min(a.decimals, 18))), a.decimals) || 0n;
-      const nat = CHAIN_INFO[a.chain].native, reserveN = a.chain === "solana" ? SOL_RESERVE : (Number((caps.gasReserve || {})[nat]) || 0);
+      const nat = CHAIN_INFO[a.chain].native, reserveN = a.chain === "solana" ? SOL_RESERVE : gasReserveFor(caps, a.chain);
       const nd = a.chain === "solana" ? 9 : 18;
       const keep = parseUnitsStr(reserveN.toFixed(8), nd) || 0n;
       if (a.native && base > bal - keep) r.amtErr = `Keep ${reserveN} ${nat} for ${a.chain === "solana" ? "network fees" : "gas"}. Max is ${bal > keep ? formatUnitsStr(bal - keep, nd, 6) : "0"} ${nat} before the network fee.`;
@@ -2604,7 +2667,7 @@ function snRender() {
   if (m === "robinhood_only") m = "That's a Robinhood deposit address. Use the Transfer button to send to it.";
   toMsg.textContent = m; toMsg.hidden = !m;
   if (a) {
-    const nat = CHAIN_INFO[a.chain].native, reserveN = a.chain === "solana" ? SOL_RESERVE : (Number((caps.gasReserve || {})[nat]) || 0);
+    const nat = CHAIN_INFO[a.chain].native, reserveN = a.chain === "solana" ? SOL_RESERVE : gasReserveFor(caps, a.chain);
     $("sn-bal").textContent = `Balance: ${fmtCoins(a.qty)} ${a.symbol} on ${CHAIN_INFO[a.chain].label}`;
     $("sn-reserve").textContent = `${reserveN} ${nat}`;
     $("sn-sub").textContent = `From your hot wallet · ${CHAIN_INFO[a.chain].label}`;
@@ -2660,7 +2723,7 @@ function snQueueGas(c) {
 async function snMax() {
   const c = snCheck(); const a = c.a; if (!a) return;
   const caps = (walletView || {}).caps || {};
-  const nat = CHAIN_INFO[a.chain].native, reserveN = Number((caps.gasReserve || {})[nat]) || 0;
+  const nat = CHAIN_INFO[a.chain].native, reserveN = gasReserveFor(caps, a.chain);
   const bal = parseUnitsStr(String(Number(a.qty).toFixed(Math.min(a.decimals, 18))), a.decimals) || 0n;
   let max = bal;
   if (a.native && a.chain === "solana") {
@@ -2869,7 +2932,7 @@ function trCheck() {
       else {
         r.base = base; r.raw = parsed.rawCoins; r.usd = parsed.usd;
         const bal = parseUnitsStr(String(Number(a.qty).toFixed(Math.min(a.decimals, 18))), a.decimals) || 0n;
-        const nat = CHAIN_INFO[a.chain].native, reserveN = a.chain === "solana" ? SOL_RESERVE : (Number((caps.gasReserve || {})[nat]) || 0);
+        const nat = CHAIN_INFO[a.chain].native, reserveN = a.chain === "solana" ? SOL_RESERVE : gasReserveFor(caps, a.chain);
         const nd = a.chain === "solana" ? 9 : 18;
         const keep = parseUnitsStr(reserveN.toFixed(8), nd) || 0n;
         if (a.native && base > bal - keep) r.amtErr = `Keep ${reserveN} ${nat} for network fees. Max is ${bal > keep ? formatUnitsStr(bal - keep, nd, 6) : "0"} ${nat} before the network fee.`;
@@ -2897,7 +2960,7 @@ function trRender() {
   }
   const v = walletView || {}, caps = v.caps || {};
   if (a) {
-    const nat = CHAIN_INFO[a.chain].native, reserveN = a.chain === "solana" ? SOL_RESERVE : (Number((caps.gasReserve || {})[nat]) || 0);
+    const nat = CHAIN_INFO[a.chain].native, reserveN = a.chain === "solana" ? SOL_RESERVE : gasReserveFor(caps, a.chain);
     if ($("tr-bal")) $("tr-bal").textContent = `Balance: ${fmtCoins(a.qty)} ${a.symbol} on ${CHAIN_INFO[a.chain].label}`;
     if ($("tr-reserve")) $("tr-reserve").textContent = `${reserveN} ${nat}`;
     if ($("tr-sub")) $("tr-sub").textContent = `From your ${CHAIN_INFO[a.chain].label} wallet`;
@@ -3107,7 +3170,7 @@ async function loadWalletOrders() {
 function renderWalletOrders() {
   const box = $("wd-orders-box"), ul = $("wd-orders");
   const a = walletAsset(wd.sym);
-  const mine = walletOrders.filter((o) => o.symbol === wd.sym || (a && a.native && o.kind === "swap" && o.chain === a.chain)).slice(0, 5);
+  const mine = walletOrders.filter((o) => o.symbol === wd.sym || (a && a.native && o.kind === "swap" && o.chain === (a.perChain && a.perChain[wd.chain] ? wd.chain : a.chain))).slice(0, 5);
   box.hidden = !mine.length;
   fillOrderList(ul, mine);
 }
@@ -3178,7 +3241,9 @@ function renderWalletRecv(v) {
     const qrBtn = $("wallet-recv-qr"); if (qrBtn) qrBtn.hidden = !v.address;
     if (note) {
       note.hidden = false;
-      note.textContent = "BNB Smart Chain and Base use the same address. Don't send Solana, TON, or Bitcoin here.";
+      note.textContent = walletChain === "base"
+        ? "Base network only. Send only ETH or cbBTC (Coinbase Wrapped BTC) on Base to this address. Don't send Ethereum, BNB Smart Chain, Solana, or real Bitcoin here."
+        : "BNB Smart Chain and Base use the same address. Don't send Solana, TON, or Bitcoin here.";
     }
   }
   box.hidden = false;
@@ -3929,7 +3994,7 @@ function initCashCard() {
 const RECV_NET = {
   bsc: { name: "BNB Smart Chain", warn: "Send only BNB Smart Chain (BEP-20) assets here. Don't send Ethereum, Base, Solana, or Bitcoin to this QR." },
   eth: { name: "Ethereum", warn: "Send only Ethereum (ERC-20) assets here. Don't send BNB Smart Chain, Base, Solana, or Bitcoin to this QR." },
-  base: { name: "Base", warn: "Send only Base assets here. Don't send Ethereum, BNB Smart Chain, Solana, or Bitcoin to this QR." },
+  base: { name: "Base", warn: "Base network only. Send only ETH or cbBTC (Coinbase Wrapped BTC) on Base here. Don't send Ethereum, BNB Smart Chain, Solana, or real Bitcoin to this QR." },
   solana: { name: "Solana", warn: "Send only Solana assets here. Don't send ETH, BNB, or Bitcoin to this QR." },
   btc: { name: "Bitcoin", warn: "Send only Bitcoin (BTC) here. Don't send Ethereum, BNB, Solana, or any other coin to this QR." },
   bitcoin: { name: "Bitcoin", warn: "Send only Bitcoin (BTC) here. Don't send Ethereum, BNB, Solana, or any other coin to this QR." },
@@ -3963,6 +4028,7 @@ function recvAddress(chain) {
 }
 function recvNetsForAsset(a) {
   if (!a) return [];
+  if (a.native && a.perChain) return Object.keys(a.perChain);
   if (a.native) return a.chain ? [a.chain] : [];
   const nets = (a.networks || []).filter((n) => n.supported !== false && RECV_NET[n.chain]).map((n) => n.chain);
   return nets.length ? nets : (a.tradeChain && RECV_NET[a.tradeChain] ? [a.tradeChain] : []);
@@ -4179,10 +4245,10 @@ function initWallet() {
     recvCopy.textContent = ok ? "Copied" : "Copy failed";
     setTimeout(() => { recvCopy.textContent = "Copy"; }, 1500);
   });
-  const wdTrade = (side) => { const a = walletAsset(wd.sym); if (a && isBtcAsset(a)) { if (side === "buy" && wd.routes && wd.routes.buy.ok) { closeWalletDetail(); openThorBuy(); } return; } if (a && a.native) { closeWalletDetail(); openSwap(a.symbol, side); } else submitWalletOrder(side); };
+  const wdTrade = (side) => { const a = walletAsset(wd.sym); if (a && isBtcAsset(a)) { if (side === "buy" && wd.routes && wd.routes.buy.ok) { closeWalletDetail(); openThorBuy(); } return; } if (a && a.native) { const nc = a.perChain && a.perChain[wd.chain] ? wd.chain : a.chain; closeWalletDetail(); openSwap(a.symbol, side, nc); } else submitWalletOrder(side); };
   $("wd-buy").addEventListener("click", () => wdTrade("buy"));
   $("wd-sell").addEventListener("click", () => wdTrade("sell"));
-  $("wd-swap").addEventListener("click", () => { const a = walletAsset(wd.sym); if (!a || !wd.routes || !wd.routes.swap.ok) return; closeWalletDetail(); openSwap(a.symbol, "sell"); });
+  $("wd-swap").addEventListener("click", () => { const a = walletAsset(wd.sym); if (!a || !wd.routes || !wd.routes.swap.ok) return; const nc = a.native ? (a.perChain && a.perChain[wd.chain] ? wd.chain : a.chain) : a.tradeChain; closeWalletDetail(); openSwap(a.symbol, "sell", nc); });
   $("wd-send").addEventListener("click", () => { const a = walletAsset(wd.sym); if (!a || !wd.routes || !wd.routes.send.ok) return; const ch = a.native ? a.chain : wd.chain; closeWalletDetail(); openSend(a.symbol, ch); });
   initSwapSend();
   initReceive();

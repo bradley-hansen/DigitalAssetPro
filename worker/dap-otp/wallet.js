@@ -1,5 +1,6 @@
 // Hot wallet (separate from Robinhood) for DigitalAssetPro: BNB<->BABYDOGE on BSC (PancakeSwap V2) and
-// ETH<->SHIB / ETH<->PEPE on Ethereum (Uniswap V2). One EVM address/key covers both chains.
+// ETH<->SHIB / ETH<->PEPE on Ethereum (Uniswap V2), and ETH<->cbBTC (Coinbase Wrapped BTC) on Base (Uniswap V3, see baseswap.js).
+// One EVM address/key covers all three chains.
 //
 // The private key is the Worker secret HOT_WALLET_PK, added by Bradley in the Cloudflare dashboard.
 // Nothing here ever returns, logs, or stores the key. The public 0x address is a non-secret KV config value
@@ -47,6 +48,7 @@ import { Transaction, Interface, getAddress, computeAddress, SigningKey, secp256
 import { postSignedWebhook } from "./orders.js";
 import { approvalStatus, markApprovalUsed } from "./approval-core.js";
 import { createBtcRoutes } from "./btc.js";
+import { BASE_V3, quoteBest, buildV3Swap, buildV3Approve, assertV3Allowed } from "./baseswap.js";
 import { createXrpRoutes } from "./xrp.js";
 import { createTaxRoutes } from "./tax-settings.js";
 import { planThor, compareToApproved, assertThorDeposit, thorTxStatus, thorLinks, thorRouterData, btcDestination, THOR_CHAINS, MEMPOOL_TX } from "./thorswap.js";
@@ -64,7 +66,10 @@ export const CHAINS = {
     // Uniswap V2 Router02 (https://docs.uniswap.org/contracts/v2/reference/smart-contracts/v2-deployments); WETH() = WETH9
     router: "0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D", wrapped: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
     txType: 2, explorer: "https://etherscan.io/tx/", gasUnits: { buy: 170000, approve: 55000, sell: 190000 } },
-  base: { id: 8453, label: "BASE", native: "ETH", rpcs: ["https://base-rpc.publicnode.com", "https://base.drpc.org", "https://mainnet.base.org", "https://1rpc.io/base"], readOnly: true },
+  // Base: Uniswap V3 (SwapRouter02 + QuoterV2; addresses in baseswap.js). ETH <-> cbBTC only; EVM sends on Base stay request-only.
+  base: { id: 8453, label: "BASE", native: "ETH", rpcs: ["https://base-rpc.publicnode.com", "https://base.drpc.org", "https://mainnet.base.org", "https://1rpc.io/base"],
+    v3: true, router: BASE_V3.router, quoter: BASE_V3.quoter, wrapped: BASE_V3.wrapped, txType: 2, minPrioWei: 1000000n, explorer: "https://basescan.org/tx/",
+    gasUnits: { buy: 150000, approve: 60000, sell: 150000 } },
 };
 
 // Contract addresses: official BabyDoge directory (babydoge.com/transparency) and CoinGecko detail_platforms.
@@ -78,6 +83,9 @@ export const TOKENS = {
     addrs: { eth: "0x95aD61b0a150d79219dCF64E1E6Cc01f0B64C4cE" }, networks: [["eth", "ETH (ERC-20)"]] },
   PEPE: { name: "Pepe", title: "Pepe Wallet", decimals: 18, trade: "eth", gecko: "pepe",
     addrs: { eth: "0x6982508145454Ce325dDbE47a25d4ec3d2311933" }, networks: [["eth", "ETH (ERC-20)"]] },
+  // Coinbase Wrapped BTC on Base: an ERC-20 backed 1:1 by BTC held at Coinbase. NOT native Bitcoin. Priced from BTC spot.
+  CBBTC: { name: "Coinbase Wrapped BTC", title: "Coinbase Wrapped BTC on Base", display: "cbBTC", decimals: 8, trade: "base", gecko: "coinbase-wrapped-btc", priceAs: "BTC", noSend: true,
+    addrs: { base: BASE_V3.cbbtc }, networks: [["base", "BASE"]] },
   USDAILY: { name: "$USDAILY", title: "$USDAILY", decimals: 6, trade: "solana", gecko: null,
     solana: "CvbjdTr2JncrzyQG9i6wcFmwWRQZmjkZX6Tap6Mpmoon",
     gtPool: "en1WUCiM7UMmvuqEKdBybUGyNHAt4u8DkSuJ3RYK3zC",
@@ -86,10 +94,10 @@ export const TOKENS = {
 const NATIVE_GECKO = { BNB: "binancecoin", ETH: "ethereum", SOL: "solana", BTC: "bitcoin" };
 export const TOKEN_EXPLORERS = { bsc: ["BscScan", "https://bscscan.com/token/"], eth: ["Etherscan", "https://etherscan.io/token/"], base: ["BaseScan", "https://basescan.org/token/"], solana: ["Solscan", "https://solscan.io/token/"], ton: ["Tonviewer", "https://tonviewer.com/"] };
 
-export const DEFAULT_CONFIG = { address: null, solAddress: null, maxTradeUsd: 25, maxDailyUsd: 50, slippagePct: 3, gasReserveBnb: 0.002, gasReserveEth: 0.002, costBasisUsd: {} };
+export const DEFAULT_CONFIG = { address: null, solAddress: null, maxTradeUsd: 25, maxDailyUsd: 50, slippagePct: 3, gasReserveBnb: 0.002, gasReserveEth: 0.002, gasReserveBase: 0.0005, costBasisUsd: {} };
 const HARD = { maxTradeUsd: 100, maxDailyUsd: 250, slippagePct: 15 };   // config ceilings
 const CFG_KEY = "wallet:config", LIST_KEY = "wallet:orders", POS_KEY = "wallet:positions", WATCH_KEY = "wallet:watchlist";
-const WATCH_SYMS = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "BTC", "USDAILY"];
+const WATCH_SYMS = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "BTC", "CBBTC", "USDAILY"];
 const ACTIVE = ["executing", "approving", "submitted", "swapping"];          // "swapping": THORChain deposit confirmed, BTC not out yet
 const SPENT = ["executing", "approving", "submitted", "swapping", "confirmed", "refunded"];
 
@@ -124,6 +132,8 @@ function newId() {
   return "wo_" + Date.now().toString(36) + [...a].map((x) => x.toString(16).padStart(2, "0")).join("");
 }
 const round = (n, dp) => { const f = 10 ** dp; return Math.round(n * f) / f; };
+// Native gas the wallet always keeps on each chain (BNB on BSC, ETH on Ethereum, a smaller ETH reserve on cheap Base).
+const gasReserveOf = (cfg, chain) => (chain === "bsc" ? cfg.gasReserveBnb : chain === "base" ? cfg.gasReserveBase : cfg.gasReserveEth);
 
 /* ------------------------------ key handling ------------------------------ */
 // Returns the signer address for env.HOT_WALLET_PK, or null. Never exposes the key.
@@ -526,6 +536,7 @@ async function nativeUsd(sym) {
 async function tokenUsd(sym) {
   const t = TOKENS[sym];
   if (!t) throw new Error("price_unavailable");
+  if (t.priceAs) return nativeUsd(t.priceAs);            // wrapped coin (cbBTC): the underlying coin's spot price
   if (t.trade === "solana" || (t.solana && !t.addrs)) return solTokenUsd(sym);
   const ch = CHAINS[t.trade];
   return memoize("px:" + sym, 30000, async () => {
@@ -645,7 +656,7 @@ export function applyLastGood(live, last) {
   if (!last || typeof last !== "object") return live;
   const staleAt = last.at || null;
   for (const n of live.natives || []) {
-    const lg = last.natives && last.natives[n.symbol];
+    const lg = last.natives && last.natives[n.key || n.symbol];
     if (!lg) continue;
     if (n.qty == null && lg.qty != null && Number.isFinite(Number(lg.qty))) { n.qty = lg.qty; n.stale = true; n.staleAt = staleAt; }
     if (!(n.priceUsd > 0) && lg.priceUsd > 0) { n.priceUsd = lg.priceUsd; n.priceStale = true; n.staleAt = n.staleAt || staleAt; }
@@ -687,8 +698,9 @@ export function snapshotGood(live, prev) {
     const keepQty = n.qty != null && !n.stale;
     const keepPx = n.priceUsd > 0 && !n.priceStale;
     if (!keepQty && !keepPx) continue;
-    const cur = snap.natives[n.symbol] || {};
-    snap.natives[n.symbol] = {
+    const nk = n.key || n.symbol;
+    const cur = snap.natives[nk] || {};
+    snap.natives[nk] = {
       qty: keepQty ? n.qty : cur.qty,
       priceUsd: keepPx ? n.priceUsd : cur.priceUsd,
       value: (keepQty ? n.qty : cur.qty) != null && (keepPx ? n.priceUsd : cur.priceUsd) ? round((keepQty ? n.qty : cur.qty) * (keepPx ? n.priceUsd : cur.priceUsd), 2) : (n.value != null && !n.stale ? n.value : cur.value),
@@ -738,10 +750,10 @@ export async function walletView(env) {
   const list = await loadList(env);
   const spent = spentToday(list);
   const caps = { maxTradeUsd: cfg.maxTradeUsd, maxDailyUsd: cfg.maxDailyUsd, spentTodayUsd: spent, remainingTodayUsd: round(Math.max(0, cfg.maxDailyUsd - spent), 2),
-    slippagePct: cfg.slippagePct, gasReserve: { BNB: cfg.gasReserveBnb, ETH: cfg.gasReserveEth } };
+    slippagePct: cfg.slippagePct, gasReserve: { BNB: cfg.gasReserveBnb, ETH: cfg.gasReserveEth, BASE: cfg.gasReserveBase } };
   const sec = await securityState(env);
   const solSend = await solSendSetup(env, cfg);
-  const base = { setup, solSend, caps: { ...caps, solReserve: 0.005 }, routers: { bsc: CHAINS.bsc.router, eth: CHAINS.eth.router }, allowlist: sec.allowlist, allowHoldHours: sec.allowHoldHours, protect: sec.protect, serverNow: sec.now };
+  const base = { setup, solSend, caps: { ...caps, solReserve: 0.005 }, routers: { bsc: CHAINS.bsc.router, eth: CHAINS.eth.router, base: CHAINS.base.router }, base: { dex: "uniswap_v3", router: BASE_V3.router, quoter: BASE_V3.quoter, wrapped: BASE_V3.wrapped, cbbtc: BASE_V3.cbbtc, fees: BASE_V3.fees }, allowlist: sec.allowlist, allowHoldHours: sec.allowHoldHours, protect: sec.protect, serverNow: sec.now };
   if (!cfg.address) return { ...base, address: null, solAddress: normalizeSolAddress(cfg.solAddress), totalUsd: null, natives: [], tokens: [] };
   const addr = cfg.address;
   const solAddr = normalizeSolAddress(cfg.solAddress);
@@ -777,8 +789,8 @@ export async function walletView(env) {
     }
     return { solW, solPx: await solPxP, tokQty };
   })() : null;
-  const [bnbW, ethW, bnbPx, ethPx, ...rest] = await Promise.all([
-    safe("bsc", () => nativeBalance("bsc", addr)), safe("eth", () => nativeBalance("eth", addr)),
+  const [bnbW, ethW, baseW, bnbPx, ethPx, ...rest] = await Promise.all([
+    safe("bsc", () => nativeBalance("bsc", addr)), safe("eth", () => nativeBalance("eth", addr)), safe("base", () => nativeBalance("base", addr)),
     safe("price:BNB", () => cpx("BNB", () => nativeUsd("BNB"))), safe("price:ETH", () => cpx("ETH", () => nativeUsd("ETH"))),
     ...Object.keys(TOKENS).map((s) => safe("price:" + s, () => cpx(s, () => tokenUsd(s)))),
   ]);
@@ -790,6 +802,8 @@ export async function walletView(env) {
   const natives = [
     { symbol: "BNB", name: "BNB", chain: "bsc", network: "BSC", contract: null, note: "Native coin, no contract", qty: bnbW == null ? null : toUnits(bnbW, 18), priceUsd: bnbPx },
     { symbol: "ETH", name: "Ether", chain: "eth", network: "ETH", contract: null, note: "Native coin, no contract", qty: ethW == null ? null : toUnits(ethW, 18), priceUsd: ethPx },
+    // Same coin, same 0x address, but on Base (cheap fees). Its own row so a Base balance is never mixed into the Ethereum one.
+    { symbol: "ETH", key: "ETH@base", name: "Ether on Base", chain: "base", network: "BASE", contract: null, note: "Native coin, no contract", qty: baseW == null ? null : toUnits(baseW, 18), priceUsd: ethPx },
   ].map((n) => ({ ...n, value: n.qty != null && n.priceUsd ? round(n.qty * n.priceUsd, 2) : null }));
   if (solAddr && solRes) {
     const { solW, solPx } = solRes;
@@ -979,6 +993,7 @@ function sendAsset(symbol, chain) {
   if (!ch) return null;
   if (symbol === ch.native && chain !== "base") return { native: true, decimals: 18 };
   const t = TOKENS[symbol];
+  if (t && t.noSend) return null;
   if (t && t.addrs && t.addrs[chain]) return { native: false, decimals: t.decimals, address: t.addrs[chain] };
   return null;
 }
@@ -1064,7 +1079,7 @@ export async function planSend(env, cfg, o, list) {
   try { units = BigInt(await rpc(o.chain, "eth_estimateGas", [tx])); } catch (e) { problems.push({ error: "gas_estimate_failed", message: String((e && e.message) || e).slice(0, 120) }); }
   const priceWei = gp * 12n / 10n;
   const gasWei = units ? units * priceWei : 0n;    // eth_estimateGas units x (gas price +20%), like the swaps
-  const reserve = fromAmount(o.chain === "bsc" ? cfg.gasReserveBnb : cfg.gasReserveEth, 18);
+  const reserve = fromAmount(gasReserveOf(cfg, o.chain), 18);
   if (asset.native) {
     if (nBal < amountBase + gasWei + reserve) problems.push({ error: "insufficient_native", need: toUnits(amountBase + gasWei + reserve, 18), have: toUnits(nBal, 18), symbol: ch.native, note: "amount + gas + gas reserve" });
   } else {
@@ -1083,6 +1098,7 @@ export async function planSend(env, cfg, o, list) {
 // Fresh quote plus every money check. Never sends anything. Returns {ok, plan, checks, problems:[...]}.
 export async function planTrade(env, cfg, o, list, opts = {}) {
   const t = TOKENS[o.symbol], ch = CHAINS[t.trade], addr = cfg.address;
+  if (ch.v3) return planV3Trade(env, cfg, o, list);
   const token = t.addrs[t.trade];
   const [nPx, tPx, nBal, tBal, gp] = await Promise.all([nativeUsd(ch.native), tokenUsd(o.symbol), nativeBalance(t.trade, addr), erc20Balance(t.trade, token, addr), gasPriceWei(t.trade)]);
   const problems = [];
@@ -1116,7 +1132,7 @@ export async function planTrade(env, cfg, o, list, opts = {}) {
   const units = o.side === "buy" ? ch.gasUnits.buy : ch.gasUnits.sell + (needApprove ? ch.gasUnits.approve : 0);
   const priceWei = gp * 12n / 10n;
   const gasWei = BigInt(units) * priceWei;
-  const reserve = fromAmount(t.trade === "bsc" ? cfg.gasReserveBnb : cfg.gasReserveEth, 18);
+  const reserve = fromAmount(gasReserveOf(cfg, t.trade), 18);
   if (o.side === "buy") {
     if (nBal < amountIn + gasWei + reserve) problems.push({ error: "insufficient_native", need: toUnits(amountIn + gasWei + reserve, 18), have: toUnits(nBal, 18), symbol: ch.native, note: "amount + gas + gas reserve" });
   } else {
@@ -1135,12 +1151,73 @@ export async function planTrade(env, cfg, o, list, opts = {}) {
   return { ok: problems.length === 0, plan, problems };
 }
 
+// Base (Uniswap V3): same plan shape as planTrade, but quoted through QuoterV2 across the fee tiers, with a market-price sanity check.
+async function planV3Trade(env, cfg, o, list) {
+  const t = TOKENS[o.symbol], ch = CHAINS[t.trade], addr = cfg.address;
+  const token = t.addrs[t.trade];
+  const [nPx, tPx, nBal, tBal, gp] = await Promise.all([nativeUsd(ch.native), tokenUsd(o.symbol), nativeBalance(t.trade, addr), erc20Balance(t.trade, token, addr), gasPriceWei(t.trade)]);
+  const problems = [];
+  let amountIn, usd;
+  const buy = o.side === "buy";
+  if (buy) {
+    usd = o.amountType === "dollars" ? o.amount : o.amount * tPx;
+    amountIn = fromAmount(usd / nPx, 18);
+  } else {
+    const coins = o.amountType === "coins" ? o.amount : o.amount / tPx;
+    amountIn = fromAmount(coins, t.decimals);
+    if (o.amountType === "dollars" && amountIn > tBal && amountIn - tBal <= amountIn / 100n) amountIn = tBal;
+    usd = toUnits(amountIn, t.decimals) * tPx;
+  }
+  usd = round(usd, 2);
+  if (amountIn <= 0n) problems.push({ error: "amount_too_small" });
+  if (usd > cfg.maxTradeUsd + 0.005) problems.push({ error: "exceeds_trade_cap", max: cfg.maxTradeUsd, usd });
+  const spent = spentToday(list.filter((x) => x.id !== o.id));
+  if (spent + usd > cfg.maxDailyUsd + 0.005) problems.push({ error: "exceeds_daily_cap", maxDailyUsd: cfg.maxDailyUsd, spentTodayUsd: spent, remainingTodayUsd: round(Math.max(0, cfg.maxDailyUsd - spent), 2) });
+  const tokenIn = buy ? ch.wrapped : token, tokenOut = buy ? token : ch.wrapped;
+  let expectedOut = 0n, fee = null, tiers = [];
+  try {
+    if (amountIn > 0n) { const q = await quoteBest((m, p) => rpc(t.trade, m, p), tokenIn, tokenOut, amountIn); expectedOut = q.best.out; fee = q.best.fee; tiers = q.tiers; }
+  } catch { problems.push({ error: "no_liquidity_quote" }); }
+  const slip = BigInt(Math.round(Math.min(HARD.slippagePct, Math.max(0.1, cfg.slippagePct)) * 100));
+  const minOut = expectedOut * (10000n - slip) / 10000n;
+  // cbBTC tracks BTC 1:1, so the pool must pay out close to the spot value of what goes in. A bigger gap means a thin or skewed pool.
+  const outDec = buy ? t.decimals : 18;
+  const outUsd = toUnits(expectedOut, outDec) * (buy ? tPx : nPx);
+  const impactPct = usd > 0 && expectedOut > 0n ? round((1 - outUsd / usd) * 100, 2) : null;
+  if (impactPct != null && impactPct > Math.min(HARD.slippagePct, Math.max(0.1, cfg.slippagePct))) problems.push({ error: "price_impact_high", impactPct });
+  let needApprove = false;
+  if (!buy) {
+    try { needApprove = BigInt(await call(t.trade, token, erc20Iface.encodeFunctionData("allowance", [addr, ch.router]))) < amountIn; } catch { needApprove = true; }
+  }
+  const units = buy ? ch.gasUnits.buy : ch.gasUnits.sell + (needApprove ? ch.gasUnits.approve : 0);
+  const priceWei = gp * 12n / 10n;
+  const gasWei = BigInt(units) * priceWei;
+  const reserve = fromAmount(gasReserveOf(cfg, t.trade), 18);
+  if (buy) {
+    if (nBal < amountIn + gasWei + reserve) problems.push({ error: "insufficient_native", need: toUnits(amountIn + gasWei + reserve, 18), have: toUnits(nBal, 18), symbol: ch.native, note: "amount + gas + gas reserve" });
+  } else {
+    if (tBal < amountIn) problems.push({ error: "insufficient_token", need: toUnits(amountIn, t.decimals), have: toUnits(tBal, t.decimals), symbol: o.symbol });
+    if (nBal < gasWei) problems.push({ error: "insufficient_gas", need: toUnits(gasWei, 18), have: toUnits(nBal, 18), symbol: ch.native });
+  }
+  const plan = {
+    chain: t.trade, router: ch.router, dex: "uniswap_v3", fn: "multicall", fee, path: [tokenIn, tokenOut], amountIn: amountIn.toString(), expectedOut: expectedOut.toString(), minOut: minOut.toString(), needApprove,
+    usdEstimate: usd,
+    quote: { priceUsd: tPx, nativeUsd: nPx, nativeSymbol: ch.native, amountIn: toUnits(amountIn, buy ? 18 : t.decimals), amountInSymbol: buy ? ch.native : o.symbol,
+      expectedOut: toUnits(expectedOut, outDec), minOut: toUnits(minOut, outDec), outSymbol: buy ? o.symbol : ch.native, slippagePct: Number(slip) / 100,
+      poolFeePct: fee != null ? fee / 10000 : null, priceImpactPct: impactPct, tiers: tiers.map((x) => ({ fee: x.fee, out: toUnits(x.out, outDec) })), at: new Date().toISOString() },
+    gasEstimate: { units, gasPriceGwei: round(Number(priceWei) / 1e9, 4), native: toUnits(gasWei, 18), usd: round(toUnits(gasWei, 18) * nPx, 4), symbol: ch.native, includesApprove: needApprove },
+    balances: { native: toUnits(nBal, 18), token: toUnits(tBal, t.decimals) },
+  };
+  return { ok: problems.length === 0, plan, problems };
+}
+
 /* ------------------------------ allowlist + signing ------------------------------ */
 // Throws unless the tx is one of the three allowlisted shapes for this wallet. Called on every tx before signing.
 export function assertAllowed(chainKey, tx, wallet) {
   const ch = CHAINS[chainKey];
   if (!ch || ch.readOnly) throw new Error("chain_not_tradable");
   if (Number(tx.chainId) !== ch.id) throw new Error("wrong_chain");
+  if (ch.v3) return assertV3Allowed(tx, wallet);          // Base: the three Uniswap V3 shapes in baseswap.js
   const to = lc(getAddress(tx.to));
   const tradables = Object.entries(TOKENS).filter(([, t]) => t.trade === chainKey).map(([, t]) => lc(t.addrs[chainKey]));
   const value = BigInt(tx.value || 0);
@@ -1184,7 +1261,8 @@ async function feeFields(chainKey) {
   const baseFee = BigInt(blk.baseFeePerGas || 0);
   let prio = 100000000n;                           // 0.1 gwei
   try { prio = BigInt(await rpc(chainKey, "eth_maxPriorityFeePerGas", [])); } catch { /* default */ }
-  if (prio < 50000000n) prio = 50000000n;
+  const prioFloor = ch.minPrioWei != null ? ch.minPrioWei : 50000000n;   // Base fees are ~100x cheaper, so its floor is lower
+  if (prio < prioFloor) prio = prioFloor;
   return { type: 2, maxPriorityFeePerGas: prio, maxFeePerGas: baseFee * 2n + prio };
 }
 
@@ -1277,7 +1355,7 @@ async function advance(env, cfg, o) {
     if (!approve) {
       setStatus(o, "approving", "Approving the router to spend " + o.symbol);
       await saveOrder(env, o);
-      approve = await sendTx(env, chainKey, wallet, { to: t.addrs[chainKey], data: erc20Iface.encodeFunctionData("approve", [ch.router, BigInt(plan.amountIn)]), value: 0n }, "approve", o);
+      approve = await sendTx(env, chainKey, wallet, { to: t.addrs[chainKey], data: ch.v3 ? buildV3Approve(BigInt(plan.amountIn)) : erc20Iface.encodeFunctionData("approve", [ch.router, BigInt(plan.amountIn)]), value: 0n }, "approve", o);
     }
     if (approve.status === "sent") {
       const r = await waitReceipt(env, chainKey, approve.hash, approveWait);
@@ -1288,10 +1366,15 @@ async function advance(env, cfg, o) {
   }
   if (!swap) {
     const deadline = BigInt(Math.floor(Date.now() / 1000) + 600);
-    const data = o.side === "buy"
-      ? routerIface.encodeFunctionData(plan.fn, [BigInt(plan.minOut), plan.path, wallet, deadline])
-      : routerIface.encodeFunctionData(plan.fn, [BigInt(plan.amountIn), BigInt(plan.minOut), plan.path, wallet, deadline]);
-    swap = await sendTx(env, chainKey, wallet, { to: ch.router, data, value: o.side === "buy" ? BigInt(plan.amountIn) : 0n }, "swap", o);
+    let req;
+    if (ch.v3) req = buildV3Swap({ side: o.side, fee: plan.fee, amountIn: BigInt(plan.amountIn), minOut: BigInt(plan.minOut), wallet, deadline, token: t.addrs[chainKey] });
+    else {
+      const data = o.side === "buy"
+        ? routerIface.encodeFunctionData(plan.fn, [BigInt(plan.minOut), plan.path, wallet, deadline])
+        : routerIface.encodeFunctionData(plan.fn, [BigInt(plan.amountIn), BigInt(plan.minOut), plan.path, wallet, deadline]);
+      req = { to: ch.router, data, value: o.side === "buy" ? BigInt(plan.amountIn) : 0n };
+    }
+    swap = await sendTx(env, chainKey, wallet, req, "swap", o);
     setStatus(o, "submitted", "Swap sent: " + swap.hash);
     await saveOrder(env, o);
   }
@@ -1581,7 +1664,7 @@ export function createWallet({ json, rateLimit }) {
       if (!Number.isFinite(n) || n < lo || n > hi) return { error: "invalid_" + k, min: lo, max: hi };
       cfg[k] = n; return null;
     };
-    for (const [k, lo, hi] of [["maxTradeUsd", 1, HARD.maxTradeUsd], ["maxDailyUsd", 1, HARD.maxDailyUsd], ["slippagePct", 0.1, HARD.slippagePct], ["gasReserveBnb", 0, 1], ["gasReserveEth", 0, 1]]) {
+    for (const [k, lo, hi] of [["maxTradeUsd", 1, HARD.maxTradeUsd], ["maxDailyUsd", 1, HARD.maxDailyUsd], ["slippagePct", 0.1, HARD.slippagePct], ["gasReserveBnb", 0, 1], ["gasReserveEth", 0, 1], ["gasReserveBase", 0, 1]]) {
       const e = num(k, lo, hi); if (e) return json(e, 400, cors);
     }
     if (cfg.maxTradeUsd > cfg.maxDailyUsd) return json({ error: "trade_cap_above_daily_cap" }, 400, cors);
