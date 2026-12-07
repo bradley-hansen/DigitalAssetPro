@@ -705,6 +705,7 @@ function applyBalanceData(data, updatedText, opts) {
   }
   lastRhArgs = [data, updatedText, opts];
   if (acctMode === "wallet") return;   // Wallet view is showing: keep the Robinhood numbers for when it switches back
+  hideBalanceBreakdown();
   $("balance").textContent = money(Number(data.total) || 0);
   $("available").textContent = money(lastBuyingPower || 0);
   $("balance-status").textContent = "Robinhood MCP account";
@@ -1147,9 +1148,9 @@ let walletView = null;
 let walletSeq = 0;
 let walletOrders = [];
 const WALLET_TRADABLE = ["BABYDOGE", "SHIB", "PEPE"];
-const WALLET_ORDER_ROW = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "USDAILY"];
+const WALLET_ORDER_ROW = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "BTC", "USDAILY"];
 const WALLET_CHAIN_KEY = "dap.walletChain";
-const WALLET_CHAIN_OPTS = ["evm", "bsc", "eth", "base", "solana"];
+const WALLET_CHAIN_OPTS = ["evm", "bsc", "eth", "base", "solana", "bitcoin"];
 let walletChain = "evm";
 const WALLET_LIST_TAB_KEY = "dap.walletListTab";
 const WALLET_STARS_KEY = "dap.walletWatchlist";
@@ -1187,6 +1188,7 @@ function setAcctMode(mode, { save = true } = {}) {
     if (btn) { btn.setAttribute("aria-label", "Refresh balance"); btn.title = "Refresh balance"; }
     $("balance-source").textContent = "Robinhood MCP account";
     $("avail-label").textContent = "Buying power";
+    hideBalanceBreakdown();
     const recv = $("wallet-recv"); if (recv) recv.hidden = true;
     if (lastRhArgs) applyBalanceData(...lastRhArgs);
     else loadBalance();
@@ -1196,6 +1198,7 @@ function setAcctMode(mode, { save = true } = {}) {
 function showWalletLoading() {
   $("balance-source").textContent = "Wallet account";
   $("balance").textContent = "—";
+  hideBalanceBreakdown();
   $("balance-status").textContent = "Loading wallet…";
   $("balance-status").classList.remove("err");
   $("avail-label").textContent = "Available BNB";
@@ -1298,14 +1301,16 @@ async function loadWallet() {
 }
 
 
-const CHAIN_BADGE = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana" };
-const HOME_CHAINS = { BNB: ["bsc"], ETH: ["eth"], SHIB: ["eth"], PEPE: ["eth"], BABYDOGE: ["bsc", "base"], SOL: ["solana"], USDAILY: ["solana"] };
+const CHAIN_BADGE = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana", bitcoin: "BTC", btc: "BTC" };
+const HOME_CHAINS = { BNB: ["bsc"], ETH: ["eth"], SHIB: ["eth"], PEPE: ["eth"], BABYDOGE: ["bsc", "base"], SOL: ["solana"], USDAILY: ["solana"], BTC: ["bitcoin"] };
 
 function evmChainsOf(a) {
-  if (a.native) return a.chain && a.chain !== "solana" ? [a.chain] : [];
+  if (a.native) return a.chain && a.chain !== "solana" && a.chain !== "bitcoin" && a.chain !== "btc" ? [a.chain] : [];
   return (a.networks || []).filter((n) => n.supported && n.chain !== "solana" && n.chain !== "ton").map((n) => n.chain);
 }
 function assetOnWalletChain(a, chain) {
+  if (a.symbol === "BTC" || a.chain === "bitcoin" || a.chain === "btc") return chain === "bitcoin";
+  if (chain === "bitcoin") return false;
   if (chain === "solana") {
     if (a.symbol === "SOL" || a.symbol === "USDAILY") return true;
     return (a.networks || []).some((n) => n.chain === "solana");
@@ -1316,7 +1321,7 @@ function assetOnWalletChain(a, chain) {
 }
 function assetQtyOnChain(a, chain) {
   if (chain === "evm") {
-    if (a.native) return a.chain !== "solana" ? a.qty : null;
+    if (a.native) return (a.chain !== "solana" && a.chain !== "bitcoin" && a.chain !== "btc") ? a.qty : null;
     const nets = (a.networks || []).filter((n) => n.supported && n.chain !== "solana" && n.chain !== "ton");
     if (!nets.length) return null;
     if (nets.every((n) => n.qty == null)) return null;
@@ -1327,11 +1332,12 @@ function assetQtyOnChain(a, chain) {
   return n ? n.qty : null;
 }
 function assetValueOnChain(a, chain, qty) {
+  if ((a.symbol === "BTC" || a.chain === "bitcoin" || a.chain === "btc") && a.value != null && Number.isFinite(Number(a.value))) return a.value;
   if (qty != null && a.priceUsd != null && Number.isFinite(Number(a.priceUsd))) {
     const v = Math.round(Number(qty) * Number(a.priceUsd) * 100) / 100;
     if (Number.isFinite(v)) return v;
   }
-  if (chain === "evm") return a.value;
+  if (chain === "evm") return evmChainsOf(a).length ? a.value : null;
   if (a.native && a.chain === chain) return a.value;
   const n = (a.networks || []).find((x) => x.chain === chain);
   return n && n.value != null ? n.value : null;
@@ -1353,10 +1359,38 @@ function badgeChainsFor(a) {
   return out;
 }
 
+function isExchangeHeldEntry(e) {
+  return !!(e && (/coinbase/i.test(e.heldAt || "") || /robinhood/i.test(e.heldAt || "")));
+}
+function selfCustodyBtcEntry() {
+  const list = coinEntries(btcView).filter((e) => e && e.address && !isExchangeHeldEntry(e));
+  if (!list.length) return null;
+  return list.find((e) => /self-custody/i.test((e.heldAt || e.heldAtLabel || ""))) || list[0];
+}
+function entryUsd(e, view) {
+  if (!e) return null;
+  if (e.valueUsd != null && Number.isFinite(Number(e.valueUsd))) return Math.round(Number(e.valueUsd) * 100) / 100;
+  const qty = e.balance && (e.balance.btc != null ? e.balance.btc : e.balance.xrp);
+  const px = e.priceUsd != null ? e.priceUsd : (view && view.priceUsd);
+  if (qty != null && px != null && Number.isFinite(Number(qty)) && Number(px) > 0) return Math.round(Number(qty) * Number(px) * 100) / 100;
+  if (qty === 0) return 0;
+  return null;
+}
+function selfCustodyBtcAsset() {
+  const e = selfCustodyBtcEntry();
+  if (!e) return null;
+  const qty = e.balance && e.balance.btc != null && Number.isFinite(Number(e.balance.btc)) ? Number(e.balance.btc) : (e.balance && e.balance.btc == null ? null : 0);
+  const usd = entryUsd(e, btcView);
+  const px = e.priceUsd != null ? e.priceUsd : (btcView && btcView.priceUsd);
+  return { symbol: "BTC", native: true, qty: qty == null ? 0 : qty, value: usd, costBasis: null, chain: "bitcoin", name: "Bitcoin", priceUsd: px, address: e.address, heldAt: e.heldAt || "" };
+}
+
 function walletAssets(v) {
   const out = [];
   for (const n of v.natives || []) out.push({ symbol: n.symbol, native: true, qty: n.qty, value: n.value, costBasis: null, chain: n.chain, note: n.note, name: n.name, priceUsd: n.priceUsd });
   for (const t of v.tokens || []) out.push({ symbol: t.symbol, native: false, qty: t.qty, value: t.value, costBasis: t.costBasis, name: t.name, title: t.title, networks: t.networks, tradeChain: t.tradeChain, priceUsd: t.priceUsd });
+  const btc = selfCustodyBtcAsset();
+  if (btc && !out.some((a) => a.symbol === "BTC")) out.push(btc);
   return out.sort((a, b) => WALLET_ORDER_ROW.indexOf(a.symbol) - WALLET_ORDER_ROW.indexOf(b.symbol));
 }
 
@@ -1531,6 +1565,87 @@ function renderWalletWatchlist(list, v) {
   if (!walletQuotes.at || Date.now() - walletQuotes.at > 60 * 1000) loadWalletQuotes();
 }
 
+
+function hideBalanceBreakdown() {
+  const line = $("balance-breakdown");
+  if (line) { line.hidden = true; line.textContent = ""; }
+}
+function viewOnlyPlace(kind, v) {
+  const name = kind === "btc" ? "BTC" : "XRP";
+  if (!v) return name;
+  if (v.balanceSource === "coinbase" || (v.balanceSource === "combined" && /coinbase/i.test(v.balanceLabel || v.heldAt || ""))) return name + " (Coinbase)";
+  if (v.balanceSource === "entered") return name + " (entered)";
+  const held = (v.heldAt && String(v.heldAt).trim()) || "";
+  if (/coinbase/i.test(held)) return name + " (Coinbase)";
+  if (held && v.balanceSource !== "ledger") return name + " (" + held + ")";
+  return name;
+}
+function viewOnlyCoinUsd(kind, view) {
+  if (!coinConfigured(view)) return null;
+  const entries = coinEntries(view);
+  if (kind === "btc") {
+    let usd = 0, any = false;
+    for (const e of entries) {
+      if (!e || !isExchangeHeldEntry(e) || e.includedInCoinbaseTotal) continue;
+      const part = entryUsd(e, view);
+      if (part == null) continue;
+      usd += part; any = true;
+    }
+    if (any) return Math.round(usd * 100) / 100;
+    // Single-entry card with no per-row USD: use the card total only if it is exchange-held.
+    if (entries.length && entries.every(isExchangeHeldEntry)) {
+      const card = view.valueUsd;
+      if (card != null && Number.isFinite(Number(card)) && Number(card) !== 0) return Math.round(Number(card) * 100) / 100;
+    }
+    return null;
+  }
+  // All XRP is view-only (not in the spendable wallet).
+  if (view.valueUsd != null && Number.isFinite(Number(view.valueUsd))) {
+    const n = Math.round(Number(view.valueUsd) * 100) / 100;
+    return n === 0 ? null : n;
+  }
+  const qty = view.balance && (view.balance.xrp != null ? view.balance.xrp : view.balance.btc);
+  if (qty != null && view.priceUsd > 0) {
+    const n = Math.round(Number(qty) * Number(view.priceUsd) * 100) / 100;
+    return n === 0 ? null : n;
+  }
+  return null;
+}
+function spendableWalletUsd() {
+  const evm = walletView && walletView.totalUsd != null && Number.isFinite(Number(walletView.totalUsd)) ? Math.round(Number(walletView.totalUsd) * 100) / 100 : null;
+  const btcA = selfCustodyBtcAsset();
+  const btcUsd = btcA && btcA.value != null && Number.isFinite(Number(btcA.value)) ? Math.round(Number(btcA.value) * 100) / 100 : null;
+  const parts = [evm, btcUsd].filter((n) => n != null);
+  if (!parts.length) return evm;
+  return Math.round(parts.reduce((s, n) => s + n, 0) * 100) / 100;
+}
+function paintDisplayedBalance() {
+  if (acctMode !== "wallet") return;
+  const el = $("balance");
+  const line = $("balance-breakdown");
+  if (!el) return;
+  const wallet = spendableWalletUsd();
+  const xrp = viewOnlyCoinUsd("xrp", xrpView);
+  const btc = viewOnlyCoinUsd("btc", btcView);
+  const hasAny = wallet != null || xrp != null || btc != null;
+  if (!hasAny) {
+    if (!(walletView && walletView.address)) el.textContent = "—";
+    hideBalanceBreakdown();
+    return;
+  }
+  const sum = Math.round(((wallet || 0) + (xrp || 0) + (btc || 0)) * 100) / 100;
+  el.textContent = money(sum);
+  const bits = [];
+  if (wallet != null && wallet !== 0) bits.push("Wallet " + money(wallet));
+  if (xrp != null) bits.push(viewOnlyPlace("xrp", xrpView) + " " + money(xrp));
+  if (btc != null) bits.push(viewOnlyPlace("btc", btcView) + " " + money(btc));
+  if (line) {
+    const show = xrp != null || btc != null;
+    if (!show) { line.hidden = true; line.textContent = ""; }
+    else { line.hidden = false; line.textContent = bits.join(" · "); }
+  }
+}
+
 function renderWalletBalance(v) {
   $("balance-source").textContent = "Wallet account";
   $("avail-label").textContent = "Available BNB";
@@ -1539,16 +1654,16 @@ function renderWalletBalance(v) {
   const list = $("holdings");
   list.replaceChildren();
   if (!v || !v.address) {
-    $("balance").textContent = "—";
-    status.textContent = WALLET_SETUP_MSG;
+    paintDisplayedBalance();
+    if (!(selfCustodyBtcEntry() || (xrpView && coinConfigured(xrpView)))) status.textContent = WALLET_SETUP_MSG;
     $("available").textContent = "—";
     list.hidden = true;
     setWalletListChrome(false);
     $("balance-updated").textContent = "";
-    renderWalletRecv(null);
+    renderWalletRecv(v);
     return;
   }
-  $("balance").textContent = v.totalUsd == null ? "—" : money(v.totalUsd);
+  paintDisplayedBalance();
   renderWalletRecv(v);
   status.textContent = v.setup && v.setup.ready ? "Wallet account" : "Wallet account · " + ((v.setup && v.setup.message) || "trading not set up yet");
   const bnb = (v.natives || []).find((n) => n.symbol === "BNB");
@@ -1643,7 +1758,7 @@ function renderWalletDetail() {
   const v = walletView;
   $("wd-ico").textContent = a.symbol.slice(0, 2);
   $("wd-title").textContent = a.native ? `${a.name || a.symbol} (${a.symbol})` : (a.title || a.symbol + " Wallet");
-  if (a.native) $("wd-sub").textContent = "Native coin · " + (a.chain === "bsc" ? "BSC" : a.chain === "solana" ? "Solana" : "ETH");
+  if (a.native) $("wd-sub").textContent = "Native coin · " + (a.chain === "bsc" ? "BSC" : a.chain === "solana" ? "Solana" : a.chain === "bitcoin" || a.chain === "btc" ? "Bitcoin" : "ETH");
   else if (a.tradeChain === "solana" || (a.networks || []).every((n) => n.chain === "solana")) {
     $("wd-sub").textContent = v.solAddress ? `${a.symbol} · Solana ${shortAddr(v.solAddress)}` : `${a.symbol} · Solana wallet not set up yet`;
   } else $("wd-sub").textContent = `${a.symbol} · Hot wallet ${shortAddr(v.address)}`;
@@ -1651,8 +1766,8 @@ function renderWalletDetail() {
   const g = a.native ? { text: "", cls: "na" } : formatHoldingGain({ value: a.value, costBasis: a.costBasis, qty: a.qty });
   const ge = $("wd-gain"); ge.className = g.cls; ge.textContent = a.native ? `${coinQty(a.qty, true)} ${a.symbol}` : `${coinQty(a.qty)} coins ·${g.text}`;
   // Network chips + per-network rows
-  const nets = a.native ? [{ chain: a.chain, label: a.chain === "bsc" ? "BSC (BEP-20)" : "ETH (ERC-20)", qty: a.qty, value: a.value, supported: true }] : a.networks || [];
-  const CHIP = { bsc: "BSC", eth: "ETH", base: "BASE", solana: "SOLANA" };
+  const nets = a.native ? [{ chain: a.chain, label: a.chain === "bsc" ? "BSC (BEP-20)" : a.chain === "solana" ? "Solana" : a.chain === "bitcoin" || a.chain === "btc" ? "Bitcoin" : "ETH (ERC-20)", qty: a.qty, value: a.value, supported: true }] : a.networks || [];
+  const CHIP = { bsc: "BSC", eth: "ETH", base: "BASE", solana: "SOLANA", bitcoin: "BTC", btc: "BTC" };
   const chips = $("wd-chips"); chips.replaceChildren();
   const chipNets = a.symbol === "BABYDOGE" ? ["bsc", "eth", "base", "solana"] : nets.map((n) => n.chain);
   for (const c of chipNets) {
@@ -1835,6 +1950,7 @@ function walletRoutes(a, chain) {
   const yes = { ok: true };
   const recvFor = (c) => {
     if (c === "solana") return v.solAddress ? yes : no("Solana wallet not set up yet.");
+    if (c === "bitcoin" || c === "btc") return selfCustodyBtcEntry() ? yes : no("Add a Bitcoin address in Security.");
     return v.address ? yes : no("The wallet address isn't set up yet.");
   };
   if (a.native && a.chain === "solana") { const m = no(SOL_NO_ROUTE); return { buy: m, sell: m, swap: m, send: solSendRoute(a.symbol, a.qty), receive: recvFor("solana") }; }
@@ -1845,6 +1961,7 @@ function walletRoutes(a, chain) {
     return { buy: no(m), sell: no(m), swap: no(m), send: solNet && a.tradeChain === "solana" ? solSendRoute(a.symbol, solNet.qty) : no(m), receive: recvFor(recvChain === "solana" ? "solana" : "evm") };
   }
   if (a.native) {
+    if (a.chain === "bitcoin" || a.chain === "btc") { const m = no("Bitcoin sends coming after you add your key"); return { buy: m, sell: m, swap: m, send: m, receive: recvFor("bitcoin") }; }
     if (a.chain !== "bsc" && a.chain !== "eth") { const m = no(SOL_NO_ROUTE); return { buy: m, sell: m, swap: m, send: m, receive: recvFor(a.chain) }; }
     const ci = CHAIN_INFO[a.chain];
     const partners = swapAssetList().filter((x) => !x.native && x.chain === a.chain).map((x) => x.symbol);
@@ -2804,13 +2921,43 @@ async function copyText(t) {
 function renderWalletRecv(v) {
   const box = $("wallet-recv");
   if (!box) return;
-  if (acctMode !== "wallet" || !v || !v.address) { box.hidden = true; return; }
+  const hasEvm = !!(v && v.address);
+  const hasBtc = !!selfCustodyBtcEntry();
+  if (acctMode !== "wallet" || (!hasEvm && !hasBtc && !(v && v.solAddress))) { box.hidden = true; return; }
   const sel = $("wallet-recv-net");
   if (sel && WALLET_CHAIN_OPTS.includes(walletChain) && sel.value !== walletChain) sel.value = walletChain;
   const code = $("wallet-recv-addr");
   const copy = $("wallet-recv-copy");
   const note = $("wallet-recv-note");
   const setup = $("wallet-recv-setup");
+  if (walletChain === "bitcoin") {
+    const row = selfCustodyBtcEntry();
+    const addr = row && row.address;
+    if (code) {
+      if (addr) { code.hidden = false; code.textContent = shortAddr(addr); code.title = addr; code.dataset.full = addr; }
+      else { code.hidden = true; code.textContent = ""; code.removeAttribute("title"); delete code.dataset.full; }
+    }
+    if (setup) {
+      if (addr) { setup.hidden = true; setup.textContent = ""; }
+      else {
+        setup.hidden = false;
+        setup.replaceChildren();
+        setup.append(document.createTextNode("No self-custody Bitcoin address yet. "));
+        const a = document.createElement("a");
+        a.href = "security.html#bitcoin";
+        a.textContent = "Add one in Security";
+        setup.append(a);
+      }
+    }
+    if (copy) copy.hidden = !addr;
+    const qrBtn = $("wallet-recv-qr"); if (qrBtn) qrBtn.hidden = !addr;
+    if (note) {
+      note.hidden = !addr;
+      if (addr) note.textContent = "Bitcoin only. Don't send Ethereum, BNB, Solana, or other coins to this address.";
+    }
+    box.hidden = false;
+    return;
+  }
   if (walletChain === "solana") {
     const sol = v.solAddress || null;
     if (code) {
@@ -3108,6 +3255,10 @@ async function loadBtc() {
     else { btcView = { ...btcView, errors: ["balance"], stale: true }; }
   }
   renderBtcCard();
+  if (acctMode === "wallet") {
+    if (walletView) renderWalletBalance(walletView);
+    else paintDisplayedBalance();
+  }
 }
 function xrpFmt(n) {
   const x = Number(n);
@@ -3208,6 +3359,10 @@ async function loadXrp() {
     else { xrpView = { ...xrpView, errors: ["balance"], stale: true }; }
   }
   renderXrpCard();
+  if (acctMode === "wallet") {
+    if (walletView) renderWalletBalance(walletView);
+    else paintDisplayedBalance();
+  }
 }
 function saPreferredMethod(st) {
   if (st && st.totp && st.totp.enabled) return "totp";
@@ -3574,6 +3729,7 @@ const RECV_NET = {
   base: { name: "Base", warn: "Send only Base assets here. Don't send Ethereum, BNB Smart Chain, Solana, or Bitcoin to this QR." },
   solana: { name: "Solana", warn: "Send only Solana assets here. Don't send ETH, BNB, or Bitcoin to this QR." },
   btc: { name: "Bitcoin", warn: "Send only Bitcoin (BTC) here. Don't send Ethereum, BNB, Solana, or any other coin to this QR." },
+  bitcoin: { name: "Bitcoin", warn: "Send only Bitcoin (BTC) here. Don't send Ethereum, BNB, Solana, or any other coin to this QR." },
   xrp: { name: "XRP", warn: "Send only XRP here. If this address needs a destination tag, include the memo on every send. Don't send Bitcoin, ETH, BNB, or Solana to this QR." },
   evm: { name: "BNB Smart Chain, Ethereum, and Base", warn: "This same address works on BNB Smart Chain, Ethereum, and Base. Send only those EVM assets here. Don't send Solana, TON, or Bitcoin." },
 };
@@ -3587,8 +3743,16 @@ function recvPicked(chain) {
 }
 function recvAddress(chain) {
   const v = walletView || {};
-  if (chain === "btc" || chain === "xrp") {
-    const row = recvPicked(chain);
+  if (chain === "btc" || chain === "bitcoin" || chain === "xrp") {
+    if (chain === "btc" || chain === "bitcoin") {
+      if (rv.pickId) {
+        const row = recvPicked("btc");
+        if (row && row.address) return row.address;
+      }
+      const self = selfCustodyBtcEntry();
+      if (self && self.address) return self.address;
+    }
+    const row = recvPicked(chain === "bitcoin" ? "btc" : chain);
     return (row && row.address) || "";
   }
   if (chain === "solana") return v.solAddress || "";
@@ -3730,6 +3894,11 @@ function initReceive() {
   const home = $("wallet-recv-qr");
   if (home) home.addEventListener("click", () => {
     const chain = walletChain === "evm" ? "evm" : walletChain;
+    if (chain === "bitcoin") {
+      if (!selfCustodyBtcEntry()) return;
+      openReceive({ chain: "bitcoin", nets: ["bitcoin"], title: "Receive Bitcoin" });
+      return;
+    }
     if (chain === "solana" && !(walletView && walletView.solAddress)) return;
     if (chain !== "solana" && !(walletView && walletView.address)) return;
     const nets = chain === "evm" ? ["evm"] : [chain];
@@ -3802,7 +3971,7 @@ function initWallet() {
   if (recvCopy) recvCopy.addEventListener("click", async () => {
     const el = $("wallet-recv-addr");
     const addr = (el && !el.hidden && (el.dataset.full || el.title)) || "";
-    if (!addr || (walletChain === "solana" && /^0x/i.test(addr))) return;
+    if (!addr || (walletChain === "solana" && /^0x/i.test(addr)) || (walletChain === "bitcoin" && !/^(bc1)/i.test(addr))) return;
     const ok = await copyText(addr);
     recvCopy.textContent = ok ? "Copied" : "Copy failed";
     setTimeout(() => { recvCopy.textContent = "Copy"; }, 1500);
