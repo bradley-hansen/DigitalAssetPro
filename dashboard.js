@@ -3184,40 +3184,88 @@ async function loadCash() {
   }
   renderCashCard();
 }
+// Normalize a typed 2FA code (spaces, dashes, fullwidth digits). Never log the value.
+function cashNormalizeCode(s) {
+  let t = String(s || "").trim().replace(/[\s\-]/g, "");
+  t = t.replace(/[\uFF10-\uFF19]/g, (ch) => String(ch.charCodeAt(0) - 0xFF10));
+  return t;
+}
+// Prefer the authenticator when it is on, so a typed Google Authenticator code is actually verified.
+// The previous order listed Passkey first and focused the hidden code box, so a phone keyboard could
+// appear, the typed code was ignored, and a cancelled passkey was shown as "That code didn't work."
+function cashPreferredMethod(st) {
+  if (st && st.totp && st.totp.enabled) return "totp";
+  if (st && st.sms && st.sms.enabled) return "sms";
+  if (st && st.passkey && st.passkey.enabled && passkeySupported()) return "passkey";
+  if (st) return "recovery";
+  return "";
+}
 // Code prompt for connect/disconnect (the Worker's fresh 2FA check). Resolves {method, code} / {method:"passkey"} / null.
-async function askCashCode() {
+async function askCashCode(preErr) {
   const sel = $("cc-method"); sel.replaceChildren();
   const r = await mfaApi(currentUser, "/mfa/status");
   const st = r.ok ? r.data : null;
   const add = (v, t) => { const o = document.createElement("option"); o.value = v; o.textContent = t; sel.append(o); };
-  if (st && st.passkey && st.passkey.enabled && passkeySupported()) add("passkey", "Passkey");
   if (st && st.totp && st.totp.enabled) add("totp", "Authenticator app");
   if (st && st.sms && st.sms.enabled) add("sms", "Text message to " + st.sms.phone);
+  if (st && st.passkey && st.passkey.enabled && passkeySupported()) add("passkey", "Passkey");
   if (st) add("recovery", "Recovery code");
+  const pref = cashPreferredMethod(st);
+  if (pref && [...sel.options].some((o) => o.value === pref)) sel.value = pref;
   return new Promise((resolve) => {
     const err = (m) => { $("cc-err").textContent = m || ""; $("cc-err").hidden = !m; };
-    const sync = () => { $("cc-send").hidden = sel.value !== "sms"; $("cc-code").value = ""; $("cc-code-box").hidden = sel.value === "passkey"; $("cc-ok").textContent = sel.value === "passkey" ? "Use passkey" : "Confirm"; };
+    const focusCode = () => {
+      if (sel.value === "passkey") $("cc-ok").focus({ preventScroll: true });
+      else $("cc-code").focus({ preventScroll: true });
+    };
+    const sync = () => {
+      $("cc-send").hidden = sel.value !== "sms";
+      $("cc-code").value = "";
+      $("cc-code-box").hidden = sel.value === "passkey";
+      $("cc-ok").textContent = sel.value === "passkey" ? "Use passkey" : "Confirm";
+    };
     const done = (v) => { closeSheet("cc"); $("cc-ok").onclick = $("cc-cancel").onclick = $("cc-close").onclick = $("cc-send").onclick = sel.onchange = $("cc-code").onkeydown = null; resolve(v); };
-    err(st ? "" : "Couldn't check your 2FA setup. Close this and try again.");
+    err(preErr || (st ? "" : "Couldn't check your 2FA setup. Close this and try again."));
     sel.onchange = sync; sync();
-    openSheet("cc", "cc-code");
-    $("cc-ok").onclick = () => { if (sel.value === "passkey") return done({ method: "passkey" }); const code = $("cc-code").value.trim(); if (!code) return err("Enter the code."); done({ method: sel.value, code }); };
+    openSheet("cc");
+    focusCode();
+    $("cc-ok").onclick = () => {
+      if (sel.value === "passkey") return done({ method: "passkey" });
+      const code = cashNormalizeCode($("cc-code").value);
+      if (!code) return err("Enter the code.");
+      if (sel.value === "totp" && !/^\d{6}$/.test(code)) return err("Enter the 6-digit code from your authenticator app.");
+      done({ method: sel.value, code });
+    };
     $("cc-cancel").onclick = $("cc-close").onclick = () => done(null);
     $("cc-send").onclick = async () => { err(""); const x = await mfaApi(currentUser, "/mfa/challenge/send"); if (!x.ok) err("Couldn't send the code."); else toast("Code sent to your phone."); };
     $("cc-code").onkeydown = (e) => { if (e.key === "Enter") $("cc-ok").click(); };
   });
 }
 // POST that may need a fresh 2FA check. Resolves the mfaApi result, or null if cancelled.
+// On a bad authenticator code or a failed passkey, keep the sheet open so the next TOTP can be tried
+// (the Worker rejects a replay of the same 30-second code). Same requireFresh / method=totp as Security.
 async function cashFresh(path, body) {
   let r = await mfaApi(currentUser, path, body);
   if (r.ok || !r.data || r.data.error !== "fresh_required") return r;
-  const c = await askCashCode();
-  if (!c) return null;
-  if (c.method === "passkey") {
-    try { await passkeySecondFactor(currentUser); } catch { return { ok: false, data: { error: "invalid_code" } }; }
-    return mfaApi(currentUser, path, body);
+  let hint = "";
+  for (;;) {
+    const c = await askCashCode(hint);
+    if (!c) return null;
+    if (c.method === "passkey") {
+      try { await passkeySecondFactor(currentUser); }
+      catch { hint = "Passkey didn't work. Try again, or choose Authenticator app."; continue; }
+      return mfaApi(currentUser, path, body);
+    }
+    r = await mfaApi(currentUser, path, { ...body, method: c.method, code: c.code });
+    if (r.ok) return r;
+    if (r.data && r.data.error === "invalid_code") {
+      hint = c.method === "totp"
+        ? "That authenticator code didn't work. Wait for a new code and try again."
+        : "That code didn't work. Try again.";
+      continue;
+    }
+    return r;
   }
-  return mfaApi(currentUser, path, { ...body, ...c });
 }
 function loadPlaidLink() {
   if (window.Plaid) return Promise.resolve();
