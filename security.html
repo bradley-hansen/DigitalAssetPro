@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=57" />
+  <link rel="stylesheet" href="styles.css?v=59" />
   <!-- Small QR code library (renders the authenticator-app QR locally, in the browser) -->
   <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
@@ -199,6 +199,18 @@
       </section>
 
       <!-- Re-authentication dialog (Firebase recent-login, for Google link/unlink) -->
+      <!-- Bitcoin wallet address (view only): the public address is saved in the dap-otp Worker; a fresh 2FA check is required -->
+      <section class="card sec-card" id="bitcoin">
+        <h2>Bitcoin wallet address</h2>
+        <p class="sub">The address your dashboard Bitcoin card reads. Paste your <b>public</b> native SegWit address (starts with <b>bc1q</b> or <b>bc1p</b>) from a wallet you made yourself. <b>Never paste a private key or seed phrase here.</b> This is view only: the dashboard can't send Bitcoin. Changing it needs a 2FA check.</p>
+        <p class="sub" id="btc-cur" hidden></p>
+        <div class="setup" id="btc-form">
+          <div class="field"><label for="btc-input">Bitcoin address</label><input id="btc-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="bc1q…" /></div>
+          <div id="btc-error" class="alert error" role="alert" hidden></div>
+          <div class="sec-actions"><button id="btc-save" class="btn-primary" type="button">Save Bitcoin address</button><button id="btc-remove" class="btn-danger" type="button" hidden>Remove address</button></div>
+        </div>
+      </section>
+
       <div id="reauth-dialog" class="overlay" hidden role="dialog" aria-modal="true" aria-labelledby="reauth-title"><div class="dlg">
         <div id="reauth-form">
           <h2 class="mfa-title" id="reauth-title">Confirm it's you</h2>
@@ -225,6 +237,6 @@
     </main>
   </div>
 
-  <script type="module" src="security.js?v=55"></script>
+  <script type="module" src="security.js?v=59"></script>
 </body>
 </html>

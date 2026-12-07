@@ -41,6 +41,7 @@
 import { Transaction, Interface, getAddress, computeAddress, SigningKey, secp256k1 } from "./ethers-lite.js";
 import { postSignedWebhook } from "./orders.js";
 import { approvalStatus, markApprovalUsed } from "./approval-core.js";
+import { createBtcRoutes } from "./btc.js";
 import { createTaxRoutes } from "./tax-settings.js";
 import { validateSolSendOrder, planSolSend, executeSolSend, checkSolSend, solSendSetup, solSendQuote, parseSolRecipient, findSolAllowed, solKeyCheck } from "./solsend.js";
 
@@ -1694,10 +1695,14 @@ export function createWallet({ json, rateLimit }) {
   }
 
   const taxRoutes = createTaxRoutes({ json, rateLimit });
+  const btcRoutes = createBtcRoutes({ json, rateLimit });
   async function handle(request, url, env, ctx, cors, auth) {
     const path = url.pathname;
     if (path === "/wallet/taxes/settings" || path === "/wallet/taxes/imports" || path === "/wallet/taxes/email") {
       return taxRoutes.handle(request, url, env, cors, auth);
+    }
+    if (path === "/wallet/btc" || path === "/wallet/btc/" || path === "/wallet/btc/address" || path === "/wallet/btc/activity") {
+      return btcRoutes.handle(request, url, env, cors, auth);   // view-only Bitcoin card; no key, no signing
     }
     if (path === "/wallet/watchlist" || path === "/wallet/watchlist/") return watchlist(request, url, env, cors, auth);
     if (path === "/bot/wallet/sol-diag" && request.method === "GET") {

@@ -6,7 +6,7 @@ import {
   buildTaxReport, csvFromReport, printSummaryHtml, parseCoinTrackerCsv,
   turboTaxCsvFromReport, RH_NOTE, TT_FORM_SUBTITLE, NOT_TAX_ADVICE, METHODS, DEFAULT_METHOD, canonMethod,
   formsYear,
-} from "./taxes-lib.js?v=58";
+} from "./taxes-lib.js?v=59";
 
 const $ = (id) => document.getElementById(id);
 const LS_SETTINGS = "dap.taxSettings";
@@ -15,6 +15,7 @@ const LS_IMPORTS = "dap.taxImports";
 let user = null;
 let started = false;
 let orders = [];
+let btcTxs = [];
 let imports = [];
 let method = DEFAULT_METHOD;
 let paperless = false;
@@ -67,7 +68,7 @@ watchUser(async (u) => {
   updatePaperlessHint();
   fillYearSwitcher();
   updateFormsTitle();
-  await Promise.all([loadOrders(), loadRemoteSettings(), loadRemoteImports()]);
+  await Promise.all([loadOrders(), loadBtcActivity(), loadRemoteSettings(), loadRemoteImports()]);
   render();
 });
 
@@ -200,6 +201,18 @@ async function loadOrders() {
   }
 }
 
+// Bitcoin wallet activity (view-only address, public blockchain). Nothing to load until an address is saved.
+async function loadBtcActivity() {
+  try {
+    const r = await api("/wallet/btc/activity?t=" + Date.now());
+    if (!r.ok) { show("tax-error", "Couldn't load Bitcoin wallet activity, so it isn't included yet. Reload the page to try again."); return; }
+    btcTxs = Array.isArray(r.data.txs) ? r.data.txs : [];
+    if (r.data.configured && r.data.errors && r.data.errors.includes("transactions")) show("tax-error", "Some Bitcoin wallet activity didn't load, so it may be missing. Reload the page to try again.");
+  } catch (_) {
+    show("tax-error", "Couldn't load Bitcoin wallet activity, so it isn't included yet. Reload the page to try again.");
+  }
+}
+
 async function loadRemoteSettings() {
   try {
     const r = await api("/wallet/taxes/settings");
@@ -280,8 +293,8 @@ function valueClass(text, usd) {
 
 function render() {
   const now = new Date();
-  report = buildTaxReport({ orders, imports, method, period, now });
-  formsReport = buildTaxReport({ orders, imports, method, period: "ytd", now });
+  report = buildTaxReport({ orders, btcTxs, imports, method, period, now });
+  formsReport = buildTaxReport({ orders, btcTxs, imports, method, period: "ytd", now });
   $("tax-method-line").textContent = "Cost basis method in use: " + report.methodLabel + ".";
   const g = report.gain, inc = report.income;
   $("tax-gain-total").textContent = g.totalText;

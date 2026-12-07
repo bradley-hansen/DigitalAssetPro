@@ -6,7 +6,7 @@ import {
   linkError, reauthWithPassword, reauthWithGoogle, normalizePhone,
   loadAvatar, prepareAvatarFile, putAvatar, deleteAvatar, paintAvatar, writeAvatarCache,
 } from "./account.js?v=55";
-import { mfaApi, requireSecondFactor, getStatus, mfaMessage, passkeySupported, addPasskey, passkeySecondFactor, passkeyError, deviceLabel, clearDeviceToken } from "./twofa.js?v=55";
+import { mfaApi, mfaHeaders, API, requireSecondFactor, getStatus, mfaMessage, passkeySupported, addPasskey, passkeySecondFactor, passkeyError, deviceLabel, clearDeviceToken } from "./twofa.js?v=55";
 
 const $ = (id) => document.getElementById(id);
 let user = null;
@@ -41,7 +41,7 @@ watchUser(async (u) => {
   loadAvatar(u, $("acct-avatar")).then((url) => {
     if ($("avatar-remove")) $("avatar-remove").hidden = !url;
   });
-  if (!wsStarted) { wsStarted = true; loadWalletSec(); }
+  if (!wsStarted) { wsStarted = true; loadWalletSec(); loadBtcAddr(); }
 });
 
 $("signout").addEventListener("click", async () => {
@@ -760,6 +760,55 @@ $("protect-cancel").addEventListener("click", async () => {
     protectDirty = false; wsApply(r.data); show("sec-info", "Scheduled change canceled.");
   } finally { busy = false; }
 });
+
+
+/* ------------------------- Bitcoin wallet address (view only) ------------------------- */
+// Saved in the dap-otp Worker (KV). Public address only; there is no key or seed anywhere. Changes need a fresh 2FA check (withFresh).
+const BTC_ERR = {
+  invalid_btc_address: "That isn't a valid Bitcoin address. Use a native SegWit address that starts with bc1q or bc1p (copy it again to avoid typos).",
+  btc_not_segwit: "That's an older-style address (starts with 1 or 3). Use a native SegWit address that starts with bc1q or bc1p.",
+  nothing_to_change: "That's already your saved address.",
+  mfa_not_enabled: "Turn on two-factor authentication above first. This setting needs a 2FA check.",
+  rate_limited: "Too many changes. Try again later.",
+};
+const btcMsg = (e) => BTC_ERR[e] || mfaMessage(e) || `Something went wrong (${e || "error"}).`;
+let btcSaved = null;
+function btcRender() {
+  const cur = $("btc-cur");
+  cur.hidden = !btcSaved;
+  cur.textContent = btcSaved ? "Saved address: " + btcSaved : "";
+  $("btc-remove").hidden = !btcSaved;
+  $("btc-save").textContent = btcSaved ? "Change Bitcoin address" : "Save Bitcoin address";
+}
+async function loadBtcAddr() {
+  try {
+    const r = await fetch(API + "/wallet/btc?config=1&t=" + Date.now(), { headers: mfaHeaders(user.uid, await user.getIdToken()), cache: "no-store" });
+    const d = await r.json().catch(() => ({}));
+    if (r.ok) { btcSaved = d.address || null; btcRender(); }
+  } catch { /* leave the form usable */ }
+  if (location.hash === "#bitcoin") $("bitcoin").scrollIntoView({ block: "start" });
+}
+function btcLooksRight(a) {
+  if (/^[a-km-zA-HJ-NP-Z1-9]{26,35}$/.test(a) && /^[13]/.test(a)) return { error: "btc_not_segwit" };
+  if (!/^bc1[qp][0-9a-z]{38,60}$/i.test(a)) return { error: "invalid_btc_address" };
+  return {};
+}
+async function btcSave(address) {
+  if (busy) return;
+  clear(); show("btc-error", "");
+  if (address) { const c = btcLooksRight(address); if (c.error) return show("btc-error", btcMsg(c.error)); }
+  busy = true;
+  try {
+    const r = await withFresh("/wallet/btc/address", { address: address || null });
+    if (!r) return;
+    if (!r.ok) return show("btc-error", btcMsg(r.data && r.data.error));
+    btcSaved = r.data.address || null; btcRender(); $("btc-input").value = "";
+    show("sec-info", btcSaved ? "Bitcoin address saved. Your dashboard Bitcoin card will show it." : "Bitcoin address removed.");
+  } finally { busy = false; }
+}
+$("btc-save").addEventListener("click", () => btcSave($("btc-input").value.trim()));
+$("btc-input").addEventListener("keydown", (ev) => { if (ev.key === "Enter") $("btc-save").click(); });
+$("btc-remove").addEventListener("click", () => { if (confirm("Remove the Bitcoin address from your dashboard?")) btcSave(""); });
 
 
 /* ------------------------------ profile photo ------------------------------ */

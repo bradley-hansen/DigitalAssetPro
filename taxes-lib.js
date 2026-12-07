@@ -344,6 +344,23 @@ export function eventsFromWalletOrders(orders) {
   return out;
 }
 
+// Bitcoin wallet activity (public blockchain, view-only address). Confirmed transactions only.
+// Money in = a Deposit (cost basis unknown unless you import it; nothing is invented). Money out = Spent crypto, counted at the
+// USD price when it confirmed, and it includes the network fee. Moves between the wallet's own addresses ("self") are skipped.
+export function eventsFromBtcTxs(txs) {
+  const out = [];
+  for (const t of (txs || [])) {
+    if (!t || !t.confirmed || !t.at || !t.txid) continue;
+    const amount = FINITE(t.btc);
+    if (amount == null || amount <= 0) continue;
+    const usd = t.usd != null ? roundUsd(t.usd) : null;
+    const base = { id: "btc:" + t.txid, at: t.at, source: "wallet", chain: "bitcoin", orderId: null, asset: "BTC", amount, txHash: t.txid };
+    if (t.direction === "in") out.push({ ...base, kind: "deposit", proceedsUsd: null, marketUsd: usd });
+    else if (t.direction === "out") out.push({ ...base, kind: "spent", proceedsUsd: usd });
+  }
+  return out;
+}
+
 function qtyClose(a, b) {
   if (a == null || b == null) return false;
   const x = Number(a), y = Number(b);
@@ -444,11 +461,11 @@ function bucket(complete, usd, count) {
   return { usd: roundUsd(usd), text: moneyText(usd), complete: true, count };
 }
 
-export function buildTaxReport({ orders = [], imports = [], method = DEFAULT_METHOD, period = "ytd", now } = {}) {
+export function buildTaxReport({ orders = [], imports = [], btcTxs = [], method = DEFAULT_METHOD, period = "ytd", now } = {}) {
   const when = now instanceof Date ? now : (now ? new Date(now) : new Date());
   const meth = canonMethod(method);
   const bounds = periodBounds(period, when);
-  const walletEvents = eventsFromWalletOrders(orders);
+  const walletEvents = [...eventsFromWalletOrders(orders), ...eventsFromBtcTxs(btcTxs)];
   const importedEvents = eventsFromCoinTracker(imports);
   const all = mergeEvents(walletEvents, importedEvents);
   const ledger = {};
@@ -694,6 +711,7 @@ function ttMarketValue(ev) {
   if (ev.kind === "buy") return ev.costUsd;
   if (ev.kind === "sold" || ev.kind === "converted" || ev.kind === "spent") return ev.proceedsUsd;
   if (ev.kind === "airdrop" || ev.kind === "reward" || ev.kind === "fork") return ev.incomeUsd;
+  if (ev.kind === "deposit" && ev.chain === "bitcoin") return ev.marketUsd != null ? ev.marketUsd : null;
   return null;
 }
 
@@ -719,9 +737,11 @@ function ttDescription(ev, mv) {
   const parts = [];
   if (ev.source === "imported") parts.push("Imported from CoinTracker.");
   else parts.push("DigitalAssetPro Wallet.");
+  if (ev.chain === "bitcoin" && ev.kind === "deposit") parts.push("Bitcoin received at your Wallet's Bitcoin address (from the public blockchain). Cost basis isn't known here; import it or enter it in TurboTax.");
+  if (ev.chain === "bitcoin" && ev.kind === "spent") parts.push("Bitcoin sent from your Wallet's Bitcoin address, including the network fee, valued at the USD price when it confirmed. If this was a move to your own account, it isn't a sale.");
   if (ev.kind === "transfer") parts.push("Withdrawal to your own Robinhood MCP account (••6892). Entered as Withdrawal (not Transfer) so TurboTax can link a deposit and withdrawal; the matching deposit is on Robinhood, not in this Wallet file.");
   if (ev.kind === "converted" && ev.receivedQty == null) parts.push("Received quantity was not recorded on this Wallet swap.");
-  if (mv == null && ev.kind !== "deposit" && ev.kind !== "transfer") parts.push(TT_UNKNOWN_MARKET);
+  if (mv == null && (ev.kind !== "deposit" || ev.chain === "bitcoin") && ev.kind !== "transfer") parts.push(TT_UNKNOWN_MARKET);
   return parts.join(" ");
 }
 

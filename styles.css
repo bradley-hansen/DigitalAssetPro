@@ -822,3 +822,21 @@ body.cm-lock{overflow:hidden}
 .how-c{font-size:.75rem;transition:transform .2s}
 .how-box[open] .how-c{transform:rotate(180deg)}
 .how-body{padding:0 14px 12px}
+
+/* Wallet: Bitcoin (view-only) and XRP (coming soon) cards */
+.coin-card[hidden]{display:none}
+.coin-card .muted{margin:0 0 10px}
+.coin-card .coin-amt{display:flex;align-items:baseline;flex-wrap:wrap;gap:6px 12px;margin:2px 0 6px}
+.coin-card .coin-amt b{font-size:1.7rem;font-weight:700;letter-spacing:-.01em}
+.coin-card .coin-amt span{font-size:1rem}
+.coin-card .coin-addr{margin:4px 0 10px}
+.coin-card .coin-btns{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0 6px}
+.coin-card .cb-btn:disabled{opacity:.45;cursor:not-allowed;filter:none}
+.coin-card .coin-note{margin:0 0 12px}
+.coin-card #btc-status{margin:12px 0 0}
+.coin-card .coin-sub{margin:14px 0 4px;font-size:.9rem}
+.coin-card .coin-add{display:block;text-align:center;text-decoration:none;margin-top:6px}
+.coin-card .tx-list a{color:var(--cyan)}
+#xrp-card{cursor:pointer}
+#xrp-card #xrp-soon{color:#f5c542;font-weight:600;margin:6px 0 0}
+#xrp-card:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
