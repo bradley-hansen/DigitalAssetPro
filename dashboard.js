@@ -3765,7 +3765,7 @@ async function saveSetAmount() {
 function initCoinCards() {
 
   const r = $("btc-refresh"); if (r) r.addEventListener("click", () => { r.disabled = true; loadBtc().finally(() => { r.disabled = false; }); });
-  const recv = $("btc-recv"); if (recv) recv.addEventListener("click", () => { if (btcView && btcView.address) openReceive({ sym: "BTC", chain: "btc", nets: ["btc"] }); });
+  const recv = $("btc-recv"); if (recv) recv.addEventListener("click", () => { if (btcView && btcView.address) { if (walletChain === "all") openReceive({ sym: "BTC", chain: "btc", nets: ["btc", "base"] }); else openReceive({ sym: "BTC", chain: "btc", nets: ["btc"] }); } });
   const buy = $("btc-buy"); if (buy) buy.addEventListener("click", () => { if (thorBuyRoute().ok) openThorBuy(); });
   const copy = $("btc-copy"); if (copy) copy.addEventListener("click", async () => {
     const addr = btcView && btcView.address; if (!addr) return;
@@ -4064,6 +4064,7 @@ function recvAddress(chain) {
       }
       const self = selfCustodyBtcEntry();
       if (self && self.address) return self.address;
+      return "";   // no self-custody Bitcoin address: show none rather than an exchange / view-only address
     }
     const row = recvPicked(chain === "bitcoin" ? "btc" : chain);
     return (row && row.address) || "";
@@ -4073,6 +4074,7 @@ function recvAddress(chain) {
 }
 function recvNetsForAsset(a) {
   if (!a) return [];
+  if (a.btcMerge) return ["bitcoin", "base"];          // All networks merged BTC row: Bitcoin (self-custody) + cbBTC on Base
   if (a.native && a.perChain) return Object.keys(a.perChain);
   if (a.native) return a.chain ? [a.chain] : [];
   const nets = (a.networks || []).filter((n) => n.supported !== false && RECV_NET[n.chain]).map((n) => n.chain);
@@ -4095,6 +4097,9 @@ function drawRecvQr(addr) {
     box.classList.add("err"); box.textContent = "Couldn't draw a QR code.";
   }
 }
+// BTC Receive with both networks (All networks merged BTC row / Bitcoin card under All networks): the Base option is cbBTC on Base.
+function rvBtcNetChoice() { return rv.sym === "BTC" && rv.nets.includes("base") && rv.nets.some((c) => c === "bitcoin" || c === "btc"); }
+function rvBtcBaseLabel(chain) { return rvBtcNetChoice() && chain === "base" ? "cbBTC on Base — send only Base network cbBTC/ETH" : ""; }
 function renderRecvSheet() {
   const chain = rv.chain;
   const meta = RECV_NET[chain] || { name: (chain || "").toUpperCase(), warn: "Send only assets for this network here." };
@@ -4115,7 +4120,9 @@ function renderRecvSheet() {
     memoBox.hidden = !xrpMemo;
     if ($("rv-memo")) $("rv-memo").textContent = xrpMemo || "";
   }
-  $("rv-sub").textContent = rv.sym ? `Receive ${rv.sym} on ${meta.name}` : `Receive on ${meta.name}`;
+  $("rv-sub").textContent = rv.sym ? `Receive ${rv.sym} on ${rvBtcBaseLabel(chain) || meta.name}` : `Receive on ${rvBtcBaseLabel(chain) || meta.name}`;
+  if (rvBtcBaseLabel(chain)) $("rv-warn").textContent = "cbBTC on Base — send only Base network cbBTC/ETH. Don't send real Bitcoin (BTC) to this 0x address.";
+  if (rvBtcNetChoice() && $("rv-pick-box")) $("rv-pick-box").hidden = chain === "base" || $("rv-pick").options.length < 2;   // BTC address picker only on Bitcoin
   $("rv-msg").hidden = true;
   const multi = rv.nets.length > 1;
   $("rv-net").hidden = !multi; $("rv-net-label").hidden = !multi;
@@ -4130,7 +4137,7 @@ function openReceive({ sym, chain, nets, title } = {}) {
   const sel = $("rv-net");
   sel.replaceChildren();
   for (const c of rv.nets) {
-    const o = document.createElement("option"); o.value = c; o.textContent = RECV_NET[c].name; sel.append(o);
+    const o = document.createElement("option"); o.value = c; o.textContent = rvBtcBaseLabel(c) || ((c === "bitcoin" || c === "btc") && rvBtcNetChoice() ? "Bitcoin (self-custody)" : RECV_NET[c].name); sel.append(o);
   }
   sel.value = rv.chain;
   $("rv-title").textContent = title || (sym ? "Receive " + sym : "Receive");
@@ -4193,13 +4200,14 @@ function initReceive() {
     const a = walletAsset(wd.sym);
     if (!a) return;
     const nets = recvNetsForAsset(a);
-    const chain = nets.includes(wd.chain) ? wd.chain : (a.native ? a.chain : nets[0]);
+    const chain = a.btcMerge ? nets[0] : nets.includes(wd.chain) ? wd.chain : (a.native ? a.chain : nets[0]);   // merged BTC: start on Bitcoin (self-custody), Base is one tap away
     closeWalletDetail();
     openReceive({ sym: a.symbol, chain, nets });
   });
   $("cm-recv").addEventListener("click", () => {
     if ($("cm-recv").disabled) return;
-    const a = walletAsset(cm.sym);
+    let a = walletAsset(cm.sym);
+    if (!a && cm.sym === "CBBTC" && walletChain === "all") { const m = walletAsset("BTC"); if (m && m.btcMerge) a = m; }
     if (!a) return;
     const nets = recvNetsForAsset(a);
     closeChart();
