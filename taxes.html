@@ -31,7 +31,7 @@
 
     <main class="sec-wrap tax-wrap">
       <h1>Taxes</h1>
-      <p class="sub">Wallet activity only (BNB Smart Chain, Ethereum, Base, and Solana). Robinhood MCP sales are not included.</p>
+      <p class="sub">Wallet activity only (BNB Smart Chain, Ethereum, Base, Solana, and your self-custody Bitcoin). Robinhood MCP sales are not included.</p>
       <p class="muted-s" id="tax-advice"></p>
 
       <div id="tax-error" class="alert error" role="alert" hidden></div>
@@ -113,6 +113,14 @@
       </section>
 
 
+      <section class="card sec-card" id="tax-selfbtc" hidden>
+        <div class="tax-toolbar">
+          <h2>Self-custody Bitcoin</h2>
+        </div>
+        <p class="muted-s" id="tax-selfbtc-note"></p>
+        <div id="tax-selfbtc-body"></div>
+      </section>
+
       <section class="card sec-card" id="tax-viewonly">
         <div class="tax-toolbar">
           <h2>View-only addresses (third party)</h2>
@@ -147,6 +155,6 @@
     </main>
   </div>
 
-  <script type="module" src="taxes.js?v=64"></script>
+  <script type="module" src="taxes.js?v=65"></script>
 </body>
 </html>

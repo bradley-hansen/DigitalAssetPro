@@ -4,7 +4,8 @@
 
 export const TZ = "America/New_York";
 export const RH_NOTE = "Sales in your Robinhood MCP account (••6892) are reported by Robinhood on your Robinhood tax forms, so they aren't included here.";
-export const WATCH_NOTE = "Read-only addresses (Bitcoin, XRP) aren't included. Their taxes are reported by the exchange that holds them, like Coinbase.";
+export const WATCH_NOTE = "Read-only addresses (XRP, and Bitcoin held at Coinbase, Robinhood, or another exchange) aren't included. Their taxes are reported by the exchange that holds them, like Coinbase.";
+export const SELF_CUSTODY_NOTE = "Your self-custody Bitcoin wallet counts here. Bitcoin you buy on DigitalAssetPro sets its cost basis, and a sale on the DigitalAssetPro website is a taxable sale.";
 export const VIEW_ONLY_MARK = "Reported by the third party. Not counted in your totals.";
 export const FORM_DISCLAIMER = "Not an IRS form. Robinhood MCP (••6892) sales are on your Robinhood 1099.";
 export const NOT_TAX_ADVICE = "Not tax advice.";
@@ -136,7 +137,12 @@ function atOf(o) { return o && (o.executedAt || o.at || o.updatedAt || o.created
 
 function saleQty(o) {
   const quote = (o && o.plan && o.plan.quote) || (o && o.quote) || {};
-  if (o && o.side === "sell") return FINITE(quote.amountIn != null ? quote.amountIn : (o.filledQty != null ? o.filledQty : o.amount));
+  if (o && o.side === "sell") {
+    if (quote.amountIn != null) return FINITE(quote.amountIn);
+    if (o.filledQty != null) return FINITE(o.filledQty);
+    // A dollar-sized request with no recorded coin quantity: never treat dollars as coins.
+    return o.amountType === "dollars" ? null : FINITE(o.amount);
+  }
   if (o && o.side === "send") return FINITE(o.amount != null ? o.amount : o.filledQty);
   if (o && o.qty != null) return FINITE(o.qty);
   return FINITE(quote.amountIn);
@@ -328,6 +334,23 @@ export function eventsFromWalletOrders(orders) {
       out.push({ ...base, kind: "transfer", asset: symbolOf(o), amount: saleQty(o), proceedsUsd: null, txHash: hash });
       continue;
     }
+    if (o.kind === "thorchain") {
+      // THORChain BNB/ETH -> real BTC buy. The lot is the BTC actually received (filledQty from the confirmed order, never the
+      // quote). Cost basis = USD value of the BNB/ETH paid in (usdEstimate, recorded at execution). THORChain's swap and outbound
+      // fees are already taken out of the BTC received, so they are inside this basis. BNB/ETH network gas is not recorded on the
+      // order, so it is not added (nothing is estimated). The BNB/ETH side is passed along (paidAsset/paidQty) for the TurboTax row.
+      if (o.side !== "buy" || symbolOf(o) !== "BTC") continue;
+      const outTx = (o.txs || []).find((x) => x && x.kind === "btc_out" && x.hash);
+      const depTx = (o.txs || []).find((x) => x && x.kind === "thor_deposit" && x.hash);
+      const got = FINITE(o.filledQty);
+      out.push({
+        ...base, chain: "bitcoin", kind: "buy", asset: "BTC", amount: got != null && got > 0 ? got : null, proceedsUsd: null,
+        costUsd: recordedUsd(o), receivedAsset: "BTC", receivedQty: got != null && got > 0 ? got : null,
+        paidAsset: quote.nativeSymbol || null, paidQty: FINITE(quote.amountIn), payChain: o.chain || null,
+        payTxHash: depTx ? String(depTx.hash) : null, txHash: outTx ? String(outTx.hash) : null, origin: "thorchain",
+      });
+      continue;
+    }
     if (o.side === "buy") {
       out.push({ ...base, kind: "buy", asset: symbolOf(o), amount: buyQty(o), proceedsUsd: null, costUsd: recordedUsd(o), receivedAsset: symbolOf(o), receivedQty: buyQty(o), txHash: hash });
       continue;
@@ -335,7 +358,8 @@ export function eventsFromWalletOrders(orders) {
     if (o.side === "sell") {
       const recvQty = FINITE(o.filledNative != null ? o.filledNative : quote.expectedOut);
       const recvAsset = quote.outSymbol || quote.nativeSymbol || null;
-      out.push({ ...base, kind: "converted", asset: symbolOf(o), amount: saleQty(o), proceedsUsd: recordedUsd(o), receivedAsset: recvAsset, receivedQty: recvQty, txHash: hash });
+      // A sale for dollars (a future DigitalAssetPro BTC sale) is "Sold crypto"; a swap into another coin stays "Converted crypto".
+      out.push({ ...base, kind: isFiat(recvAsset) ? "sold" : "converted", asset: symbolOf(o), amount: saleQty(o), proceedsUsd: recordedUsd(o), receivedAsset: recvAsset, receivedQty: recvQty, txHash: hash });
       continue;
     }
     if (o.side === "send") {
@@ -432,10 +456,10 @@ function consumeLots(ledger, asset, qty, method) {
   return { costUsd: roundUsd(cost), unknown: false };
 }
 
-function addLot(ledger, asset, qty, costUsd, at, unknown) {
+function addLot(ledger, asset, qty, costUsd, at, unknown, meta) {
   if (!asset || qty == null || qty <= 0) return;
   if (!ledger[asset]) ledger[asset] = [];
-  ledger[asset].push({ qty, costUsd: unknown || costUsd == null ? null : costUsd, unknown: !!(unknown || costUsd == null), at: at || "" });
+  ledger[asset].push({ qty, costUsd: unknown || costUsd == null ? null : costUsd, unknown: !!(unknown || costUsd == null), at: at || "", ...(meta ? { origin: meta.origin || null, txHash: meta.txHash || null, orderId: meta.orderId || null, chain: meta.chain || null } : {}) });
 }
 
 const DISPOSAL = new Set(["converted", "sold", "spent", "other"]);
@@ -463,6 +487,102 @@ function bucket(complete, usd, count) {
   return { usd: roundUsd(usd), text: moneyText(usd), complete: true, count };
 }
 
+
+// Self-custody Bitcoin: the wallet DigitalAssetPro helped make (saved with a Held at label containing "self-custody").
+// Its activity counts in your totals. Bitcoin held at Coinbase, Robinhood, or any other label stays view-only.
+export function isSelfCustodyLabel(heldAt) {
+  const t = String(heldAt == null ? "" : heldAt);
+  return /self-custody/i.test(t) && !/coinbase|robinhood/i.test(t);
+}
+
+function orderTxHashes(orders) {
+  const set = new Set();
+  for (const o of (orders || [])) {
+    if (!o || isRobinhood(o) || !isDone(o)) continue;
+    for (const x of (o.txs || [])) if (x && x.hash) set.add(String(x.hash).toLowerCase());
+    if (o.txHash) set.add(String(o.txHash).toLowerCase());
+  }
+  return set;
+}
+
+// Confirmed self-custody Bitcoin transactions -> events.
+//  - Money in that is the BTC from a DigitalAssetPro buy (its txid is on the order) is skipped: the order already made that lot.
+//  - Other money in is a Deposit. Its cost basis stays unknown (nothing is invented).
+//  - Money out that is a DigitalAssetPro order's transaction is skipped: the order is the sale. A future DAP-website BTC sale
+//    is an order with side "sell"; it is a taxable disposal and consumes lots by your cost-basis method.
+//  - Money out that no DigitalAssetPro order made (for example you moved coins elsewhere yourself) is a Transfer: not a sale
+//    here, no gain. Its coins leave the wallet, so lots are used up the same way, but no gain is recorded.
+//  Moves between the wallet's own addresses ("self") and pending transactions are skipped.
+export function eventsFromSelfCustodyBtc(txs, { orders } = {}) {
+  const out = [];
+  const known = orderTxHashes(orders);
+  for (const t of (txs || [])) {
+    if (!t || !t.confirmed || !t.at || !t.txid) continue;
+    if (t.heldAt != null && !isSelfCustodyLabel(t.heldAt)) continue;
+    if (known.has(String(t.txid).toLowerCase())) continue;
+    const amount = FINITE(t.btc);
+    if (amount == null || amount <= 0) continue;
+    const usd = t.usd != null ? roundUsd(t.usd) : null;
+    const base = { id: "btc:" + t.txid, at: t.at, source: "wallet", chain: "bitcoin", orderId: null, asset: "BTC", amount, txHash: t.txid, selfCustody: true };
+    if (t.direction === "in") out.push({ ...base, kind: "deposit", proceedsUsd: null, marketUsd: usd, origin: "deposit" });
+    else if (t.direction === "out") out.push({ ...base, kind: "transfer", btcOut: true, proceedsUsd: null, marketUsd: usd });
+  }
+  return out;
+}
+
+// Split the Bitcoin wallet reads into the self-custody wallet (counts in taxes) and the view-only rest (third party).
+// btc = GET /wallet/btc, act = GET /wallet/btc/activity. Self-custody never appears in the view-only card.
+export function splitBtcWallet(btc, act) {
+  const data = btc || {};
+  let rows = Array.isArray(data.addresses) ? data.addresses.filter((r) => r && r.address) : [];
+  if (!rows.length && data.address) rows = [{ address: data.address, heldAt: data.heldAt || "", balance: data.balance || null, valueUsd: data.valueUsd != null ? data.valueUsd : null }];
+  const selfRows = rows.filter((r) => isSelfCustodyLabel(r.heldAt));
+  const otherRows = rows.filter((r) => !isSelfCustodyLabel(r.heldAt));
+  const selfAddrs = new Set(selfRows.map((r) => r.address));
+  const txs = Array.isArray(act && act.txs) ? act.txs : [];
+  const isSelfTx = (t) => !!t && (isSelfCustodyLabel(t.heldAt) || (t.address && selfAddrs.has(t.address)));
+  const selfTxs = txs.filter(isSelfTx);
+  const viewTxs = txs.filter((t) => !isSelfTx(t));
+  const sumQty = (list) => {
+    let total = 0, have = false;
+    for (const r of list) {
+      if (r.includedInCoinbaseTotal) continue;
+      const q = r.balance && r.balance.btc != null ? Number(r.balance.btc) : null;
+      if (q != null && Number.isFinite(q)) { total += q; have = true; }
+    }
+    return have ? total : null;
+  };
+  const sumUsd = (list) => {
+    let total = 0, have = false;
+    for (const r of list) {
+      if (r.includedInCoinbaseTotal) continue;
+      if (r.valueUsd != null && Number.isFinite(Number(r.valueUsd))) { total += Number(r.valueUsd); have = true; }
+    }
+    return have ? roundUsd(total) : null;
+  };
+  let selfCustody = null;
+  if (selfRows.length) {
+    const q = sumQty(selfRows);
+    selfCustody = {
+      chain: "bitcoin", symbol: "BTC", address: selfRows[0].address, heldAt: selfRows[0].heldAt || "",
+      addresses: selfRows, balanceBtc: q, valueUsd: sumUsd(selfRows), priceUsd: data.priceUsd != null ? data.priceUsd : null,
+      asOf: data.asOf || null, txs: selfTxs,
+    };
+  }
+  let view = null;
+  if (!selfRows.length) {
+    if (data.configured && data.address) {
+      view = { chain: "bitcoin", symbol: "BTC", address: data.address, heldAt: (act && act.heldAt) || data.heldAt || "", balance: data.balance || null, valueUsd: data.valueUsd != null ? data.valueUsd : null, priceUsd: data.priceUsd != null ? data.priceUsd : null, asOf: data.asOf || null, txs: viewTxs };
+    }
+  } else if (otherRows.length) {
+    const q = sumQty(otherRows);
+    view = {
+      chain: "bitcoin", symbol: "BTC", address: otherRows[0].address, heldAt: otherRows[0].heldAt || "",
+      balance: q != null ? { btc: q } : null, valueUsd: sumUsd(otherRows), priceUsd: data.priceUsd != null ? data.priceUsd : null, asOf: data.asOf || null, txs: viewTxs,
+    };
+  }
+  return { selfCustody, view };
+}
 
 export function heldAtLabel(s) { return (s && String(s).trim()) ? String(s).trim() : "Not set"; }
 
@@ -564,7 +684,8 @@ export function buildTaxReport({ orders = [], imports = [], btcTxs = [], method 
   const meth = canonMethod(method);
   const bounds = periodBounds(period, when);
   // View-only / watch-only chains (Bitcoin, XRP, and any future ones) are never merged in.
-  const walletEvents = eventsFromWalletOrders(orders);
+  // Self-custody Bitcoin (btcTxs, only entries labeled self-custody) counts; Coinbase/Robinhood-held BTC and XRP never do.
+  const walletEvents = [...eventsFromWalletOrders(orders), ...eventsFromSelfCustodyBtc(btcTxs, { orders })];
   const importedEvents = eventsFromCoinTracker(imports);
   const all = mergeEvents(walletEvents, importedEvents);
   const ledger = {};
@@ -582,9 +703,9 @@ export function buildTaxReport({ orders = [], imports = [], btcTxs = [], method 
     let incomeUsd = ev.incomeUsd != null ? ev.incomeUsd : null;
 
     if (ev.kind === "buy") {
-      addLot(ledger, ev.asset, ev.amount, ev.costUsd, ev.at, ev.costUsd == null);
+      addLot(ledger, ev.asset, ev.amount, ev.costUsd, ev.at, ev.costUsd == null, { origin: ev.origin || "buy", txHash: ev.txHash, orderId: ev.orderId, chain: ev.chain });
     } else if (ev.kind === "deposit") {
-      addLot(ledger, ev.asset, ev.amount, null, ev.at, true);
+      addLot(ledger, ev.asset, ev.amount, null, ev.at, true, { origin: ev.origin || "deposit", txHash: ev.txHash, orderId: ev.orderId, chain: ev.chain });
     } else if (INCOME.has(ev.kind)) {
       // Income lots take a basis of the recorded FMV when we have it; otherwise unknown.
       addLot(ledger, ev.asset, ev.amount, incomeUsd, ev.at, incomeUsd == null);
@@ -595,6 +716,8 @@ export function buildTaxReport({ orders = [], imports = [], btcTxs = [], method 
       gainUsd = (proceeds != null && costBasisUsd != null) ? roundUsd(proceeds - costBasisUsd) : null;
     } else if (ev.kind === "transfer" || ev.kind === "derivatives") {
       // Non-taxable movement, or unsupported: do not invent a gain.
+      // Bitcoin leaving the self-custody wallet without a DigitalAssetPro sale: the coins are gone, so lots are used up, but no gain.
+      if (ev.kind === "transfer" && ev.btcOut) consumeLots(ledger, ev.asset, ev.amount, meth);
     }
 
     if (inPeriod(ev.at, bounds)) {
@@ -603,6 +726,14 @@ export function buildTaxReport({ orders = [], imports = [], btcTxs = [], method 
   }
 
   reviewed.sort((a, b) => String(b.at || "") < String(a.at || "") ? -1 : 1);
+
+  const lots = [];
+  for (const asset of Object.keys(ledger).sort()) {
+    for (const l of ledger[asset]) {
+      if (!(l.qty > 1e-12)) continue;
+      lots.push({ asset, qty: l.qty, costUsd: l.unknown ? null : roundUsd(l.costUsd), unknown: !!l.unknown, at: l.at || "", origin: l.origin || null, txHash: l.txHash || null, orderId: l.orderId || null, chain: l.chain || null });
+    }
+  }
 
   function agg(kinds, field) {
     const rows = reviewed.filter((r) => kinds.includes(r.kind) && !r.skipped && r.kind !== "derivatives");
@@ -638,6 +769,7 @@ export function buildTaxReport({ orders = [], imports = [], btcTxs = [], method 
     method: meth,
     methodLabel: methodLabel(meth),
     rows: reviewed,
+    lots,
     gain: {
       totalUsd: gainCount === 0 ? 0 : gainUsd,
       totalText: gainCount === 0 ? moneyText(0) : (gainComplete ? moneyText(gainUsd) : "unknown"),
@@ -792,7 +924,7 @@ export function ttAmount(n) {
 
 function ttType(ev) {
   switch (ev && ev.kind) {
-    case "buy": return "Buy";
+    case "buy": return ev.paidAsset ? "Convert" : "Buy";
     case "sold": return "Sale";
     case "converted": return "Convert";
     case "spent": return "Withdrawal";
@@ -816,6 +948,10 @@ function ttMarketValue(ev) {
 }
 
 function ttLegs(ev) {
+  if (ev.kind === "buy" && ev.paidAsset) {
+    // Paid with BNB/ETH (THORChain): record what was really sent so TurboTax sees the BNB/ETH leave and the BTC arrive.
+    return { sentAsset: ev.paidAsset, sentAmount: ev.paidQty, recvAsset: ev.asset || "", recvAmount: ev.amount != null ? ev.amount : ev.receivedQty };
+  }
   if (ev.kind === "buy") {
     return { sentAsset: ev.costUsd != null ? "USD" : "", sentAmount: ev.costUsd, recvAsset: ev.asset || ev.receivedAsset || "", recvAmount: ev.amount != null ? ev.amount : ev.receivedQty };
   }
@@ -839,7 +975,10 @@ function ttDescription(ev, mv) {
   else if (ev.source === "imported") parts.push("Imported from CoinTracker.");
   else parts.push("DigitalAssetPro Wallet.");
   if (ev.source === "view_only") parts.push("View-only, held at " + heldAtLabel(ev.heldAt) + ".");
-  if (ev.kind === "transfer") parts.push("Withdrawal to your own Robinhood MCP account (••6892). Entered as Withdrawal (not Transfer) so TurboTax can link a deposit and withdrawal; the matching deposit is on Robinhood, not in this Wallet file.");
+  if (ev.kind === "buy" && ev.paidAsset) parts.push("Bought BTC with " + ev.paidAsset + " through THORChain; the BTC was paid to your self-custody Bitcoin wallet. THORChain's swap fees are already out of the BTC received. " + ev.paidAsset + " network gas isn't recorded on the order, so it isn't included." + (ev.payTxHash ? " " + ev.paidAsset + " payment tx " + ev.payTxHash + "." : ""));
+  if (ev.kind === "deposit" && ev.selfCustody) parts.push("Bitcoin received in your self-custody wallet; cost basis not recorded.");
+  if (ev.kind === "transfer" && ev.btcOut) parts.push("Bitcoin sent out of your self-custody wallet (includes the network fee). Not a DigitalAssetPro sale, so no gain is calculated here.");
+  else if (ev.kind === "transfer") parts.push("Withdrawal to your own Robinhood MCP account (••6892). Entered as Withdrawal (not Transfer) so TurboTax can link a deposit and withdrawal; the matching deposit is on Robinhood, not in this Wallet file.");
   if (ev.kind === "converted" && ev.receivedQty == null) parts.push("Received quantity was not recorded on this Wallet swap.");
   if (mv == null && (ev.kind !== "deposit" || ev.chain === "bitcoin") && ev.kind !== "transfer") parts.push(TT_UNKNOWN_MARKET);
   return parts.join(" ");

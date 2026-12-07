@@ -4,10 +4,10 @@ import { watchUser, signOutUser } from "./auth.js?v=56";
 import { requireSecondFactor, mfaHeaders, mfaMessage, API } from "./twofa.js?v=56";
 import {
   buildTaxReport, csvFromReport, printSummaryHtml, parseCoinTrackerCsv,
-  turboTaxCsvFromReport, turboTaxCsvFromViewOnly, viewOnlyCard, moneyText,
-  RH_NOTE, WATCH_NOTE, VIEW_ONLY_MARK, TT_FORM_SUBTITLE, NOT_TAX_ADVICE, METHODS, DEFAULT_METHOD, canonMethod,
+  turboTaxCsvFromReport, turboTaxCsvFromViewOnly, viewOnlyCard, moneyText, splitBtcWallet, etDateLabel,
+  RH_NOTE, WATCH_NOTE, SELF_CUSTODY_NOTE, VIEW_ONLY_MARK, TT_FORM_SUBTITLE, NOT_TAX_ADVICE, METHODS, DEFAULT_METHOD, canonMethod,
   formsYear,
-} from "./taxes-lib.js?v=61";
+} from "./taxes-lib.js?v=62";
 
 const $ = (id) => document.getElementById(id);
 const LS_SETTINGS = "dap.taxSettings";
@@ -19,6 +19,7 @@ let orders = [];
 let imports = [];
 let viewWallets = [];
 let viewCards = [];
+let selfBtc = null;
 let method = DEFAULT_METHOD;
 let paperless = false;
 let period = "ytd";
@@ -212,6 +213,7 @@ async function copyText(t) {
 }
 async function loadViewOnly() {
   viewWallets = [];
+  selfBtc = null;
   const loadOne = async (chain, path, actPath, symbol, qtyKey) => {
     try {
       const [v, act] = await Promise.all([api(path + "?t=" + Date.now()), api(actPath + "?t=" + Date.now())]);
@@ -232,10 +234,25 @@ async function loadViewOnly() {
       show("tax-error", "Couldn't load the " + symbol + " view-only address. Reload the page to try again.");
     }
   };
+  const loadBtc = async () => {
+    try {
+      const [v, act] = await Promise.all([api("/wallet/btc?t=" + Date.now()), api("/wallet/btc/activity?t=" + Date.now())]);
+      if (!v.ok) { show("tax-error", "Couldn't load the BTC view-only address. Reload the page to try again."); return; }
+      if (!(v.data && v.data.configured && v.data.address)) return;
+      if (act.ok && act.data && act.data.errors && act.data.errors.includes("transactions")) show("tax-error", "Some BTC activity didn't load, so that list may be incomplete. Reload the page to try again.");
+      // Self-custody Bitcoin counts in your totals; everything else stays view-only (third party).
+      const split = splitBtcWallet(v.data, act.ok ? act.data : null);
+      selfBtc = split.selfCustody;
+      if (split.view) viewWallets.push({ ...split.view, qtyKey: "btc" });
+    } catch (_) {
+      show("tax-error", "Couldn't load the BTC view-only address. Reload the page to try again.");
+    }
+  };
   await Promise.all([
-    loadOne("bitcoin", "/wallet/btc", "/wallet/btc/activity", "BTC", "btc"),
+    loadBtc(),
     loadOne("xrp", "/wallet/xrp", "/wallet/xrp/activity", "XRP", "xrp"),
   ]);
+  viewWallets.sort((a, b) => (a.chain === "bitcoin" ? 0 : 1) - (b.chain === "bitcoin" ? 0 : 1));
 }
 
 async function loadRemoteSettings() {
@@ -318,8 +335,9 @@ function valueClass(text, usd) {
 
 function render() {
   const now = new Date();
-  report = buildTaxReport({ orders, imports, method, period, now });
-  formsReport = buildTaxReport({ orders, imports, method, period: "ytd", now });
+  const btcTxs = selfBtc ? selfBtc.txs : [];
+  report = buildTaxReport({ orders, imports, btcTxs, method, period, now });
+  formsReport = buildTaxReport({ orders, imports, btcTxs, method, period: "ytd", now });
   $("tax-method-line").textContent = "Cost basis method in use: " + report.methodLabel + ".";
   const g = report.gain, inc = report.income;
   $("tax-gain-total").textContent = g.totalText;
@@ -365,7 +383,63 @@ function render() {
   const nImp = imports.length;
   $("tax-import-clear").hidden = nImp === 0;
   $("tax-import-status").textContent = nImp ? (nImp + " CoinTracker transaction(s) are included and labeled as imported.") : "You can import a CoinTracker CSV (Date, Received Quantity, Received Currency, Sent Quantity, Sent Currency, Fee Amount, Fee Currency, Tag). It's parsed here and kept for review.";
+  renderSelfCustody();
   renderViewOnly(now);
+}
+
+const LOT_ORIGIN = { thorchain: "Bought on DigitalAssetPro (THORChain)", deposit: "Received (cost basis unknown)", buy: "Bought on DigitalAssetPro" };
+
+function renderSelfCustody() {
+  const sec = $("tax-selfbtc"), body = $("tax-selfbtc-body");
+  if (!sec || !body) return;
+  if (!selfBtc) { sec.hidden = true; body.replaceChildren(); return; }
+  sec.hidden = false;
+  if ($("tax-selfbtc-note")) $("tax-selfbtc-note").textContent = SELF_CUSTODY_NOTE;
+  body.replaceChildren();
+  const box = document.createElement("div");
+  box.className = "tax-vo-card";
+  const head = document.createElement("div");
+  head.className = "tax-vo-head";
+  const h = document.createElement("h3"); h.textContent = "Bitcoin";
+  const badge = document.createElement("span"); badge.className = "tax-vo-chain"; badge.textContent = "Counts in your totals";
+  const addr = document.createElement("div"); addr.className = "tax-vo-addr";
+  const code = document.createElement("code"); code.textContent = shortAddr(selfBtc.address); code.title = selfBtc.address;
+  const copy = document.createElement("button"); copy.type = "button"; copy.textContent = "Copy";
+  copy.addEventListener("click", async () => {
+    const ok = await copyText(selfBtc.address);
+    copy.textContent = ok ? "Copied" : "Copy failed";
+    setTimeout(() => { copy.textContent = "Copy"; }, 1500);
+  });
+  addr.append(code, copy);
+  head.append(h, badge, addr);
+  const held = document.createElement("p"); held.className = "tax-vo-meta"; held.textContent = "Held at: " + (selfBtc.heldAt || "Not set");
+  const bal = document.createElement("p"); bal.className = "tax-vo-meta";
+  bal.textContent = selfBtc.balanceBtc != null ? "Balance: " + String(selfBtc.balanceBtc) + " BTC" + (selfBtc.valueUsd != null ? " (" + moneyText(selfBtc.valueUsd) + ")" : "") : "Balance: —";
+  box.append(head, held, bal);
+  const lots = ((report && report.lots) || []).filter((l) => l.asset === "BTC");
+  const lotsTitle = document.createElement("p"); lotsTitle.className = "tax-vo-mark"; lotsTitle.textContent = "Open Bitcoin lots (your cost-basis method uses these when you sell on DigitalAssetPro)";
+  box.appendChild(lotsTitle);
+  if (!lots.length) {
+    const p = document.createElement("p"); p.className = "sub"; p.textContent = "No Bitcoin lots yet. Bitcoin you buy on DigitalAssetPro will appear here with its cost basis.";
+    box.appendChild(p);
+  } else {
+    const wrap = document.createElement("div"); wrap.className = "tax-scroll";
+    const table = document.createElement("table"); table.className = "tax-table";
+    table.innerHTML = "<thead><tr><th>Acquired (ET)</th><th>Where from</th><th>Amount</th><th>Cost basis</th></tr></thead>";
+    const tb = document.createElement("tbody");
+    for (const l of lots) {
+      const tr = document.createElement("tr");
+      const cost = l.unknown ? "unknown" : moneyText(l.costUsd);
+      [l.at ? etDateLabel(l.at) : "unknown", LOT_ORIGIN[l.origin] || "DigitalAssetPro Wallet", String(l.qty) + " BTC", cost].forEach((text, i) => {
+        const td = document.createElement("td"); td.textContent = text;
+        if (i === 3 && text === "unknown") td.className = "na";
+        tr.appendChild(td);
+      });
+      tb.appendChild(tr);
+    }
+    table.appendChild(tb); wrap.appendChild(table); box.appendChild(wrap);
+  }
+  body.appendChild(box);
 }
 
 function balText(card) {
