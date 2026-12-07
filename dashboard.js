@@ -1153,8 +1153,8 @@ const WALLET_ORDER_ROW = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "BTC"
 const SYM_LABEL = { CBBTC: "cbBTC" };
 const symLabel = (s) => SYM_LABEL[s] || s;
 const WALLET_CHAIN_KEY = "dap.walletChain";
-const WALLET_CHAIN_OPTS = ["evm", "bsc", "eth", "base", "solana", "bitcoin"];
-let walletChain = "evm";
+const WALLET_CHAIN_OPTS = ["all", "evm", "bsc", "eth", "base", "solana", "bitcoin"];
+let walletChain = "all";     // default: All networks (was All EVM, which is still in the list)
 const WALLET_LIST_TAB_KEY = "dap.walletListTab";
 const WALLET_STARS_KEY = "dap.walletWatchlist";
 let walletListTab = "holdings";
@@ -1315,8 +1315,9 @@ function evmChainsOf(a) {
   return (a.networks || []).filter((n) => n.supported && n.chain !== "solana" && n.chain !== "ton").map((n) => n.chain);
 }
 function assetOnWalletChain(a, chain) {
-  if (a.symbol === "BTC" || a.chain === "bitcoin" || a.chain === "btc") return chain === "bitcoin";
+  if (a.symbol === "BTC" || a.chain === "bitcoin" || a.chain === "btc") return chain === "bitcoin" || chain === "all";
   if (chain === "bitcoin") return false;
+  if (chain === "all") return true;                              // every spendable chain: EVM, Base, Solana (+ self-custody BTC above)
   if (chain === "solana") {
     if (a.symbol === "SOL" || a.symbol === "USDAILY") return true;
     return (a.networks || []).some((n) => n.chain === "solana");
@@ -1327,9 +1328,10 @@ function assetOnWalletChain(a, chain) {
   return (a.networks || []).some((n) => n.chain === chain && n.supported);
 }
 function assetQtyOnChain(a, chain) {
-  if (chain === "evm") {
-    if (a.native) return (a.chain !== "solana" && a.chain !== "bitcoin" && a.chain !== "btc") ? a.qty : null;
-    const nets = (a.networks || []).filter((n) => n.supported && n.chain !== "solana" && n.chain !== "ton");
+  if (chain === "evm" || chain === "all") {
+    if (chain === "evm" && a.native) return (a.chain !== "solana" && a.chain !== "bitcoin" && a.chain !== "btc") ? a.qty : null;
+    if (chain === "all" && a.native) return a.qty;
+    const nets = (a.networks || []).filter((n) => n.supported && (chain === "all" || n.chain !== "solana") && n.chain !== "ton");
     if (!nets.length) return null;
     if (nets.every((n) => n.qty == null)) return null;
     return nets.reduce((s, n) => s + (Number(n.qty) || 0), 0);
@@ -1346,6 +1348,7 @@ function assetValueOnChain(a, chain, qty) {
     if (Number.isFinite(v)) return v;
   }
   if (chain === "evm") return evmChainsOf(a).length ? a.value : null;
+  if (chain === "all") return a.value;
   if (a.native && a.perChain) return a.perChain[chain] ? a.perChain[chain].value : null;
   if (a.native && a.chain === chain) return a.value;
   const n = (a.networks || []).find((x) => x.chain === chain);
@@ -3193,6 +3196,15 @@ function renderWalletRecv(v) {
   const copy = $("wallet-recv-copy");
   const note = $("wallet-recv-note");
   const setup = $("wallet-recv-setup");
+  if (walletChain === "all") {          // All networks: no single address is valid for every chain
+    if (code) { code.hidden = true; code.textContent = ""; code.removeAttribute("title"); delete code.dataset.full; }
+    if (setup) { setup.hidden = true; setup.textContent = ""; }
+    if (copy) copy.hidden = true;
+    const qrAll = $("wallet-recv-qr"); if (qrAll) { qrAll.hidden = false; qrAll.disabled = false; }
+    if (note) { note.hidden = false; note.textContent = "Pick a network above to see its receive address, or tap Receive to choose one."; }
+    box.hidden = false;
+    return;
+  }
   if (walletChain === "bitcoin") {
     const row = selfCustodyBtcEntry();
     const addr = row && row.address;
@@ -4162,6 +4174,12 @@ function initReceive() {
   });
   const home = $("wallet-recv-qr");
   if (home) home.addEventListener("click", () => {
+    if (walletChain === "all") {
+      const nets = ["bsc", "eth", "base", "solana", "bitcoin"].filter((c) => c === "bitcoin" ? !!selfCustodyBtcEntry() : c === "solana" ? !!(walletView && walletView.solAddress) : !!(walletView && walletView.address));
+      if (walletView && walletView.address) nets.unshift("evm");
+      openReceive({ chain: nets[0], nets, title: "Receive: pick a network" });
+      return;
+    }
     const chain = walletChain === "evm" ? "evm" : walletChain;
     if (chain === "bitcoin") {
       if (!selfCustodyBtcEntry()) return;
@@ -4240,6 +4258,7 @@ function initWallet() {
   if (recvCopy) recvCopy.addEventListener("click", async () => {
     const el = $("wallet-recv-addr");
     const addr = (el && !el.hidden && (el.dataset.full || el.title)) || "";
+    if (walletChain === "all") return;
     if (!addr || (walletChain === "solana" && /^0x/i.test(addr)) || (walletChain === "bitcoin" && !/^(bc1)/i.test(addr))) return;
     const ok = await copyText(addr);
     recvCopy.textContent = ok ? "Copied" : "Copy failed";
