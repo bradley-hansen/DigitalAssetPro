@@ -369,6 +369,12 @@ function render() {
 }
 
 function balText(card) {
+  if (card && card.balance && ((card.symbol === "XRP" ? card.balance.xrp : card.balance.btc) != null)) {
+    const qty = card.symbol === "XRP" ? card.balance.xrp : card.balance.btc;
+    const usd = card.valueUsd != null ? " (" + moneyText(card.valueUsd) + ")" : "";
+    const lab = card.balanceLabel ? " · " + card.balanceLabel : "";
+    return "Balance: " + String(qty) + " " + card.symbol + usd + lab;
+  }
   if (card && (card.memo || card.balanceHeldElsewhere)) {
     const place = (card.heldAt && String(card.heldAt).trim()) || "Coinbase";
     return card.balanceNote || ("Balance held at " + place + "; view it there");

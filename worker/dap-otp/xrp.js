@@ -4,6 +4,8 @@
 // Changing the address or the "Held at" label needs a fresh 2FA check (auth.fresh), like the Bitcoin address.
 // This module is never connected to any XRP account until the owner pastes an address. No default address.
 
+import { readBtcXrpBalances, normalizeManualAmount, usesCoinbaseBalance } from "./coinbase.js";
+
 const CFG_KEY = "wallet:xrp-config";
 const LAST_KEY = "wallet:xrp-last";
 const UA = "DigitalAssetPro/1.0 (+https://digitalassetpro.io)";
@@ -14,6 +16,7 @@ const DROPS = 1e6;
 const VIEW_TXS = 10;
 const MAX_ACTIVITY_TXS = 300;
 const ALPHA = "rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz";
+
 
 export function cleanHeldAt(raw) {
   if (raw == null) return null; // "not provided"
@@ -247,25 +250,84 @@ async function loadConfig(env) {
     const heldAt = address ? (cleanHeldAt(c.heldAt) || "") : "";
     const m = normalizeXrpMemo(c.memo);
     const memoVal = address && !m.error ? m.memo : "";
-    return { address, heldAt, memo: memoVal, updatedAt: c.updatedAt || null };
-  } catch { return { address: null, heldAt: "", memo: "", updatedAt: null }; }
+    const entered = address ? (normalizeManualAmount(c.enteredAmount).amount || null) : null;
+    return { address, heldAt, memo: memoVal, enteredAmount: entered, updatedAt: c.updatedAt || null };
+  } catch { return { address: null, heldAt: "", memo: "", enteredAmount: null, updatedAt: null }; }
 }
 
 const memo = new Map();
+
+async function applyXrpExternalBalance(env, cfg, base) {
+  const want = usesCoinbaseBalance(cfg);
+  const entered = cfg.enteredAmount || null;
+  const out = {
+    ...base,
+    enteredAmount: entered,
+    canSetAmount: false,
+    balanceSource: base.balanceSource || null,
+    balanceLabel: base.balanceLabel || null,
+    coinbase: null,
+  };
+  async function withPrice(qty) {
+    let price = out.priceUsd;
+    if (!(price > 0)) {
+      try { price = await xrpPrice(); } catch { price = null; }
+    }
+    out.priceUsd = price > 0 ? price : (out.priceUsd || null);
+    if (qty != null && out.priceUsd > 0) out.valueUsd = Math.round(qty * out.priceUsd * 100) / 100;
+  }
+  if (!want) {
+    if (out.balance && out.balance.xrp != null && out.valueUsd == null) await withPrice(out.balance.xrp);
+    return out;
+  }
+  let pack = { ok: false, error: "coinbase_not_configured", xrp: null };
+  try { pack = await readBtcXrpBalances(env); } catch { pack = { ok: false, error: "coinbase_unreachable", xrp: null }; }
+  out.coinbase = { ok: !!pack.ok, error: pack.ok ? ((pack.xrp && Number.isFinite(pack.xrp.amount)) ? null : "no_account") : (pack.error || "coinbase_error") };
+  const cbAmt = pack.ok && pack.xrp && Number.isFinite(pack.xrp.amount) ? pack.xrp.amount : null;
+  if (cbAmt != null) {
+    out.balance = { xrp: cbAmt };
+    out.balanceSource = "coinbase";
+    out.balanceLabel = "from Coinbase";
+    out.canSetAmount = false;
+    await withPrice(cbAmt);
+    return out;
+  }
+  // Memo/shared addresses never fall back to the XRPL ledger. Unique addresses can.
+  if (!cfg.memo && out.balance && out.balance.xrp != null) {
+    out.balanceSource = out.balanceSource || "ledger";
+    return out;
+  }
+  if (entered != null) {
+    out.balance = { xrp: entered };
+    out.balanceSource = "entered";
+    out.balanceLabel = "Entered by you";
+    out.canSetAmount = true;
+    await withPrice(entered);
+    return out;
+  }
+  if (cfg.memo) {
+    out.balance = null;
+    out.valueUsd = null;
+  }
+  out.canSetAmount = true;
+  return out;
+}
+
 async function readView(env, cfg) {
   const address = cfg.address;
   const extras = { ...publicCfg(cfg) };
   if (cfg.memo) {
-    return {
+    const base = {
       ...extras, chain: "xrp", symbol: "XRP",
       addressUrl: ADDR_URL + encodeURIComponent(address),
       asOf: new Date().toISOString(),
       balance: null, priceUsd: null, valueUsd: null, txs: [], errors: [], stale: false,
       balanceHeldElsewhere: true, balanceNote: balanceNoteFor(cfg),
     };
+    return applyXrpExternalBalance(env, cfg, base);
   }
   const hit = memo.get(address);
-  if (hit && Date.now() - hit.at < 20000) return { ...hit.v, ...extras };
+  if (hit && Date.now() - hit.at < 20000) return applyXrpExternalBalance(env, cfg, { ...hit.v, ...extras });
   const errors = [];
   let info = null, txPack = null, price = null;
   await Promise.all([
@@ -296,7 +358,7 @@ async function readView(env, cfg) {
     if (!last || JSON.stringify({ address: last.address, balance: last.balance, txs: last.txs, priceUsd: last.priceUsd }) !== JSON.stringify(snap)) await env.OTP_KV.put(LAST_KEY, JSON.stringify(snap));
     memo.set(address, { at: Date.now(), v });
   }
-  return { ...v, ...extras };
+  return applyXrpExternalBalance(env, cfg, { ...v, ...extras });
 }
 
 async function readActivity(env, cfg) {
@@ -394,11 +456,29 @@ export function createXrpRoutes({ json, rateLimit }) {
       if (!auth.fresh) return json({ error: "totp_not_configured" }, 503, cors);
       const f = await auth.fresh(request, a.payload, body);
       if (f.response) return f.response;
-      const next = { address, heldAt, memo: address ? memoVal : "", updatedAt: new Date().toISOString() };
+      const next = { address, heldAt, memo: address ? memoVal : "", enteredAmount: address ? (cur.enteredAmount || null) : null, updatedAt: new Date().toISOString() };
       await env.OTP_KV.put(CFG_KEY, JSON.stringify(next));
       memo.clear();
       try { if (!address || memoVal) await env.OTP_KV.delete(LAST_KEY); } catch { /* ignore */ }
       return json({ ok: true, ...publicCfg(next), updatedAt: next.updatedAt, ...(f.sess || {}) }, 200, corsNs);
+    }
+
+    if (path === "/wallet/xrp/amount" && request.method === "POST") {
+      if (!(await rateLimit(env, "xrp-amount:" + a.payload.sub, 20, 3600))) return json({ error: "rate_limited" }, 429, cors);
+      const cur = await loadConfig(env);
+      if (!cur.address) return json({ error: "invalid_xrp_address" }, 400, cors);
+      let body = {};
+      try { body = await request.json(); } catch { body = {}; }
+      const parsed = normalizeManualAmount(body && body.amount);
+      if (parsed.error) return json({ error: parsed.error, hint: "Enter a positive XRP amount, up to 8 decimal places." }, 400, cors);
+      if (parsed.amount === (cur.enteredAmount || null)) return json({ error: "nothing_to_change" }, 400, cors);
+      if (!auth.fresh) return json({ error: "totp_not_configured" }, 503, cors);
+      const f = await auth.fresh(request, a.payload, body);
+      if (f.response) return f.response;
+      const next = { address: cur.address, heldAt: cur.heldAt || "", memo: cur.memo || "", enteredAmount: parsed.amount, updatedAt: new Date().toISOString() };
+      await env.OTP_KV.put(CFG_KEY, JSON.stringify(next));
+      memo.clear();
+      return json({ ok: true, ...publicCfg(next), enteredAmount: next.enteredAmount, updatedAt: next.updatedAt, ...(f.sess || {}) }, 200, corsNs);
     }
 
     return json({ error: "not_found" }, 404, cors);

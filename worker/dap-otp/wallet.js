@@ -1703,10 +1703,10 @@ export function createWallet({ json, rateLimit }) {
     if (path === "/wallet/taxes/settings" || path === "/wallet/taxes/imports" || path === "/wallet/taxes/email") {
       return taxRoutes.handle(request, url, env, cors, auth);
     }
-    if (path === "/wallet/btc" || path === "/wallet/btc/" || path === "/wallet/btc/address" || path === "/wallet/btc/activity") {
+    if (path === "/wallet/btc" || path === "/wallet/btc/" || path === "/wallet/btc/address" || path === "/wallet/btc/activity" || path === "/wallet/btc/amount") {
       return btcRoutes.handle(request, url, env, cors, auth);   // view-only Bitcoin card; no key, no signing
     }
-    if (path === "/wallet/xrp" || path === "/wallet/xrp/" || path === "/wallet/xrp/address" || path === "/wallet/xrp/activity") {
+    if (path === "/wallet/xrp" || path === "/wallet/xrp/" || path === "/wallet/xrp/address" || path === "/wallet/xrp/activity" || path === "/wallet/xrp/amount") {
       return xrpRoutes.handle(request, url, env, cors, auth);   // view-only XRP card; no key, no signing; no default account
     }
     if (path === "/wallet/watchlist" || path === "/wallet/watchlist/") return watchlist(request, url, env, cors, auth);

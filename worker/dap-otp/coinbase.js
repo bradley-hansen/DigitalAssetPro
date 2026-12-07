@@ -113,6 +113,61 @@ function boolOrNull(v) {
   return v === true ? true : v === false ? false : null;
 }
 
+/** BTC and XRP account balances only. Other currencies are ignored. Sums if more than one account exists. */
+export function btcXrpAccountBalances(accounts) {
+  const out = { btc: null, xrp: null };
+  for (const acct of accounts || []) {
+    const currency = String((acct && (acct.currency || (acct.balance && acct.balance.currency))) || "").toUpperCase();
+    if (currency !== "BTC" && currency !== "XRP") continue;
+    const n = Number(acct && acct.balance && acct.balance.amount);
+    if (!Number.isFinite(n)) continue;
+    const key = currency === "BTC" ? "btc" : "xrp";
+    const prev = out[key] && out[key].amount != null ? out[key].amount : 0;
+    out[key] = { currency, amount: prev + n };
+  }
+  return out;
+}
+
+export function normalizeManualAmount(raw) {
+  if (raw == null || String(raw).trim() === "") return { amount: null };
+  const s = String(raw).trim().replace(/,/g, "");
+  if (!/^\d+(\.\d{1,8})?$/.test(s)) return { error: "invalid_amount" };
+  const n = Number(s);
+  if (!Number.isFinite(n) || n <= 0 || n > 1e12) return { error: "invalid_amount" };
+  return { amount: n };
+}
+
+let balCache = { at: 0, v: null };
+export function resetCoinbaseBalMemo() { balCache = { at: 0, v: null }; }
+
+/** Read-only GET /v2/accounts. Never calls trade or transfer endpoints. */
+export async function readBtcXrpBalances(env) {
+  if (!cdpConfigured(env)) return { ok: false, error: "coinbase_not_configured", btc: null, xrp: null };
+  if (balCache.v && Date.now() - balCache.at < 20000) return balCache.v;
+  try {
+    const acc = await cdpFetch(env, "GET", ADV_HOST, V2_ACCOUNTS + "?limit=100", { headers: { "CB-VERSION": V2_VERSION } });
+    if (!acc.res.ok) {
+      const code = String((acc.data && (acc.data.error || acc.data.code || acc.data.message)) || acc.res.status).slice(0, 80);
+      const v = { ok: false, error: "coinbase_error", code, btc: null, xrp: null };
+      return v;
+    }
+    const all = (acc.data && acc.data.data) || [];
+    const bal = btcXrpAccountBalances(all);
+    const v = { ok: true, error: null, btc: bal.btc, xrp: bal.xrp };
+    balCache = { at: Date.now(), v };
+    return v;
+  } catch (e) {
+    if (e && e.message === "invalid_key_format") return { ok: false, error: "coinbase_key_invalid", btc: null, xrp: null };
+    return { ok: false, error: "coinbase_unreachable", btc: null, xrp: null };
+  }
+}
+
+export function usesCoinbaseBalance(cfg) {
+  if (!cfg || !cfg.address) return false;
+  if (cfg.memo) return true;
+  return /coinbase/i.test(cfg.heldAt || "");
+}
+
 /** Public deposit addresses for BTC and XRP only. Drops balances and every other currency. */
 export function publicBtcXrpAddresses(accounts, addressLists) {
   const out = [];
@@ -274,12 +329,21 @@ export function createCoinbase({ json, rateLimit, loadConfig, normalizeSolAddres
     return json(body, 200, cors);
   }
 
+  async function balances(request, env, cors, a) {
+    if (!(await rateLimit(env, "coinbase-bal:" + a.payload.sub, 20, 3600))) {
+      return json({ error: "rate_limited", ok: false, btc: null, xrp: null }, 429, cors);
+    }
+    const v = await readBtcXrpBalances(env);
+    return json(v, v.error === "coinbase_not_configured" ? 503 : 200, cors);
+  }
+
   return {
     async handle(request, url, env, cors, auth) {
       const a = await auth.user(request);
       if (a.response) return a.response;
       if (url.pathname === "/coinbase/status" && request.method === "GET") return status(env, cors);
       if (url.pathname === "/coinbase/key-permissions" && request.method === "GET") return keyPermissions(request, env, cors, a);
+      if (url.pathname === "/coinbase/balances" && request.method === "GET") return balances(request, env, cors, a);
       if (url.pathname === "/coinbase/session" && request.method === "POST") return session(request, env, cors, a);
       return json({ error: "not_found" }, 404, cors);
     },

@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=66" />
+  <link rel="stylesheet" href="styles.css?v=67" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -138,6 +138,11 @@
           </div>
           <div id="btc-body" hidden>
             <div class="coin-amt"><b id="btc-bal">—</b><span id="btc-usd" class="muted"></span></div>
+            <p class="coin-bal-src" id="btc-bal-src" hidden></p>
+            <div class="coin-set" id="btc-set" hidden>
+              <button type="button" class="btn-ghost" id="btc-set-btn">Set amount</button>
+              <button type="button" class="btn-ghost" id="btc-edit-btn" hidden>Edit</button>
+            </div>
             <div class="wallet-recv coin-addr">
               <div class="wallet-recv-row">
                 <code id="btc-addr"></code>
@@ -168,7 +173,12 @@
           </div>
           <div id="xrp-body" hidden>
             <div class="coin-amt" id="xrp-amt"><b id="xrp-bal">—</b><span id="xrp-usd" class="muted"></span></div>
+            <p class="coin-bal-src" id="xrp-bal-src" hidden></p>
             <p class="coin-bal-note" id="xrp-bal-note" hidden></p>
+            <div class="coin-set" id="xrp-set" hidden>
+              <button type="button" class="btn-ghost" id="xrp-set-btn">Set amount</button>
+              <button type="button" class="btn-ghost" id="xrp-edit-btn" hidden>Edit</button>
+            </div>
             <div id="xrp-memo-box" hidden>
               <div class="alert warn coin-memo-warn" role="status">
                 <p>Always include memo <strong id="xrp-memo-val"></strong> when sending XRP to this address. If you leave the memo out, the funds can be delayed or lost.</p>
@@ -638,8 +648,27 @@
       <p class="small wd-msg" id="cb-msg" role="status" hidden></p>
     </div>
   </div>
+  <div class="cm-backdrop" id="sa" hidden>
+    <div class="cm-dialog" role="dialog" aria-modal="true" aria-labelledby="sa-title">
+      <div class="cm-head">
+        <div class="sym"><span class="ico" aria-hidden="true">✓</span><div><b id="sa-title">Set amount</b><small id="sa-sub">View only. Enter the amount you hold, then confirm with a 2FA code.</small></div></div>
+        <button type="button" id="sa-close" class="trade-close" aria-label="Close">×</button>
+      </div>
+      <label class="wd-amt" for="sa-amt" id="sa-amt-label">Amount</label>
+      <input id="sa-amt" class="sw-in" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" />
+      <label class="wd-amt" for="sa-method">Code from</label>
+      <select id="sa-method" class="sw-sel"></select>
+      <button type="button" class="ghost-btn" id="sa-send" hidden>Text me a code</button>
+      <div id="sa-code-box">
+        <label class="wd-amt" for="sa-code">Code</label>
+        <input id="sa-code" class="sw-in" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="12" autocapitalize="none" spellcheck="false" />
+      </div>
+      <p class="small wd-msg err" id="sa-err" hidden></p>
+      <div class="cm-actions"><button type="button" class="ghost-btn" id="sa-cancel">Cancel</button><button type="button" class="send" id="sa-ok">Save</button></div>
+    </div>
+  </div>
   <div class="toast" id="toast" role="status" hidden></div>
   <script src="qrcode-generator.js?v=55"></script>
-  <script type="module" src="dashboard.js?v=66"></script>
+  <script type="module" src="dashboard.js?v=67"></script>
 </body>
 </html>

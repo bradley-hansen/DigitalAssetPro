@@ -3,6 +3,8 @@
 // There is NO key, NO signing and NO send path here. The Worker never sees or stores a private key or seed phrase.
 // Reads: owner session (same gate as GET /wallet). Changing the address needs a fresh 2FA check (auth.fresh), like the Allow list.
 
+import { readBtcXrpBalances, normalizeManualAmount, usesCoinbaseBalance } from "./coinbase.js";
+
 const CFG_KEY = "wallet:btc-config";
 const LAST_KEY = "wallet:btc-last";
 const UA = "DigitalAssetPro/1.0 (+https://digitalassetpro.io)";
@@ -155,9 +157,10 @@ async function loadConfig(env) {
   try {
     const c = JSON.parse((await env.OTP_KV.get(CFG_KEY)) || "null") || {};
     const address = normalizeBtcAddress(c.address);
-    const heldAt = cleanHeldAt(c.heldAt) || "";
-    return { address: address || null, heldAt, updatedAt: c.updatedAt || null };
-  } catch { return { address: null, updatedAt: null }; }
+    const heldAt = address ? (cleanHeldAt(c.heldAt) || "") : "";
+    const entered = address ? (normalizeManualAmount(c.enteredAmount).amount || null) : null;
+    return { address: address || null, heldAt, enteredAmount: entered, updatedAt: c.updatedAt || null };
+  } catch { return { address: null, heldAt: "", enteredAmount: null, updatedAt: null }; }
 }
 
 const memo = new Map();
@@ -232,6 +235,48 @@ async function readActivity(env, address) {
 /** Test hook: forget the short in-memory caches. */
 export function resetBtcMemo() { memo.clear(); priceMemo = { at: 0, v: null }; histMemo = { at: 0, rows: null }; }
 
+async function applyBtcExternalBalance(env, cfg, view) {
+  const entered = cfg.enteredAmount || null;
+  const out = {
+    ...view,
+    heldAt: cfg.heldAt || "",
+    heldAtLabel: heldAtLabel(cfg.heldAt),
+    enteredAmount: entered,
+    canSetAmount: false,
+    balanceSource: view.balanceSource || (view.balance ? "ledger" : null),
+    balanceLabel: view.balanceLabel || null,
+    coinbase: null,
+  };
+  if (!usesCoinbaseBalance(cfg)) return out;
+  let pack = { ok: false, error: "coinbase_not_configured", btc: null };
+  try { pack = await readBtcXrpBalances(env); } catch { pack = { ok: false, error: "coinbase_unreachable", btc: null }; }
+  out.coinbase = { ok: !!pack.ok, error: pack.ok ? ((pack.btc && Number.isFinite(pack.btc.amount)) ? null : "no_account") : (pack.error || "coinbase_error") };
+  const cbAmt = pack.ok && pack.btc && Number.isFinite(pack.btc.amount) ? pack.btc.amount : null;
+  const price = out.priceUsd;
+  if (cbAmt != null) {
+    out.balance = { btc: cbAmt, confirmedBtc: cbAmt, pendingBtc: 0, totalSats: Math.round(cbAmt * SATS), confirmedSats: Math.round(cbAmt * SATS), pendingSats: 0 };
+    out.valueUsd = price > 0 ? Math.round(cbAmt * price * 100) / 100 : null;
+    out.balanceSource = "coinbase";
+    out.balanceLabel = "from Coinbase";
+    out.canSetAmount = false;
+    return out;
+  }
+  if (out.balance && out.balance.btc != null) {
+    out.balanceSource = "ledger";
+    return out;
+  }
+  if (entered != null) {
+    out.balance = { btc: entered, confirmedBtc: entered, pendingBtc: 0, totalSats: Math.round(entered * SATS), confirmedSats: Math.round(entered * SATS), pendingSats: 0 };
+    out.valueUsd = price > 0 ? Math.round(entered * price * 100) / 100 : null;
+    out.balanceSource = "entered";
+    out.balanceLabel = "Entered by you";
+    out.canSetAmount = true;
+    return out;
+  }
+  out.canSetAmount = true;
+  return out;
+}
+
 export function createBtcRoutes({ json, rateLimit }) {
   async function handle(request, url, env, cors, auth) {
     const path = url.pathname.replace(/\/$/, "");
@@ -244,7 +289,7 @@ export function createBtcRoutes({ json, rateLimit }) {
       if (!cfg.address) return json({ configured: false, address: null, heldAt: "", heldAtLabel: "Not set", txs: [], errors: [] }, 200, corsNs);
       if (url.searchParams.get("config") === "1") return json({ configured: true, address: cfg.address, heldAt: cfg.heldAt || "", heldAtLabel: heldAtLabel(cfg.heldAt), updatedAt: cfg.updatedAt }, 200, corsNs);
       const view = await readView(env, cfg.address);
-      return json({ ...view, heldAt: cfg.heldAt || "", heldAtLabel: heldAtLabel(cfg.heldAt) }, 200, corsNs);
+      return json(await applyBtcExternalBalance(env, cfg, view), 200, corsNs);
     }
 
     if (path === "/wallet/btc/activity" && request.method === "GET") {
@@ -283,10 +328,28 @@ export function createBtcRoutes({ json, rateLimit }) {
       if (!auth.fresh) return json({ error: "totp_not_configured" }, 503, cors);
       const f = await auth.fresh(request, a.payload, body);
       if (f.response) return f.response;
-      const next = { address, heldAt, updatedAt: new Date().toISOString() };
+      const next = { address, heldAt, enteredAmount: address ? (cur.enteredAmount || null) : null, updatedAt: new Date().toISOString() };
       await env.OTP_KV.put(CFG_KEY, JSON.stringify(next));
       memo.clear();
       return json({ ok: true, configured: !!address, address, heldAt, heldAtLabel: heldAtLabel(heldAt), updatedAt: next.updatedAt, ...(f.sess || {}) }, 200, corsNs);
+    }
+
+    if (path === "/wallet/btc/amount" && request.method === "POST") {
+      if (!(await rateLimit(env, "btc-amount:" + a.payload.sub, 20, 3600))) return json({ error: "rate_limited" }, 429, cors);
+      const cur = await loadConfig(env);
+      if (!cur.address) return json({ error: "invalid_btc_address" }, 400, cors);
+      let body = {};
+      try { body = await request.json(); } catch { body = {}; }
+      const parsed = normalizeManualAmount(body && body.amount);
+      if (parsed.error) return json({ error: parsed.error, hint: "Enter a positive Bitcoin amount, up to 8 decimal places." }, 400, cors);
+      if (parsed.amount === (cur.enteredAmount || null)) return json({ error: "nothing_to_change" }, 400, cors);
+      if (!auth.fresh) return json({ error: "totp_not_configured" }, 503, cors);
+      const f = await auth.fresh(request, a.payload, body);
+      if (f.response) return f.response;
+      const next = { address: cur.address, heldAt: cur.heldAt || "", enteredAmount: parsed.amount, updatedAt: new Date().toISOString() };
+      await env.OTP_KV.put(CFG_KEY, JSON.stringify(next));
+      memo.clear();
+      return json({ ok: true, configured: true, address: next.address, heldAt: next.heldAt, heldAtLabel: heldAtLabel(next.heldAt), enteredAmount: next.enteredAmount, updatedAt: next.updatedAt, ...(f.sess || {}) }, 200, corsNs);
     }
 
     return json({ error: "not_found" }, 404, cors);

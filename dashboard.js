@@ -2953,8 +2953,17 @@ function renderBtcCard() {
   $("btc-body").hidden = !configured;
   if (!btcLoaded && !configured) { $("btc-empty").hidden = true; }
   if (!configured) return;
-  $("btc-bal").textContent = v.balance ? `${btcFmt(v.balance.btc)} BTC` : "— BTC";
-  $("btc-usd").textContent = v.valueUsd != null ? money(v.valueUsd) : (v.balance && v.balance.btc === 0 ? "$0.00" : "");
+  const btcHas = v.balance && v.balance.btc != null;
+  $("btc-bal").textContent = btcHas ? `${btcFmt(v.balance.btc)} BTC` : "— BTC";
+  $("btc-usd").textContent = v.valueUsd != null ? money(v.valueUsd) : (btcHas && v.balance.btc === 0 ? "$0.00" : "");
+  const btcSrc = $("btc-bal-src");
+  if (btcSrc) { btcSrc.hidden = !v.balanceLabel; btcSrc.textContent = v.balanceLabel || ""; }
+  const btcSet = $("btc-set"), btcSetBtn = $("btc-set-btn"), btcEdit = $("btc-edit-btn");
+  if (btcSet) {
+    btcSet.hidden = !v.canSetAmount;
+    if (btcSetBtn) btcSetBtn.hidden = !!(v.canSetAmount && v.balanceSource === "entered");
+    if (btcEdit) btcEdit.hidden = !(v.canSetAmount && v.balanceSource === "entered");
+  }
   const code = $("btc-addr");
   code.textContent = shortAddr(v.address); code.title = v.address; code.dataset.full = v.address;
   const txs = Array.isArray(v.txs) ? v.txs : [];
@@ -3026,7 +3035,16 @@ function renderXrpCard() {
   const shared = !!(v.memo);
   const place = (v.heldAt && String(v.heldAt).trim()) || "Coinbase";
   const note = $("xrp-bal-note");
-  if (shared) {
+  const qty = v.balance && (v.balance.xrp != null ? v.balance.xrp : v.balance.btc);
+  const hasAmt = qty != null;
+  if (hasAmt) {
+    if ($("xrp-amt")) $("xrp-amt").hidden = false;
+    $("xrp-bal").hidden = false;
+    $("xrp-usd").hidden = false;
+    $("xrp-bal").textContent = `${xrpFmt(qty)} XRP`;
+    $("xrp-usd").textContent = v.valueUsd != null ? money(v.valueUsd) : (qty === 0 ? "$0.00" : "");
+    if (note) { note.hidden = true; note.textContent = ""; }
+  } else if (shared) {
     if ($("xrp-amt")) $("xrp-amt").hidden = true;
     $("xrp-bal").hidden = true;
     $("xrp-usd").hidden = true;
@@ -3037,10 +3055,17 @@ function renderXrpCard() {
     if ($("xrp-amt")) $("xrp-amt").hidden = false;
     $("xrp-bal").hidden = false;
     $("xrp-usd").hidden = false;
-    const qty = v.balance && (v.balance.xrp != null ? v.balance.xrp : v.balance.btc);
-    $("xrp-bal").textContent = v.balance && qty != null ? `${xrpFmt(qty)} XRP` : "— XRP";
-    $("xrp-usd").textContent = v.valueUsd != null ? money(v.valueUsd) : (v.balance && qty === 0 ? "$0.00" : "");
+    $("xrp-bal").textContent = "— XRP";
+    $("xrp-usd").textContent = "";
     if (note) { note.hidden = true; note.textContent = ""; }
+  }
+  const xrpSrc = $("xrp-bal-src");
+  if (xrpSrc) { xrpSrc.hidden = !v.balanceLabel; xrpSrc.textContent = v.balanceLabel || ""; }
+  const xrpSet = $("xrp-set"), xrpSetBtn = $("xrp-set-btn"), xrpEdit = $("xrp-edit-btn");
+  if (xrpSet) {
+    xrpSet.hidden = !v.canSetAmount;
+    if (xrpSetBtn) xrpSetBtn.hidden = !!(v.canSetAmount && v.balanceSource === "entered");
+    if (xrpEdit) xrpEdit.hidden = !(v.canSetAmount && v.balanceSource === "entered");
   }
   const box = $("xrp-memo-box");
   if (box) {
@@ -3065,7 +3090,7 @@ function renderXrpCard() {
     list.hidden = false; empty.hidden = true;
   }
   const bits = [];
-  if (!shared && v.priceUsd) bits.push(`XRP ${money(v.priceUsd)}`);
+  if (v.priceUsd) bits.push(`XRP ${money(v.priceUsd)}`);
   if (v.asOf) bits.push(formatEt(v.asOf));
   if (!shared && v.errors && v.errors.length) bits.push(v.stale ? "last good data" : "some data didn't load");
   $("xrp-status").textContent = bits.join(" · ");
@@ -3104,7 +3129,90 @@ async function loadXrp() {
   }
   renderXrpCard();
 }
+function saPreferredMethod(st) {
+  if (st && st.totp && st.totp.enabled) return "totp";
+  if (st && st.sms && st.sms.enabled) return "sms";
+  if (st && st.passkey && st.passkey.enabled && passkeySupported()) return "passkey";
+  if (st) return "recovery";
+  return "";
+}
+function openSetAmount(kind) {
+  const isXrp = kind === "xrp";
+  const view = isXrp ? xrpView : btcView;
+  if (!view || !view.address) return;
+  $("sa-title").textContent = isXrp ? "Set XRP amount" : "Set Bitcoin amount";
+  $("sa-sub").textContent = "View only. Enter the amount you hold at " + ((view.heldAt && String(view.heldAt).trim()) || "Coinbase") + ", then confirm with a 2FA code.";
+  $("sa-amt-label").textContent = isXrp ? "XRP amount" : "Bitcoin amount";
+  $("sa-amt").value = view.enteredAmount != null ? String(view.enteredAmount) : (view.balance && (isXrp ? view.balance.xrp : view.balance.btc) != null && view.balanceSource === "entered" ? String(isXrp ? view.balance.xrp : view.balance.btc) : "");
+  $("sa").dataset.kind = kind;
+  askSetAmount();
+}
+async function askSetAmount() {
+  const sel = $("sa-method"); sel.replaceChildren();
+  const r = await mfaApi(currentUser, "/mfa/status");
+  const st = r.ok ? r.data : null;
+  const add = (v, t) => { const o = document.createElement("option"); o.value = v; o.textContent = t; sel.append(o); };
+  if (st && st.totp && st.totp.enabled) add("totp", "Authenticator app");
+  if (st && st.sms && st.sms.enabled) add("sms", "Text message to " + st.sms.phone);
+  if (st && st.passkey && st.passkey.enabled && passkeySupported()) add("passkey", "Passkey");
+  if (st) add("recovery", "Recovery code");
+  const pref = saPreferredMethod(st);
+  if (pref && [...sel.options].some((o) => o.value === pref)) sel.value = pref;
+  const err = (m) => { $("sa-err").textContent = m || ""; $("sa-err").hidden = !m; };
+  const sync = () => {
+    $("sa-send").hidden = sel.value !== "sms";
+    $("sa-code").value = "";
+    $("sa-code-box").hidden = sel.value === "passkey";
+    $("sa-ok").textContent = sel.value === "passkey" ? "Use passkey and save" : "Save";
+  };
+  err(st ? "" : "Couldn't check your 2FA setup. Close this and try again.");
+  sel.onchange = sync; sync();
+  openSheet("sa");
+  $("sa-amt").focus({ preventScroll: true });
+  $("sa-ok").onclick = () => saveSetAmount();
+  $("sa-cancel").onclick = $("sa-close").onclick = () => closeSheet("sa");
+  $("sa-send").onclick = async () => { err(""); const x = await mfaApi(currentUser, "/mfa/challenge/send"); if (!x.ok) err("Couldn't send the code."); else toast("Code sent to your phone."); };
+  $("sa-code").onkeydown = (e) => { if (e.key === "Enter") $("sa-ok").click(); };
+  $("sa-amt").onkeydown = (e) => { if (e.key === "Enter") $("sa-ok").click(); };
+}
+async function saveSetAmount() {
+  const err = (m) => { $("sa-err").textContent = m || ""; $("sa-err").hidden = !m; };
+  const kind = $("sa").dataset.kind === "btc" ? "btc" : "xrp";
+  const raw = ($("sa-amt").value || "").trim();
+  if (!raw || !/^\d+(\.\d{1,8})?$/.test(raw.replace(/,/g, ""))) return err("Enter a positive amount, up to 8 decimal places.");
+  const amount = Number(raw.replace(/,/g, ""));
+  if (!Number.isFinite(amount) || amount <= 0) return err("Enter a positive amount, up to 8 decimal places.");
+  const sel = $("sa-method");
+  const path = kind === "btc" ? "/wallet/btc/amount" : "/wallet/xrp/amount";
+  const body = { amount };
+  const send = async (extra) => mfaApi(currentUser, path, { ...body, ...extra });
+  let r = await send({});
+  if (r.ok) { closeSheet("sa"); if (kind === "btc") loadBtc(); else loadXrp(); toast("Amount saved."); return; }
+  if (!r.data || r.data.error !== "fresh_required") {
+    return err((r.data && (r.data.hint || r.data.error) === "invalid_amount") ? "Enter a positive amount, up to 8 decimal places." : (r.data && r.data.hint) || "Couldn't save the amount.");
+  }
+  if (sel.value === "passkey") {
+    try { await passkeySecondFactor(currentUser); } catch { return err("Passkey didn't work. Try again, or choose Authenticator app."); }
+    r = await send({});
+  } else {
+    const code = cashNormalizeCode($("sa-code").value);
+    if (!code) return err("Enter the code.");
+    if (sel.value === "totp" && !/^\d{6}$/.test(code)) return err("Enter the 6-digit code from your authenticator app.");
+    r = await send({ method: sel.value, code });
+  }
+  if (r.ok) { closeSheet("sa"); if (kind === "btc") loadBtc(); else loadXrp(); toast("Amount saved."); return; }
+  if (r.data && r.data.error === "invalid_code") {
+    return err(sel.value === "totp" ? "That authenticator code didn't work. Wait for a new code and try again." : "That code didn't work. Try again.");
+  }
+  if (r.data && r.data.error === "fresh_required") {
+    // already collected; treat as need code
+    return err("Enter a fresh 2FA code.");
+  }
+  err((r.data && r.data.hint) || "Couldn't save the amount.");
+}
+
 function initCoinCards() {
+
   const r = $("btc-refresh"); if (r) r.addEventListener("click", () => { r.disabled = true; loadBtc().finally(() => { r.disabled = false; }); });
   const recv = $("btc-recv"); if (recv) recv.addEventListener("click", () => { if (btcView && btcView.address) openReceive({ sym: "BTC", chain: "btc", nets: ["btc"] }); });
   const copy = $("btc-copy"); if (copy) copy.addEventListener("click", async () => {
@@ -3127,6 +3235,10 @@ function initCoinCards() {
     xmc.textContent = ok ? "Copied" : "Copy failed";
     setTimeout(() => { xmc.textContent = "Copy memo"; }, 1500);
   });
+  const xs = $("xrp-set-btn"); if (xs) xs.addEventListener("click", () => openSetAmount("xrp"));
+  const xe = $("xrp-edit-btn"); if (xe) xe.addEventListener("click", () => openSetAmount("xrp"));
+  const bs = $("btc-set-btn"); if (bs) bs.addEventListener("click", () => openSetAmount("btc"));
+  const be = $("btc-edit-btn"); if (be) be.addEventListener("click", () => openSetAmount("btc"));
   syncCoinCards();
 }
 

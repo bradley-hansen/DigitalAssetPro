@@ -785,8 +785,8 @@ function btcRender() {
   cur.textContent = btcSaved ? ("Saved address: " + btcSaved + " · Held at: " + (btcHeld || "Not set")) : "";
   $("btc-remove").hidden = !btcSaved;
   $("btc-save").textContent = btcSaved ? "Save Bitcoin changes" : "Save Bitcoin address";
-  if ($("btc-held") && document.activeElement !== $("btc-held") && !$("btc-held").value) $("btc-held").placeholder = btcHeld || "Coinbase, Ledger, … (optional)";
-  if ($("btc-held") && btcHeld && document.activeElement !== $("btc-held") && !$("btc-held").value) $("btc-held").value = btcHeld;
+  if ($("btc-input")) $("btc-input").value = btcSaved || "";
+  if ($("btc-held")) $("btc-held").value = btcHeld || "";
 }
 async function loadBtcAddr() {
   try {
@@ -815,7 +815,7 @@ async function btcSave(address, removing) {
     const r = await withFresh("/wallet/btc/address", body);
     if (!r) return;
     if (!r.ok) return show("btc-error", btcMsg(r.data && r.data.error));
-    btcSaved = r.data.address || null; btcHeld = r.data.heldAt || ""; btcRender(); $("btc-input").value = ""; if ($("btc-held")) $("btc-held").value = btcHeld;
+    btcSaved = r.data.address || null; btcHeld = r.data.heldAt || ""; btcRender();
     show("sec-info", removing ? "Bitcoin address removed." : (btcSaved ? "Bitcoin address saved. Your dashboard Bitcoin card will show it." : "Bitcoin address removed."));
   } finally { busy = false; }
 }
@@ -870,6 +870,7 @@ function xrpRender() {
   cur.textContent = xrpSaved ? ("Saved address: " + xrpSaved + " · Held at: " + (xrpHeld || "Not set") + (xrpMemo ? " · Memo: " + xrpMemo : "")) : "";
   $("xrp-remove").hidden = !xrpSaved;
   $("xrp-save").textContent = xrpSaved ? "Save XRP changes" : "Save XRP address";
+  if ($("xrp-input")) $("xrp-input").value = xrpSaved || "";
   if ($("xrp-memo")) $("xrp-memo").value = xrpMemo;
   const warn = $("xrp-memo-warn");
   if (warn) {
@@ -940,7 +941,7 @@ async function xrpSave(address, removing) {
     if (!r) return;
     if (!r.ok) return show("xrp-error", xrpMsg(r.data && r.data.error, r.data));
     xrpSaved = r.data.address || null; xrpHeld = r.data.heldAt || ""; xrpMemo = r.data.memo || "";
-    xrpRender(); $("xrp-input").value = ""; if ($("xrp-held")) $("xrp-held").value = xrpHeld;
+    xrpRender(); if ($("xrp-held")) $("xrp-held").value = xrpHeld;
     show("sec-info", xrpSaved ? "XRP address saved. Your dashboard XRP card will show it." : "XRP address removed.");
   } finally { busy = false; }
 }

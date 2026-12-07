@@ -508,6 +508,8 @@ export function viewOnlyCard(wallet, { period = "ytd", now } = {}) {
     memo: (wallet && wallet.memo) || "",
     balanceHeldElsewhere: !!(wallet && (wallet.memo || wallet.balanceHeldElsewhere)),
     balanceNote: (wallet && wallet.balanceNote) || null,
+    balanceSource: (wallet && wallet.balanceSource) || null,
+    balanceLabel: (wallet && wallet.balanceLabel) || null,
     asOf: wallet && wallet.asOf || null,
     mark: VIEW_ONLY_MARK,
     rows,

@@ -837,6 +837,9 @@ body.cm-lock{overflow:hidden}
 .coin-card .coin-note{margin:0 0 12px}
 .coin-card #btc-status{margin:12px 0 0}
 .coin-card .coin-bal-note{margin:2px 0 8px;font-size:.95rem;font-weight:600;line-height:1.35}
+.coin-card .coin-bal-src{margin:0 0 8px;font-size:.78rem;color:var(--muted, #9aa3af)}
+.coin-card .coin-set{margin:0 0 10px;display:flex;gap:8px;flex-wrap:wrap}
+.coin-card .coin-set button{font-size:.78rem;padding:4px 8px}
 .coin-card .coin-memo-warn{margin:0 0 10px}
 .coin-card .coin-memo-warn p{margin:0 0 8px}
 .coin-card .coin-memo-warn .wallet-recv-row{margin:0}
