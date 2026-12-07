@@ -876,6 +876,85 @@ $("xrp-input").addEventListener("keydown", (ev) => { if (ev.key === "Enter") $("
 $("xrp-remove").addEventListener("click", () => { if (confirm("Remove the XRP address from your dashboard?")) xrpSave("", true); });
 
 
+/* ------------------------- Coinbase access check (read only) ------------------------- */
+const CBC_ERR = {
+  coinbase_not_configured: "No Coinbase API key is saved in Cloudflare yet (CDP_API_KEY_ID and CDP_API_KEY_SECRET).",
+  coinbase_key_invalid: "The Coinbase API key secret isn't in a format this dashboard can read.",
+  coinbase_unreachable: "Couldn't reach Coinbase. Try again in a moment.",
+  rate_limited: "Too many checks. Try again in a bit.",
+  unauthorized: "Sign in again, then try once more.",
+  network: "Network error. Try again.",
+};
+function cbcMsg(d) {
+  const e = d && d.error;
+  if (e === "coinbase_error") return "Coinbase rejected the request" + (d.code ? " (" + d.code + ")" : "") + ". Check the key, its secret, and its permissions in the Coinbase Developer Platform.";
+  return CBC_ERR[e] || mfaMessage(e) || "Something went wrong (" + (e || "error") + ").";
+}
+const yn = (v) => (v === true ? "Yes" : v === false ? "No" : "Unknown");
+function cbcUse(a) {
+  const isBtc = a.currency === "BTC";
+  const input = $(isBtc ? "btc-input" : "xrp-input"), held = $(isBtc ? "btc-held" : "xrp-held");
+  input.value = a.address; held.value = "Coinbase";
+  clear(); show(isBtc ? "btc-error" : "xrp-error", "");
+  show("sec-info", (isBtc ? "Bitcoin" : "XRP") + " address filled in with Held at: Coinbase. Press Save below and enter your code to keep it.");
+  $(isBtc ? "bitcoin" : "xrp").scrollIntoView({ block: "start" });
+  input.focus({ preventScroll: true });
+}
+function cbcRenderAddrs(list, err) {
+  const ul = $("cbc-addrs"); ul.replaceChildren();
+  const note = $("cbc-addr-note");
+  $("cbc-addrs-box").hidden = false;
+  const notes = [];
+  if (err) notes.push("Couldn't read all deposit addresses (" + String(err).slice(0, 60) + ").");
+  for (const cur of ["BTC", "XRP"]) {
+    const rows = list.filter((a) => a.currency === cur);
+    if (!rows.length) { const li = document.createElement("li"); li.className = "cbc-none"; li.textContent = (cur === "BTC" ? "Bitcoin" : "XRP") + ": no deposit address is listed on this key's Coinbase account."; ul.append(li); continue; }
+    for (const a of rows) {
+      const li = document.createElement("li");
+      const info = document.createElement("div"); info.className = "cbc-info";
+      const t = document.createElement("b"); t.textContent = cur === "BTC" ? "Bitcoin" : "XRP";
+      const net = document.createElement("span"); net.className = "cbc-net"; net.textContent = "Network: " + (a.network || "unknown");
+      const code = document.createElement("code"); code.textContent = a.address;
+      info.append(t, net, code);
+      const tagged = !!a.destination_tag;
+      if (tagged) { const tg = document.createElement("span"); tg.className = "cbc-net"; tg.textContent = "Destination tag: " + a.destination_tag; info.append(tg); }
+      li.append(info);
+      const btn = document.createElement("button"); btn.type = "button"; btn.className = "btn-ghost";
+      if (tagged) {
+        btn.textContent = "Can't use (tag)"; btn.disabled = true;
+        const w = document.createElement("p"); w.className = "sub"; w.textContent = "This XRP address is shared and needs a destination tag. Its balance and history would show everyone's activity, so it can't be used as a view-only address here.";
+        info.append(w);
+      } else {
+        const looks = cur === "BTC" ? btcLooksRight(a.address) : xrpLooksRight(a.address);
+        if (looks.error) { btn.textContent = "Can't use"; btn.disabled = true; const w = document.createElement("p"); w.className = "sub"; w.textContent = cur === "BTC" ? btcMsg(looks.error) : xrpMsg(looks.error); info.append(w); }
+        else { btn.textContent = "Use this address"; btn.addEventListener("click", () => cbcUse(a)); }
+      }
+      li.append(btn);
+      ul.append(li);
+    }
+  }
+  note.hidden = !notes.length; note.textContent = notes.join(" ");
+}
+async function cbcRun() {
+  if (busy) return;
+  clear(); show("cbc-error", ""); $("cbc-result").hidden = true;
+  busy = true; $("cbc-run").disabled = true; $("cbc-run").textContent = "Checking…";
+  try {
+    let r, d = {};
+    try { r = await fetch(API + "/coinbase/key-permissions?t=" + Date.now(), { headers: mfaHeaders(user.uid, await user.getIdToken()), cache: "no-store" }); d = await r.json().catch(() => ({})); }
+    catch { return show("cbc-error", cbcMsg({ error: "network" })); }
+    if (!r.ok) return show("cbc-error", cbcMsg(d));
+    $("cbc-result").hidden = false;
+    $("cbc-view").textContent = yn(d.can_view); $("cbc-trade").textContent = yn(d.can_trade); $("cbc-transfer").textContent = yn(d.can_transfer);
+    for (const [id, v] of [["cbc-view", d.can_view], ["cbc-trade", d.can_trade], ["cbc-transfer", d.can_transfer]]) $(id).className = id === "cbc-view" ? (v === true ? "cbc-yes" : "cbc-no") : (v === true ? "cbc-warn" : "cbc-yes");
+    $("cbc-warn").hidden = !(d.can_trade === true || d.can_transfer === true);
+    if (d.can_view === true) cbcRenderAddrs(Array.isArray(d.addresses) ? d.addresses : [], d.addresses_error);
+    else { $("cbc-addrs-box").hidden = true; show("cbc-error", "This key can't view your Coinbase accounts, so no addresses can be listed."); }
+  } finally { busy = false; $("cbc-run").disabled = false; $("cbc-run").textContent = "Check Coinbase access"; }
+}
+$("cbc-run").addEventListener("click", cbcRun);
+
+
 /* ------------------------------ profile photo ------------------------------ */
 function setAvatarBusy(on) {
   if ($("avatar-change")) $("avatar-change").disabled = !!on;

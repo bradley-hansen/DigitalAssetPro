@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=60" />
+  <link rel="stylesheet" href="styles.css?v=61" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -77,7 +77,27 @@
               <p class="muted small" id="wallet-recv-note">BNB Smart Chain and Base use the same address. Don't send Solana, TON, or Bitcoin here.</p>
             </div>
             <div id="balance-status" class="muted">Loading…</div>
-            <div class="avail"><span id="avail-label">Buying power</span><div id="available">—</div></div>
+            <div class="avail-row">
+              <div class="avail"><span id="avail-label">Buying power</span><div id="available">—</div></div>
+              <section class="cash-card" id="cash-card" aria-label="Cash (TD Bank)" hidden>
+                <div class="cash-head">
+                  <b>Cash</b>
+                  <span class="cash-tag" id="cash-sandbox" hidden>Sandbox · test data</span>
+                  <button type="button" id="cash-refresh" class="cash-mini" hidden>Refresh</button>
+                </div>
+                <div id="cash-off">
+                  <button type="button" id="cash-connect" class="cb-btn" disabled>Connect TD Bank</button>
+                  <p class="muted small" id="cash-hint">Add your Plaid keys in Cloudflare first</p>
+                </div>
+                <div id="cash-on" hidden>
+                  <div class="cash-total"><b id="cash-total">—</b><small class="muted"> available</small></div>
+                  <ul class="cash-accts" id="cash-accts"></ul>
+                  <p class="muted small" id="cash-updated"></p>
+                  <div class="cash-actions"><button type="button" id="cash-reconnect" class="cb-btn" hidden>Reconnect TD Bank</button><button type="button" id="cash-disconnect" class="cash-mini">Disconnect</button></div>
+                </div>
+                <p class="small cash-err" id="cash-err" role="alert" hidden></p>
+              </section>
+            </div>
             <div class="seg wallet-list-tabs" id="wallet-list-tabs" role="tablist" aria-label="Wallet lists" hidden>
               <button type="button" data-wlist="watchlist" role="tab" id="wallet-tab-watchlist" aria-selected="false" aria-controls="holdings">Watchlist</button>
               <button type="button" data-wlist="holdings" class="on" role="tab" id="wallet-tab-holdings" aria-selected="true" aria-controls="holdings">Holdings</button>
@@ -424,6 +444,23 @@
     </div>
   </div>
 
+  <div class="cm-backdrop" id="cc" hidden>
+    <div class="cm-dialog" role="dialog" aria-modal="true" aria-labelledby="cc-title">
+      <div class="cm-head">
+        <div class="sym"><span class="ico" aria-hidden="true">✓</span><div><b id="cc-title">Confirm with a code</b><small>Needed to connect or disconnect TD Bank</small></div></div>
+        <button type="button" id="cc-close" class="trade-close" aria-label="Close">×</button>
+      </div>
+      <label class="wd-amt" for="cc-method">Code from</label>
+      <select id="cc-method" class="sw-sel"></select>
+      <button type="button" class="ghost-btn" id="cc-send" hidden>Text me a code</button>
+      <div id="cc-code-box">
+        <label class="wd-amt" for="cc-code">Code</label>
+        <input id="cc-code" class="sw-in" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="12" autocapitalize="none" spellcheck="false" />
+      </div>
+      <p class="small wd-msg err" id="cc-err" hidden></p>
+      <div class="cm-actions"><button type="button" class="ghost-btn" id="cc-cancel">Cancel</button><button type="button" class="send" id="cc-ok">Confirm</button></div>
+    </div>
+  </div>
   <div class="cm-backdrop" id="ap" hidden>
     <div class="cm-dialog" role="dialog" aria-modal="true" aria-labelledby="ap-title">
       <div class="cm-head">
@@ -586,6 +623,6 @@
   </div>
   <div class="toast" id="toast" role="status" hidden></div>
   <script src="qrcode-generator.js?v=55"></script>
-  <script type="module" src="dashboard.js?v=60"></script>
+  <script type="module" src="dashboard.js?v=61"></script>
 </body>
 </html>

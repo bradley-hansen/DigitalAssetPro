@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=60" />
+  <link rel="stylesheet" href="styles.css?v=61" />
   <!-- Small QR code library (renders the authenticator-app QR locally, in the browser) -->
   <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
@@ -199,6 +199,27 @@
       </section>
 
       <!-- Re-authentication dialog (Firebase recent-login, for Google link/unlink) -->
+      <!-- Coinbase access check: read-only look at what the saved Coinbase API key can do, plus BTC/XRP deposit addresses -->
+      <section class="card sec-card" id="coinbase-check">
+        <h2>Check Coinbase access</h2>
+        <p class="sub">Asks Coinbase what the API key saved in Cloudflare is allowed to do. This only reads. If it can view, it also lists your Bitcoin and XRP deposit addresses so you can fill the address boxes below. Nothing is saved until you press Save and confirm with a code.</p>
+        <div class="sec-actions"><button id="cbc-run" class="btn-primary" type="button">Check Coinbase access</button></div>
+        <div id="cbc-error" class="alert error" role="alert" hidden></div>
+        <div id="cbc-result" hidden>
+          <dl class="cbc-perms" id="cbc-perms">
+            <div><dt>View</dt><dd id="cbc-view">—</dd></div>
+            <div><dt>Trade</dt><dd id="cbc-trade">—</dd></div>
+            <div><dt>Transfer</dt><dd id="cbc-transfer">—</dd></div>
+          </dl>
+          <div id="cbc-warn" class="alert error" role="note" hidden>This key can trade or transfer. For safety, create a <b>View-only</b> key in the Coinbase Developer Platform and use that one here instead.</div>
+          <div id="cbc-addrs-box" hidden>
+            <h3 class="cbc-sub">Deposit addresses</h3>
+            <ul class="cbc-addrs" id="cbc-addrs"></ul>
+            <p class="sub" id="cbc-addr-note" hidden></p>
+          </div>
+        </div>
+      </section>
+
       <!-- Bitcoin wallet address (view only): the public address is saved in the dap-otp Worker; a fresh 2FA check is required -->
       <section class="card sec-card" id="bitcoin">
         <h2>Bitcoin wallet address</h2>
@@ -252,6 +273,6 @@
     </main>
   </div>
 
-  <script type="module" src="security.js?v=60"></script>
+  <script type="module" src="security.js?v=61"></script>
 </body>
 </html>

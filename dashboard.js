@@ -4,7 +4,7 @@
 // indicative USD quotes (Coinbase, CoinGecko fallback) — not Robinhood prices.
 // Balance comes from the Robinhood MCP snapshot; the Trade ticket only queues orders that wait for approval in the Grok Bot chat.
 import { watchUser, signOutUser } from "./auth.js?v=55";
-import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi } from "./twofa.js?v=55";
+import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi, passkeySupported, passkeySecondFactor } from "./twofa.js?v=55";
 import { initCoinbase } from "./coinbase-pay.js?v=55";
 import { loadAvatar } from "./account.js?v=55";
 
@@ -1254,7 +1254,7 @@ function mergeWalletView(prev, next) {
 }
 
 async function loadWallet() {
-  if (acctMode === "wallet") { loadBtc(); loadXrp(); }
+  if (acctMode === "wallet") { loadBtc(); loadXrp(); loadCash(); }
   const seq = ++walletSeq;
   const had = !!(walletView && walletView.address);
   if (acctMode === "wallet" && had) {
@@ -2942,7 +2942,7 @@ function btcFmt(n) {
 }
 function syncCoinCards() {
   const on = acctMode === "wallet";
-  for (const id of ["btc-card", "xrp-card"]) { const c = $(id); if (c) c.hidden = !on; }
+  for (const id of ["btc-card", "xrp-card", "cash-card"]) { const c = $(id); if (c) c.hidden = !on; }
 }
 function renderBtcCard() {
   const card = $("btc-card");
@@ -3096,6 +3096,164 @@ function initCoinCards() {
     setTimeout(() => { xcopy.textContent = "Copy"; }, 1500);
   });
   syncCoinCards();
+}
+
+
+/* ------------------------------ Cash card (TD Bank via Plaid, read only) ------------------------------ */
+let cashView = null, cashBusy = false, cashSeq = 0;
+function cashErr(msg) { const e = $("cash-err"); if (!e) return; e.textContent = msg || ""; e.hidden = !msg; }
+const CASH_ERR = {
+  plaid_not_configured: "Add your Plaid keys in Cloudflare first.", fresh_required: "Confirm with a code to continue.", invalid_code: "That code didn't work. Try again.",
+  too_many_attempts: "Too many tries. Wait a bit and try again.", rate_limited: "Too many requests. Try again in a bit.", mfa_not_enabled: "Turn on 2FA in Security first.",
+  not_connected: "TD Bank isn't connected.", no_link_in_progress: "That link expired. Tap Connect TD Bank again.", bad_public_token: "Plaid sent something unexpected. Tap Connect TD Bank again.",
+  network: "Network error. Try again.", plaid_script: "Couldn't load Plaid Link. Check your connection and try again.",
+};
+const cashMsg = (d) => (d && d.message) || CASH_ERR[d && d.error] || "Something went wrong (" + ((d && (d.code || d.error)) || "error") + ").";
+function renderCashCard() {
+  const card = $("cash-card"); if (!card) return;
+  const v = cashView || { configured: false };
+  $("cash-sandbox").hidden = !v.sandbox;
+  const connected = !!(v.connected);
+  $("cash-off").hidden = connected;
+  $("cash-on").hidden = !connected;
+  $("cash-refresh").hidden = !connected;
+  if (!connected) {
+    const btn = $("cash-connect");
+    btn.disabled = !v.configured || cashBusy;
+    btn.textContent = "Connect TD Bank";
+    $("cash-hint").textContent = !cashView ? "Loading…" : !v.configured ? "Add your Plaid keys in Cloudflare first" : v.envMismatch ? "Your earlier connection was made in a different Plaid mode. Connect TD Bank again." : "Read only. Shows your checking and savings balances.";
+    return;
+  }
+  const reconnect = !!v.needsReconnect;
+  $("cash-reconnect").hidden = !reconnect;
+  $("cash-total").textContent = v.totalAvailable != null ? money(v.totalAvailable) : "—";
+  const ul = $("cash-accts"); ul.replaceChildren();
+  for (const a of v.accounts || []) {
+    const li = el("li", null);
+    li.append(el("span", null, `${a.subtype === "savings" ? "Savings" : "Checking"}${a.mask ? " ••" + a.mask : ""}`), el("b", null, a.available != null ? money(a.available) : "unavailable"));
+    ul.append(li);
+  }
+  $("cash-updated").textContent = reconnect ? "TD Bank needs you to sign in again." : v.asOf ? formatEt(v.asOf) : "Tap Refresh to read your balances.";
+  $("cash-refresh").disabled = cashBusy || reconnect;
+}
+async function loadCash() {
+  const seq = ++cashSeq;
+  try {
+    const r = await fetch(API + "/cash/status?t=" + Date.now(), { headers: await authHeaders(), cache: "no-store" });
+    const d = await r.json().catch(() => ({}));
+    if (seq !== cashSeq) return;
+    if (!r.ok) throw new Error(d.error || String(r.status));
+    cashView = d; cashErr("");
+  } catch {
+    if (seq !== cashSeq) return;
+    if (!cashView) cashView = { configured: false };
+    cashErr("Couldn't load your cash card. Reload to try again.");
+  }
+  renderCashCard();
+}
+// Code prompt for connect/disconnect (the Worker's fresh 2FA check). Resolves {method, code} / {method:"passkey"} / null.
+async function askCashCode() {
+  const sel = $("cc-method"); sel.replaceChildren();
+  const r = await mfaApi(currentUser, "/mfa/status");
+  const st = r.ok ? r.data : null;
+  const add = (v, t) => { const o = document.createElement("option"); o.value = v; o.textContent = t; sel.append(o); };
+  if (st && st.passkey && st.passkey.enabled && passkeySupported()) add("passkey", "Passkey");
+  if (st && st.totp && st.totp.enabled) add("totp", "Authenticator app");
+  if (st && st.sms && st.sms.enabled) add("sms", "Text message to " + st.sms.phone);
+  if (st) add("recovery", "Recovery code");
+  return new Promise((resolve) => {
+    const err = (m) => { $("cc-err").textContent = m || ""; $("cc-err").hidden = !m; };
+    const sync = () => { $("cc-send").hidden = sel.value !== "sms"; $("cc-code").value = ""; $("cc-code-box").hidden = sel.value === "passkey"; $("cc-ok").textContent = sel.value === "passkey" ? "Use passkey" : "Confirm"; };
+    const done = (v) => { closeSheet("cc"); $("cc-ok").onclick = $("cc-cancel").onclick = $("cc-close").onclick = $("cc-send").onclick = sel.onchange = $("cc-code").onkeydown = null; resolve(v); };
+    err(st ? "" : "Couldn't check your 2FA setup. Close this and try again.");
+    sel.onchange = sync; sync();
+    openSheet("cc", "cc-code");
+    $("cc-ok").onclick = () => { if (sel.value === "passkey") return done({ method: "passkey" }); const code = $("cc-code").value.trim(); if (!code) return err("Enter the code."); done({ method: sel.value, code }); };
+    $("cc-cancel").onclick = $("cc-close").onclick = () => done(null);
+    $("cc-send").onclick = async () => { err(""); const x = await mfaApi(currentUser, "/mfa/challenge/send"); if (!x.ok) err("Couldn't send the code."); else toast("Code sent to your phone."); };
+    $("cc-code").onkeydown = (e) => { if (e.key === "Enter") $("cc-ok").click(); };
+  });
+}
+// POST that may need a fresh 2FA check. Resolves the mfaApi result, or null if cancelled.
+async function cashFresh(path, body) {
+  let r = await mfaApi(currentUser, path, body);
+  if (r.ok || !r.data || r.data.error !== "fresh_required") return r;
+  const c = await askCashCode();
+  if (!c) return null;
+  if (c.method === "passkey") {
+    try { await passkeySecondFactor(currentUser); } catch { return { ok: false, data: { error: "invalid_code" } }; }
+    return mfaApi(currentUser, path, body);
+  }
+  return mfaApi(currentUser, path, { ...body, ...c });
+}
+function loadPlaidLink() {
+  if (window.Plaid) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = "https://cdn.plaid.com/link/v2/stable/link-initialize.js"; s.async = true;
+    s.onload = () => resolve(); s.onerror = () => reject(new Error("plaid_script"));
+    document.head.append(s);
+  });
+}
+async function cashConnect(mode) {
+  if (cashBusy) return;
+  cashBusy = true; cashErr(""); renderCashCard();
+  const finish = () => { cashBusy = false; renderCashCard(); };
+  try {
+    const r = await cashFresh("/cash/link-token", mode === "update" ? { mode: "update" } : {});
+    if (!r) return finish();
+    if (!r.ok) { cashErr(cashMsg(r.data)); return finish(); }
+    try { await loadPlaidLink(); } catch { cashErr(CASH_ERR.plaid_script); return finish(); }
+    const handler = window.Plaid.create({
+      token: r.data.link_token,
+      onSuccess: async (publicToken, meta) => {
+        cashBusy = true; renderCashCard();
+        try {
+          if (mode === "update") { await cashRefresh(true); return; }
+          const inst = meta && meta.institution && meta.institution.name;
+          const x = await cashFresh("/cash/exchange", { public_token: publicToken, institution: inst || "TD Bank" });
+          if (!x) { cashErr("Cancelled. Tap Connect TD Bank to try again."); return; }
+          if (!x.ok) { cashErr(cashMsg(x.data)); return; }
+          cashView = x.data; cashErr(x.data.balanceError ? cashMsg(x.data.balanceError) : "");
+          toast("TD Bank connected.");
+        } finally { cashBusy = false; renderCashCard(); }
+      },
+      onExit: (err) => { if (err && (err.display_message || err.error_message)) cashErr(String(err.display_message || err.error_message).slice(0, 200)); finish(); },
+    });
+    handler.open();
+  } catch (e) { cashErr(CASH_ERR[e && e.message] || "Couldn't start Plaid Link."); finish(); }
+}
+async function cashRefresh(keepBusy) {
+  if (cashBusy && !keepBusy) return;
+  cashBusy = true; cashErr(""); renderCashCard();
+  try {
+    const r = await mfaApi(currentUser, "/cash/refresh", {});
+    if (r.ok) { cashView = r.data; }
+    else {
+      const msg = cashMsg(r.data);
+      if (r.data && r.data.reconnect) await loadCash();
+      cashErr(msg);
+    }
+  } finally { cashBusy = false; renderCashCard(); }
+}
+async function cashDisconnect() {
+  if (cashBusy) return;
+  if (!confirm("Disconnect TD Bank? This removes the connection and deletes the saved access.")) return;
+  cashBusy = true; cashErr(""); renderCashCard();
+  try {
+    const r = await cashFresh("/cash/disconnect", {});
+    if (!r) return;
+    if (!r.ok) { cashErr(cashMsg(r.data)); return; }
+    cashView = r.data; toast("TD Bank disconnected.");
+  } finally { cashBusy = false; renderCashCard(); }
+}
+function initCashCard() {
+  const on = (id, fn) => { const b = $(id); if (b) b.addEventListener("click", fn); };
+  on("cash-connect", () => cashConnect("connect"));
+  on("cash-reconnect", () => cashConnect("update"));
+  on("cash-refresh", () => cashRefresh());
+  on("cash-disconnect", cashDisconnect);
+  $("cc") && $("cc").addEventListener("click", (e) => { if (e.target === $("cc")) $("cc-cancel").click(); });
 }
 
 
@@ -3294,6 +3452,7 @@ function initWallet() {
   initSwapSend();
   initReceive();
   initCoinCards();
+  initCashCard();
   initCoinbase({ API, authHeaders, openSheet, closeSheet });
   initTransfer();
   loadWalletStars();

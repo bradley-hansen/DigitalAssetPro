@@ -57,6 +57,7 @@ import { createAi } from "./ai.js";
 import { createChart } from "./chart.js";
 import { createWallet, keyAddress, loadConfig as loadWalletConfig, normalizeSolAddress } from "./wallet.js";
 import { createCoinbase, cdpConfigured } from "./coinbase.js";
+import { createPlaidRoutes, plaidConfigured, plaidEnv } from "./plaid.js";
 import { createApprovals } from "./approvals.js";
 import { createActivity, mergeRhTransactions } from "./activity.js";
 import { createAvatar } from "./avatar.js";
@@ -74,7 +75,7 @@ export default {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/health") {
-      return json({ ok: true, phone: !!(env.DAP_TWILIO_ACCOUNT_SID && env.DAP_TWILIO_AUTH_TOKEN), email: !!env.DAP_RESEND_API_KEY, admin: !!env.DAP_FIREBASE_SERVICE_ACCOUNT, snapshot: !!env.DAP_SYNC_TOKEN, mfa: !!(env.DAP_MFA_KEY || env.DAP_OTP_PEPPER || env.DAP_SYNC_TOKEN), orders: true, recs: true, ai: !!env.GEMINI_API_KEY, aiGuard: !!env.GEMINI_GUARD, orderWebhook: !!env.DAP_ORDER_WEBHOOK_URL, walletKey: !!keyAddress(env) && keyAddress(env) !== "invalid", coinbase: cdpConfigured(env), mfaKey: env.DAP_MFA_KEY ? "dedicated" : env.DAP_OTP_PEPPER ? "pepper" : env.DAP_SYNC_TOKEN ? "sync" : "none" }, 200, cors);
+      return json({ ok: true, phone: !!(env.DAP_TWILIO_ACCOUNT_SID && env.DAP_TWILIO_AUTH_TOKEN), email: !!env.DAP_RESEND_API_KEY, admin: !!env.DAP_FIREBASE_SERVICE_ACCOUNT, snapshot: !!env.DAP_SYNC_TOKEN, mfa: !!(env.DAP_MFA_KEY || env.DAP_OTP_PEPPER || env.DAP_SYNC_TOKEN), orders: true, recs: true, ai: !!env.GEMINI_API_KEY, aiGuard: !!env.GEMINI_GUARD, orderWebhook: !!env.DAP_ORDER_WEBHOOK_URL, walletKey: !!keyAddress(env) && keyAddress(env) !== "invalid", coinbase: cdpConfigured(env), plaid: plaidConfigured(env), plaidEnv: plaidEnv(env), mfaKey: env.DAP_MFA_KEY ? "dedicated" : env.DAP_OTP_PEPPER ? "pepper" : env.DAP_SYNC_TOKEN ? "sync" : "none" }, 200, cors);
     }
 
     if (url.pathname.startsWith("/passkey/")) {
@@ -140,6 +141,13 @@ export default {
       if (!ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
       try { return await coinbase.handle(request, url, env, cors, { user: (r) => ownerAuth(r, env, cors) }); }
       catch (err) { console.error("coinbase route error", String(err && err.message || "error").slice(0, 120)); return json({ error: "server_error" }, 500, cors); }
+    }
+
+    if (url.pathname === "/cash/status" || url.pathname === "/cash/link-token" || url.pathname === "/cash/exchange" || url.pathname === "/cash/refresh" || url.pathname === "/cash/disconnect") {
+      // Cash card (TD Bank via Plaid, read only). Owner only; connect/disconnect need a fresh 2FA check. Token stays in KV.
+      if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
+      try { return await plaidRoutes.handle(request, url, env, cors, { user: (r) => ownerAuth(r, env, cors), fresh: (r, claims, body) => mfa.requireFresh(r, env, claims, body, cors) }); }
+      catch (err) { console.error("cash route error", String(err && err.name || "error").slice(0, 60)); return json({ error: "server_error" }, 500, cors); }
     }
 
     if (url.pathname === "/wallet" || url.pathname.startsWith("/wallet/") || url.pathname === "/bot/wallet" || url.pathname.startsWith("/bot/wallet/")) {
@@ -907,6 +915,7 @@ const activity = createActivity({ json });
 const avatar = createAvatar({ json, rateLimit });
 const wallet = createWallet({ json, rateLimit });
 const approvals = createApprovals({ json, rateLimit });
+const plaidRoutes = createPlaidRoutes({ json, rateLimit });
 const coinbase = createCoinbase({ json, rateLimit, loadConfig: loadWalletConfig, normalizeSolAddress });
 let ai;
 const orders = createOrders({ json, rateLimit, onStatus: (env, o) => ai.onStatus(env, o) });
