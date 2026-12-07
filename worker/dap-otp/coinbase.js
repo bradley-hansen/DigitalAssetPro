@@ -1,6 +1,13 @@
 // Coinbase Onramp for the dashboard (Deposit + Buy & Sell buttons). Server side only.
 //
-//   GET  /coinbase/status    owner + 2FA. {configured, options:[...], sell:{supported:false, reason}}
+//   GET  /coinbase/status           owner + 2FA. {configured, options:[...], sell:{supported:false, reason}}
+//   GET  /coinbase/key-permissions  owner + signed-in. Signs a CDP JWT and calls Coinbase
+//                                   GET /api/v3/brokerage/key_permissions. Returns ONLY
+//                                   {can_view, can_trade, can_transfer} and any error code.
+//                                   If can_view is true, also reads GET /v2/accounts (BTC and XRP
+//                                   only) and GET /v2/accounts/:id/addresses and returns those
+//                                   public deposit addresses + network (+ XRP destination tag).
+//                                   Never calls trade or transfer endpoints. Does not save addresses.
 //   POST /coinbase/session   owner + 2FA, browser origin must be digitalassetpro.io.
 //                            {mode:"deposit"|"buy", option:"ETH-base", amountUsd?} -> {ok, url, expiresInSec, destination}
 //                            Builds a CDP session token on the server and returns the Coinbase-hosted Onramp URL.
@@ -96,6 +103,59 @@ export async function buildCdpJwt(keyId, secret, method, host, path, nowSec = Ma
   return input + "." + b64url(await k.sign(enc.encode(input)));
 }
 
+
+const ADV_HOST = "api.coinbase.com";
+const KEY_PERM_PATH = "/api/v3/brokerage/key_permissions";
+const V2_ACCOUNTS = "/v2/accounts";
+const V2_VERSION = "2022-01-07";
+
+function boolOrNull(v) {
+  return v === true ? true : v === false ? false : null;
+}
+
+/** Public deposit addresses for BTC and XRP only. Drops balances and every other currency. */
+export function publicBtcXrpAddresses(accounts, addressLists) {
+  const out = [];
+  const byId = addressLists || {};
+  for (const acct of accounts || []) {
+    const currency = String((acct && (acct.currency || (acct.balance && acct.balance.currency))) || "").toUpperCase();
+    if (currency !== "BTC" && currency !== "XRP") continue;
+    const id = acct && acct.id;
+    const list = (id && byId[id] && (byId[id].data || byId[id])) || [];
+    const rows = Array.isArray(list) ? list : [];
+    for (const row of rows) {
+      if (!row || !row.address) continue;
+      const rec = {
+        currency,
+        address: String(row.address),
+        network: String(row.network || row.network_id || row.resource || "" ) || null,
+      };
+      const tag = row.destination_tag != null && row.destination_tag !== "" ? String(row.destination_tag)
+        : (row.destinationTag != null && row.destinationTag !== "" ? String(row.destinationTag) : null);
+      if (currency === "XRP" && tag) rec.destination_tag = tag;
+      else if (tag) rec.destination_tag = tag;
+      out.push(rec);
+    }
+  }
+  return out;
+}
+
+async function cdpFetch(env, method, host, path, { headers } = {}) {
+  const jwt = await buildCdpJwt(String(env.CDP_API_KEY_ID).trim(), env.CDP_API_KEY_SECRET, method, host, path.split("?")[0]);
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 10000);
+  try {
+    const res = await fetch(`https://${host}${path}`, {
+      method,
+      headers: { Authorization: "Bearer " + jwt, Accept: "application/json", ...(headers || {}) },
+      signal: ctl.signal,
+    });
+    let data = {};
+    try { data = await res.json(); } catch { data = {}; }
+    return { res, data };
+  } finally { clearTimeout(timer); }
+}
+
 export function createCoinbase({ json, rateLimit, loadConfig, normalizeSolAddress }) {
   const evmOk = (a) => /^0x[0-9a-fA-F]{40}$/.test(String(a || ""));
   async function destination(env, family) {
@@ -159,11 +219,67 @@ export function createCoinbase({ json, rateLimit, loadConfig, normalizeSolAddres
     return json({ ok: true, url: `${PAY_URL}?${q}`, expiresInSec: 300, destination: { network: opt.network, asset: opt.asset, address: to, short: short(to) } }, 200, cors);
   }
 
+
+  async function keyPermissions(request, env, cors, a) {
+    if (!(await rateLimit(env, "coinbase-perms:" + a.payload.sub, 10, 3600))) {
+      return json({ error: "rate_limited", can_view: null, can_trade: null, can_transfer: null }, 429, cors);
+    }
+    if (!cdpConfigured(env)) {
+      return json({ error: "coinbase_not_configured", can_view: null, can_trade: null, can_transfer: null }, 503, cors);
+    }
+    let pack;
+    try { pack = await cdpFetch(env, "GET", ADV_HOST, KEY_PERM_PATH); }
+    catch (e) {
+      if (e && e.message === "invalid_key_format") return json({ error: "coinbase_key_invalid", can_view: null, can_trade: null, can_transfer: null }, 500, cors);
+      return json({ error: "coinbase_unreachable", can_view: null, can_trade: null, can_transfer: null }, 502, cors);
+    }
+    const { res, data } = pack;
+    const code = (data && (data.error || data.code || data.error_details || data.message)) || (res && !res.ok ? String(res.status) : null);
+    if (!res.ok) {
+      return json({ error: "coinbase_error", code: code != null ? String(code).slice(0, 80) : String(res.status), can_view: null, can_trade: null, can_transfer: null }, res.status === 401 || res.status === 403 ? 401 : 502, cors);
+    }
+    const can_view = boolOrNull(data && data.can_view);
+    const can_trade = boolOrNull(data && data.can_trade);
+    const can_transfer = boolOrNull(data && data.can_transfer);
+    const body = { can_view, can_trade, can_transfer };
+    if (can_view !== true) return json(body, 200, cors);
+
+    // View-only follow-up: BTC and XRP public deposit addresses. No other currencies, no balances, no saves.
+    try {
+      const acc = await cdpFetch(env, "GET", ADV_HOST, V2_ACCOUNTS + "?limit=100", { headers: { "CB-VERSION": V2_VERSION } });
+      if (!acc.res.ok) {
+        body.addresses_error = String((acc.data && (acc.data.error || acc.data.code || acc.data.message)) || acc.res.status).slice(0, 80);
+        return json(body, 200, cors);
+      }
+      const all = (acc.data && acc.data.data) || [];
+      const wanted = all.filter((a) => {
+        const c = String((a && (a.currency || (a.balance && a.balance.currency))) || "").toUpperCase();
+        return c === "BTC" || c === "XRP";
+      });
+      const lists = {};
+      for (const a2 of wanted) {
+        if (!a2 || !a2.id) continue;
+        const ad = await cdpFetch(env, "GET", ADV_HOST, V2_ACCOUNTS + "/" + encodeURIComponent(a2.id) + "/addresses", { headers: { "CB-VERSION": V2_VERSION } });
+        if (!ad.res.ok) {
+          body.addresses_error = String((ad.data && (ad.data.error || ad.data.code || ad.data.message)) || ad.res.status).slice(0, 80);
+          continue;
+        }
+        lists[a2.id] = ad.data;
+      }
+      body.addresses = publicBtcXrpAddresses(wanted, lists);
+    } catch (e) {
+      if (e && e.message === "invalid_key_format") body.addresses_error = "coinbase_key_invalid";
+      else body.addresses_error = "coinbase_unreachable";
+    }
+    return json(body, 200, cors);
+  }
+
   return {
     async handle(request, url, env, cors, auth) {
       const a = await auth.user(request);
       if (a.response) return a.response;
       if (url.pathname === "/coinbase/status" && request.method === "GET") return status(env, cors);
+      if (url.pathname === "/coinbase/key-permissions" && request.method === "GET") return keyPermissions(request, env, cors, a);
       if (url.pathname === "/coinbase/session" && request.method === "POST") return session(request, env, cors, a);
       return json({ error: "not_found" }, 404, cors);
     },
