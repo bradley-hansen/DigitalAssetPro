@@ -18,8 +18,9 @@ const PENDING_KEY = "cash:link-pending";
 const HOSTS = { sandbox: "sandbox.plaid.com", production: "production.plaid.com" };
 
 export function plaidEnv(env) {
-  const v = String((env && env.PLAID_ENV) || "").trim().toLowerCase();
-  return v === "sandbox" ? "sandbox" : "production";
+  // tolerant of stray quotes, spaces or a pasted "PLAID_ENV=sandbox"; anything that does not name sandbox is production
+  const v = String((env && env.PLAID_ENV) || "").toLowerCase();
+  return /sandbox/.test(v) ? "sandbox" : "production";
 }
 export function plaidConfigured(env) {
   return !!(env && String(env.PLAID_CLIENT_ID || "").trim() && String(env.PLAID_SECRET || "").trim());
