@@ -81,8 +81,9 @@ export const TOKENS = {
     networks: [["bsc", "BSC (BEP-20)"], ["eth", "ETH (ERC-20)"], ["base", "BASE"], ["solana", "SOLANA (SPL)"], ["ton", "TON"]] },
   SHIB: { name: "Shiba Inu", title: "Shiba Inu Wallet", decimals: 18, trade: "eth", gecko: "shiba-inu",
     addrs: { eth: "0x95aD61b0a150d79219dCF64E1E6Cc01f0B64C4cE" }, networks: [["eth", "ETH (ERC-20)"]] },
+  // PEPE on BSC: contract from CoinGecko detail_platforms (binance-smart-chain, 18 decimals). Balance is read-only there; trading stays on Ethereum (trade: "eth").
   PEPE: { name: "Pepe", title: "Pepe Wallet", decimals: 18, trade: "eth", gecko: "pepe",
-    addrs: { eth: "0x6982508145454Ce325dDbE47a25d4ec3d2311933" }, networks: [["eth", "ETH (ERC-20)"]] },
+    addrs: { eth: "0x6982508145454Ce325dDbE47a25d4ec3d2311933", bsc: "0x25d887Ce7a35172C62FeBFD67a1856F20FaEbB00" }, networks: [["eth", "ETH (ERC-20)"], ["bsc", "BSC (BEP-20)"]], noSendOn: ["bsc"] },
   // Coinbase Wrapped BTC on Base: an ERC-20 backed 1:1 by BTC held at Coinbase. NOT native Bitcoin. Priced from BTC spot.
   CBBTC: { name: "Coinbase Wrapped BTC", title: "Coinbase Wrapped BTC on Base", display: "cbBTC", decimals: 8, trade: "base", gecko: "coinbase-wrapped-btc", priceAs: "BTC", noSend: true,
     addrs: { base: BASE_V3.cbbtc }, networks: [["base", "BASE"]] },
@@ -823,7 +824,7 @@ export async function walletView(env) {
       if (chain === "ton") return { chain, label, address: t.ton, explorerName: TOKEN_EXPLORERS.ton[0], explorerUrl: TOKEN_EXPLORERS.ton[1] + t.ton, qty: 0, value: 0, supported: false, tradable: false, note: "TON isn't supported by this EVM wallet" };
       const w = await safe(chain + ":" + sym, () => erc20Balance(chain, t.addrs[chain], addr));
       const qty = w == null ? null : toUnits(w, t.decimals);
-      return { chain, label, address: t.addrs[chain], explorerName: TOKEN_EXPLORERS[chain][0], explorerUrl: TOKEN_EXPLORERS[chain][1] + t.addrs[chain], qty, value: qty != null && tokPx[sym] ? round(qty * tokPx[sym], 2) : null, supported: true, tradable: chain === t.trade };
+      return { chain, label, address: t.addrs[chain], explorerName: TOKEN_EXPLORERS[chain][0], explorerUrl: TOKEN_EXPLORERS[chain][1] + t.addrs[chain], qty, value: qty != null && tokPx[sym] ? round(qty * tokPx[sym], 2) : null, supported: true, tradable: chain === t.trade, ...((t.noSendOn || []).includes(chain) ? { sendable: false } : {}) };
     }));
     // Don't collapse failed reads (null) into 0 — applyLastGood fills those from KV first.
     const known = nets.filter((n) => n.supported && n.qty != null);
@@ -994,6 +995,7 @@ function sendAsset(symbol, chain) {
   if (symbol === ch.native && chain !== "base") return { native: true, decimals: 18 };
   const t = TOKENS[symbol];
   if (t && t.noSend) return null;
+  if (t && (t.noSendOn || []).includes(chain)) return null;   // receive-and-track only on this network (e.g. PEPE on BSC)
   if (t && t.addrs && t.addrs[chain]) return { native: false, decimals: t.decimals, address: t.addrs[chain] };
   return null;
 }

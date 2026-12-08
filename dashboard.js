@@ -1306,7 +1306,21 @@ async function loadWallet() {
 }
 
 
-const CHAIN_BADGE = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana", bitcoin: "BTC", btc: "BTC" };
+const CHAIN_BADGE = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana", bitcoin: "BTC", btc: "BTC" };   // tiny network tags (network names, never tickers; "BTC" is the BTC coin's native tag by the owner's decision)
+const NET_FULL_NAME = { bsc: "BNB Smart Chain (BSC)", eth: "Ethereum", base: "Base", solana: "Solana", bitcoin: "Bitcoin", btc: "Bitcoin" };   // long names: Receive picker, tooltips, Send dropdown
+function netLabelLong(c, sym) { return (sym === "BTC" && btcNetLabel(c, "long")) || NET_FULL_NAME[c] || (CHAIN_INFO[c] && CHAIN_INFO[c].label) || c; }
+function netTagLabel(c, sym) { return (sym === "BTC" && btcNetLabel(c, "tag")) || CHAIN_BADGE[c] || c; }
+// BTC-coin network labels (Bradley, final 2026-12-07). ONE place to swap:
+//   tag  = tiny network tags: Holdings/Watchlist chips, history row chips
+//   long = longer places: Receive picker, Send dropdown, Send/Receive titles, detail-sheet balance split
+// The Bitcoin coin has only two networks: native Bitcoin and cbBTC on Base. No Ethereum/Solana/BSC BTC, no Arbitrum.
+const BTC_NET_LABEL = {
+  bitcoin: { tag: "BTC", long: "BTC" },
+  btc: { tag: "BTC", long: "BTC" },
+  base: { tag: "Base", long: "Base (cbBTC)" },
+};
+const BTC_BASE_RECV_WARN = "Send only cbBTC or ETH on the Base network. Don't send real Bitcoin to this 0x address.";
+function btcNetLabel(chain, kind) { const e = BTC_NET_LABEL[chain]; return e ? e[kind === "tag" ? "tag" : "long"] : ""; }
 const HOME_CHAINS = { BNB: ["bsc"], ETH: ["eth"], SHIB: ["eth"], PEPE: ["eth"], BABYDOGE: ["bsc", "base"], SOL: ["solana"], USDAILY: ["solana"], BTC: ["bitcoin"], CBBTC: ["base"] };
 
 function evmChainsOf(a) {
@@ -1355,39 +1369,49 @@ function assetValueOnChain(a, chain, qty) {
   return n && n.value != null ? n.value : null;
 }
 function badgeChainsFor(a) { return badgeInfoFor(a).chains; }
-// Rule (Bradley, 2026-12-07): a row's tags = the networks where the wallet actually holds qty > 0 of that coin.
-// Held nowhere -> the networks DAP supports for it, shown dimmed/outline (see appendChainBadges).
+// Rule (Bradley, 2026-12-07): every coin row shows a tag for EVERY network the DAP wallet supports for that coin (verified native form or contract).
+// Networks where qty > 0 are bright and solid; networks where he holds 0 are faded (gray, dashed, small "0"). The Receive picker lists the SAME networks in the SAME order
+// (recvNetsForAsset = supportedChainsFor), so the two cannot drift apart. TON stays out (unsupported). Balances are read-only; the merged row sums them.
+function normChain(c) { return c === "btc" ? "bitcoin" : c; }
 function supportedChainsFor(a) {
   const out = [];
-  const add = (c) => { if (c && !out.includes(c) && c !== "ton") out.push(c); };
-  if (a.btcMerge) { add("bitcoin"); add("base"); return out; }
-  if (a.native && a.perChain) { for (const c of Object.keys(a.perChain)) add(c); return out; }
-  if (a.native) { add(a.chain === "btc" ? "bitcoin" : a.chain); for (const c of HOME_CHAINS[a.symbol] || []) add(c); return out; }
-  for (const n of a.networks || []) if (n.supported !== false) add(n.chain);
+  const add = (c) => { c = normChain(c); if (c && !out.includes(c) && c !== "ton") out.push(c); };
+  if (a.btcMerge) { add("bitcoin"); add("base"); }
+  else if (a.native && a.perChain) { for (const c of Object.keys(a.perChain)) add(c); }
+  else if (a.native) { add(a.chain); }
+  else { for (const n of a.networks || []) if (n.supported !== false) add(n.chain); }
   if (!out.length) for (const c of HOME_CHAINS[a.symbol] || []) add(c);
-  return out;
+  const v = walletView;
+  return out.filter((c) => !(c === "solana" && v && !v.solAddress));   // Receive needs a Solana address; no address, no Solana tag/option
 }
-function badgeInfoFor(a) {
+function heldChainsFor(a) {
   const held = [];
   const has = (q) => q != null && Number(q) > 0;
+  const add = (c) => { c = normChain(c); if (c && !held.includes(c)) held.push(c); };
   if (a.btcMerge) {
-    if (has(a.btcMerge.btc.qty)) held.push("bitcoin");
-    if (has(a.btcMerge.cb.qty)) held.push("base");
+    if (has(a.btcMerge.btc.qty)) add("bitcoin");
+    if (has(a.btcMerge.cb.qty)) add("base");
   } else if (a.native && a.perChain) {
-    for (const [c, x] of Object.entries(a.perChain)) if (has(x.qty)) held.push(c);
+    for (const [c, x] of Object.entries(a.perChain)) if (has(x.qty)) add(c);
   } else if (a.native) {
-    if (has(a.qty) && a.chain) held.push(a.chain === "btc" ? "bitcoin" : a.chain);
+    if (has(a.qty) && a.chain) add(a.chain);
   } else {
-    for (const n of a.networks || []) if (n.chain !== "ton" && n.supported && has(n.qty)) held.push(n.chain);
+    for (const n of a.networks || []) if (n.chain !== "ton" && n.supported && has(n.qty)) add(n.chain);
   }
-  if (held.length) return { chains: held, empty: false };
-  return { chains: supportedChainsFor(a), empty: true };
+  return held;
+}
+function badgeInfoFor(a) {
+  const chains = supportedChainsFor(a), held = heldChainsFor(a);
+  return { chains, held, empty: !held.length };
 }
 function appendChainBadges(badges, a) {
   const info = badgeInfoFor(a);
   for (const c of info.chains) {
-    const b = document.createElement("span"); b.className = "chain-badge" + (info.empty ? " empty" : ""); b.textContent = CHAIN_BADGE[c] || c;
-    if (info.empty) b.title = "Not held on this network";
+    const isHeld = info.held.includes(c);
+    const b = document.createElement("span"); b.className = "chain-badge" + (isHeld ? " held" : " empty"); b.dataset.net = c;
+    b.textContent = netTagLabel(c, a.symbol);
+    if (isHeld) b.title = `Held on ${netLabelLong(c, a.symbol)}`;
+    else { const z = document.createElement("small"); z.className = "chain-zero"; z.textContent = "0"; b.append(z); b.title = `Available on ${netLabelLong(c, a.symbol)}, you hold 0`; }
     badges.append(b);
   }
 }
@@ -1829,12 +1853,12 @@ function renderWalletDetail() {
   // Network chips + per-network rows
   const NATIVE_NET_LABEL = { eth: "Ethereum", base: "Base" };
   const nets = a.btcMerge ? [
-      { chain: "bitcoin", label: "Bitcoin (self-custody)", qty: a.btcMerge.btc.qty, value: a.btcMerge.btc.value, supported: true },
-      { chain: "base", label: "Base · cbBTC (Coinbase Wrapped BTC, a token)", qty: a.btcMerge.cb.qty, value: a.btcMerge.cb.value, supported: true },
+      { chain: "bitcoin", label: btcNetLabel("bitcoin", "long"), qty: a.btcMerge.btc.qty, value: a.btcMerge.btc.value, supported: true },
+      { chain: "base", label: btcNetLabel("base", "long"), qty: a.btcMerge.cb.qty, value: a.btcMerge.cb.value, supported: true },
     ]
     : a.native && a.perChain ? Object.entries(a.perChain).map(([c, x]) => ({ chain: c, label: NATIVE_NET_LABEL[c] || c, qty: x.qty, value: x.value, supported: true }))
-    : a.native ? [{ chain: a.chain, label: a.chain === "bsc" ? "BSC (BEP-20)" : a.chain === "solana" ? "Solana" : a.chain === "bitcoin" || a.chain === "btc" ? "Bitcoin" : "ETH (ERC-20)", qty: a.qty, value: a.value, supported: true }] : a.networks || [];
-  const CHIP = { bsc: "BSC", eth: "ETH", base: "BASE", solana: "SOLANA", bitcoin: "BTC", btc: "BTC" };
+    : a.native ? [{ chain: a.chain, label: a.chain === "bsc" ? "BSC (BEP-20)" : a.chain === "solana" ? "Solana" : a.chain === "bitcoin" || a.chain === "btc" ? btcNetLabel("bitcoin", "long") : "ETH (ERC-20)", qty: a.qty, value: a.value, supported: true }] : a.networks || [];
+  const CHIP = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana", bitcoin: "BTC", btc: "BTC" };   // detail-sheet network chips = tiny tag labels
   const chips = $("wd-chips"); chips.replaceChildren();
   chips.hidden = !!a.btcMerge;
   const chipNets = a.symbol === "BABYDOGE" ? ["bsc", "eth", "base", "solana"] : nets.map((n) => n.chain);
@@ -2015,7 +2039,7 @@ function sendAssetList() {
   const out = [];
   for (const n of v.natives || []) if ((n.chain === "bsc" || n.chain === "eth") && Number(n.qty) > 0) out.push({ symbol: n.symbol, chain: n.chain, native: true, address: null, decimals: 18, qty: n.qty, priceUsd: n.priceUsd });
   for (const t of v.tokens || []) for (const net of t.networks || []) {
-    if (!SEND_CHAIN_KEYS.includes(net.chain) || !net.supported || !net.address || !(Number(net.qty) > 0) || t.symbol === "CBBTC") continue;
+    if (!SEND_CHAIN_KEYS.includes(net.chain) || !net.supported || net.sendable === false || !net.address || !(Number(net.qty) > 0) || t.symbol === "CBBTC") continue;   // sendable:false = receive-and-track only (PEPE on BSC)
     out.push({ symbol: t.symbol, chain: net.chain, native: false, address: net.address, decimals: t.decimals, qty: net.qty, priceUsd: t.priceUsd });
   }
   if (v.solAddress && v.solSend && v.solSend.ready) {
@@ -4037,7 +4061,7 @@ function initCashCard() {
 
 /* ------------------------------ receive (local QR, no third-party API) ------------------------------ */
 const RECV_NET = {
-  bsc: { name: "BNB Smart Chain", warn: "Send only BNB Smart Chain (BEP-20) assets here. Don't send Ethereum, Base, Solana, or Bitcoin to this QR." },
+  bsc: { name: "BNB Smart Chain (BSC)", warn: "Send only BNB Smart Chain (BEP-20) assets here. Don't send Ethereum, Base, Solana, or Bitcoin to this QR." },
   eth: { name: "Ethereum", warn: "Send only Ethereum (ERC-20) assets here. Don't send BNB Smart Chain, Base, Solana, or Bitcoin to this QR." },
   base: { name: "Base", warn: "Base network only. Send only ETH or cbBTC (Coinbase Wrapped BTC) on Base here. Don't send Ethereum, BNB Smart Chain, Solana, or real Bitcoin to this QR." },
   solana: { name: "Solana", warn: "Send only Solana assets here. Don't send ETH, BNB, or Bitcoin to this QR." },
@@ -4072,13 +4096,15 @@ function recvAddress(chain) {
   if (chain === "solana") return v.solAddress || "";
   return v.address || "";
 }
+const TOKEN_STD = { bsc: "BEP-20", eth: "ERC-20", base: "ERC-20", solana: "SPL" };
+// Returns the token standard if sym is a token (not the native coin) on chain, else "".
+function recvTokenNetLabel(sym, chain) {
+  const nativeHere = (sym === "BNB" && chain === "bsc") || (sym === "ETH" && (chain === "eth" || chain === "base")) || (sym === "SOL" && chain === "solana");
+  return nativeHere ? "" : (TOKEN_STD[chain] || "");
+}
 function recvNetsForAsset(a) {
   if (!a) return [];
-  if (a.btcMerge) return ["bitcoin", "base"];          // All networks merged BTC row: Bitcoin (self-custody) + cbBTC on Base
-  if (a.native && a.perChain) return Object.keys(a.perChain);
-  if (a.native) return a.chain ? [a.chain] : [];
-  const nets = (a.networks || []).filter((n) => n.supported !== false && RECV_NET[n.chain]).map((n) => n.chain);
-  return nets.length ? nets : (a.tradeChain && RECV_NET[a.tradeChain] ? [a.tradeChain] : []);
+  return supportedChainsFor(a).filter((c) => RECV_NET[c]);   // exactly the row's network tags, same order (test: tags == Receive networks)
 }
 function drawRecvQr(addr) {
   const box = $("rv-qr");
@@ -4099,17 +4125,6 @@ function drawRecvQr(addr) {
 }
 // BTC Receive with both networks (All networks merged BTC row / Bitcoin card under All networks): the Base option is cbBTC on Base.
 function rvBtcNetChoice() { return rv.sym === "BTC" && rv.nets.includes("base") && rv.nets.some((c) => c === "bitcoin" || c === "btc"); }
-// BTC-coin network labels (Bradley, final 2026-12-07). ONE place to swap:
-//   tag  = tiny network tags: Holdings/Watchlist chips, history row chips
-//   long = longer places: Receive picker, Send dropdown, Send/Receive titles, detail-sheet balance split
-// The Bitcoin coin has only two networks: native Bitcoin and cbBTC on Base. No Ethereum/Solana/BSC BTC, no Arbitrum.
-const BTC_NET_LABEL = {
-  bitcoin: { tag: "BTC", long: "BTC" },
-  btc: { tag: "BTC", long: "BTC" },
-  base: { tag: "Base", long: "Base (cbBTC)" },
-};
-const BTC_BASE_RECV_WARN = "Send only cbBTC or ETH on the Base network. Don't send real Bitcoin to this 0x address.";
-function btcNetLabel(chain, kind) { const e = BTC_NET_LABEL[chain]; return e ? e[kind === "tag" ? "tag" : "long"] : ""; }
 function renderRecvSheet() {
   const chain = rv.chain;
   const meta = RECV_NET[chain] || { name: (chain || "").toUpperCase(), warn: "Send only assets for this network here." };
@@ -4133,6 +4148,12 @@ function renderRecvSheet() {
   const btcLbl = rv.sym === "BTC" ? btcNetLabel(chain, "long") : "";
   $("rv-sub").textContent = rv.sym ? `Receive ${rv.sym} on ${btcLbl || meta.name}` : `Receive on ${meta.name}`;
   if (rv.sym === "BTC") $("rv-net-name").textContent = btcLbl || meta.name;
+  // Token on a network where it isn't native (e.g. BABYDOGE on Ethereum, PEPE on BSC): say to send only that token on that network.
+  const tokNet = rv.sym && !xrpMemo && !(rvBtcNetChoice() && chain === "base") && !(rv.sym === "BTC" && (chain === "bitcoin" || chain === "btc")) ? recvTokenNetLabel(rv.sym, chain) : "";
+  if (tokNet) {
+    $("rv-warn").textContent = `Send only ${rv.sym} (${tokNet}) on ${NET_FULL_NAME[chain] || meta.name} here. Don't send any other coin or token, or ${rv.sym} from another network, to this address.`;
+    $("rv-warn").hidden = false;
+  }
   // Base warning only while Base is selected; the Bitcoin warning stays as is.
   if (rvBtcNetChoice() && chain === "base") { $("rv-warn").textContent = BTC_BASE_RECV_WARN; $("rv-warn").hidden = false; }
   if (rvBtcNetChoice() && $("rv-pick-box")) $("rv-pick-box").hidden = chain === "base" || $("rv-pick").options.length < 2;   // BTC address picker only on Bitcoin
