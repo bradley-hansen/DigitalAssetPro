@@ -1400,17 +1400,24 @@ function heldChainsFor(a) {
   }
   return held;
 }
+// Which networks the Wallet network selector is showing. "all" = every network (full tag set, zero tags faded). Any other view is a single network
+// (or the EVM group): only coins held there, amounts/values for that view only, and only that view's tag(s), never faded.
+const EVM_VIEW_CHAINS = ["bsc", "eth", "base"];
+function viewChainsList() { return walletChain === "all" ? null : walletChain === "evm" ? EVM_VIEW_CHAINS : [walletChain]; }
 function badgeInfoFor(a) {
-  const chains = supportedChainsFor(a), held = heldChainsFor(a);
-  return { chains, held, empty: !held.length };
+  const held = heldChainsFor(a), vc = viewChainsList();
+  if (!vc) { const chains = supportedChainsFor(a); return { chains, held, empty: !held.length, all: true }; }
+  const inView = vc.filter((c) => supportedChainsFor(a).includes(c) || (c === "bitcoin" && (a.symbol === "BTC" || a.chain === "bitcoin")));
+  return { chains: inView, held: held.filter((c) => inView.includes(c)), empty: false, all: false };
 }
 function appendChainBadges(badges, a) {
   const info = badgeInfoFor(a);
   for (const c of info.chains) {
     const isHeld = info.held.includes(c);
-    const b = document.createElement("span"); b.className = "chain-badge" + (isHeld ? " held" : " empty"); b.dataset.net = c;
+    const faded = info.all && !isHeld;
+    const b = document.createElement("span"); b.className = "chain-badge" + (faded ? " empty" : " held"); b.dataset.net = c;
     b.textContent = netTagLabel(c, a.symbol);
-    if (isHeld) b.title = `Held on ${netLabelLong(c, a.symbol)}`;
+    if (!faded) b.title = `${isHeld ? "Held" : "Available"} on ${netLabelLong(c, a.symbol)}`;
     else { const z = document.createElement("small"); z.className = "chain-zero"; z.textContent = "0"; b.append(z); b.title = `Available on ${netLabelLong(c, a.symbol)}, you hold 0`; }
     badges.append(b);
   }
@@ -1591,8 +1598,9 @@ async function loadWalletQuotes() {
   return walletQuotesInflight;
 }
 function walletWatchRow(a) {
-  const qtyN = a.qty;
-  const valN = a.value != null ? a.value : (qtyN != null && a.priceUsd != null ? Math.round(Number(qtyN) * Number(a.priceUsd) * 100) / 100 : null);
+  const single = walletChain !== "all" && !!a.symbol && (a.networks || a.native || a.btcMerge);
+  const qtyN = single ? assetQtyOnChain(a, walletChain) : a.qty;   // single-network view: that network's amount only
+  const valN = single ? assetValueOnChain(a, walletChain, qtyN) : (a.value != null ? a.value : (qtyN != null && a.priceUsd != null ? Math.round(Number(qtyN) * Number(a.priceUsd) * 100) / 100 : null));
   const held = qtyN != null && Number(qtyN) > 0;
   const qte = walletQuotes[a.symbol];
   const priceN = (a.priceUsd != null && Number.isFinite(Number(a.priceUsd))) ? Number(a.priceUsd) : (qte && Number.isFinite(qte.price) ? qte.price : null);
@@ -1763,7 +1771,13 @@ function renderWalletBalance(v) {
     $("balance-updated").textContent = v.asOf ? formatEt(v.asOf) + noteW : (noteW ? noteW.slice(3) : "");
     return;
   }
-  const shown = walletAssets(v).filter((a) => assetOnWalletChain(a, walletChain));
+  const singleView = walletChain !== "all";
+  const shown = walletAssets(v).filter((a) => assetOnWalletChain(a, walletChain)).filter((a) => !singleView || Number(assetQtyOnChain(a, walletChain)) > 0);   // single-network view: only coins held on that network
+  if (!shown.length && singleView) {
+    const li = document.createElement("li"); li.className = "muted"; li.style.cursor = "default";
+    li.textContent = `No coins held on ${walletChain === "evm" ? "the EVM networks" : netLabelLong(walletChain)} yet.`;
+    list.appendChild(li);
+  }
   for (const a of shown) {
     const qtyN = assetQtyOnChain(a, walletChain);
     const valN = assetValueOnChain(a, walletChain, qtyN);
@@ -4151,7 +4165,9 @@ function renderRecvSheet() {
   // Token on a network where it isn't native (e.g. BABYDOGE on Ethereum, PEPE on BSC): say to send only that token on that network.
   const tokNet = rv.sym && !xrpMemo && !(rvBtcNetChoice() && chain === "base") && !(rv.sym === "BTC" && (chain === "bitcoin" || chain === "btc")) ? recvTokenNetLabel(rv.sym, chain) : "";
   if (tokNet) {
-    $("rv-warn").textContent = `Send only ${rv.sym} (${tokNet}) on ${NET_FULL_NAME[chain] || meta.name} here. Don't send any other coin or token, or ${rv.sym} from another network, to this address.`;
+    const ra = walletAsset(rv.sym), rn = ra && (ra.networks || []).find((x) => x.chain === chain), ca = rn && rn.address ? ` , contract …${String(rn.address).slice(-7).toLowerCase()}` : "";
+    const wname = chain === "bsc" ? "BNB Smart Chain" : (NET_FULL_NAME[chain] || meta.name);
+    $("rv-warn").textContent = `Only send ${rv.sym} (${tokNet}${ca.replace(" ,", ",")}) on ${wname}. Don't send any other coin or token, or ${rv.sym} from another network, to this address.`;
     $("rv-warn").hidden = false;
   }
   // Base warning only while Base is selected; the Bitcoin warning stays as is.
