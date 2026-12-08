@@ -4099,7 +4099,17 @@ function drawRecvQr(addr) {
 }
 // BTC Receive with both networks (All networks merged BTC row / Bitcoin card under All networks): the Base option is cbBTC on Base.
 function rvBtcNetChoice() { return rv.sym === "BTC" && rv.nets.includes("base") && rv.nets.some((c) => c === "bitcoin" || c === "btc"); }
-function rvBtcBaseLabel(chain) { return rvBtcNetChoice() && chain === "base" ? "cbBTC on Base — send only Base network cbBTC/ETH" : ""; }
+// BTC-coin network labels (Bradley, final 2026-12-07). ONE place to swap:
+//   tag  = tiny network tags: Holdings/Watchlist chips, history row chips
+//   long = longer places: Receive picker, Send dropdown, Send/Receive titles, detail-sheet balance split
+// The Bitcoin coin has only two networks: native Bitcoin and cbBTC on Base. No Ethereum/Solana/BSC BTC, no Arbitrum.
+const BTC_NET_LABEL = {
+  bitcoin: { tag: "BTC", long: "BTC" },
+  btc: { tag: "BTC", long: "BTC" },
+  base: { tag: "Base", long: "Base (cbBTC)" },
+};
+const BTC_BASE_RECV_WARN = "Send only cbBTC or ETH on the Base network. Don't send real Bitcoin to this 0x address.";
+function btcNetLabel(chain, kind) { const e = BTC_NET_LABEL[chain]; return e ? e[kind === "tag" ? "tag" : "long"] : ""; }
 function renderRecvSheet() {
   const chain = rv.chain;
   const meta = RECV_NET[chain] || { name: (chain || "").toUpperCase(), warn: "Send only assets for this network here." };
@@ -4120,8 +4130,11 @@ function renderRecvSheet() {
     memoBox.hidden = !xrpMemo;
     if ($("rv-memo")) $("rv-memo").textContent = xrpMemo || "";
   }
-  $("rv-sub").textContent = rv.sym ? `Receive ${rv.sym} on ${rvBtcBaseLabel(chain) || meta.name}` : `Receive on ${rvBtcBaseLabel(chain) || meta.name}`;
-  if (rvBtcBaseLabel(chain)) $("rv-warn").textContent = "cbBTC on Base — send only Base network cbBTC/ETH. Don't send real Bitcoin (BTC) to this 0x address.";
+  const btcLbl = rv.sym === "BTC" ? btcNetLabel(chain, "long") : "";
+  $("rv-sub").textContent = rv.sym ? `Receive ${rv.sym} on ${btcLbl || meta.name}` : `Receive on ${meta.name}`;
+  if (rv.sym === "BTC") $("rv-net-name").textContent = btcLbl || meta.name;
+  // Base warning only while Base is selected; the Bitcoin warning stays as is.
+  if (rvBtcNetChoice() && chain === "base") { $("rv-warn").textContent = BTC_BASE_RECV_WARN; $("rv-warn").hidden = false; }
   if (rvBtcNetChoice() && $("rv-pick-box")) $("rv-pick-box").hidden = chain === "base" || $("rv-pick").options.length < 2;   // BTC address picker only on Bitcoin
   $("rv-msg").hidden = true;
   const multi = rv.nets.length > 1;
@@ -4137,7 +4150,7 @@ function openReceive({ sym, chain, nets, title } = {}) {
   const sel = $("rv-net");
   sel.replaceChildren();
   for (const c of rv.nets) {
-    const o = document.createElement("option"); o.value = c; o.textContent = rvBtcBaseLabel(c) || ((c === "bitcoin" || c === "btc") && rvBtcNetChoice() ? "Bitcoin (self-custody)" : RECV_NET[c].name); sel.append(o);
+    const o = document.createElement("option"); o.value = c; o.textContent = (rv.sym === "BTC" && btcNetLabel(c, "long")) || RECV_NET[c].name; sel.append(o);   // BTC coin: "BTC" / "Base (cbBTC)"
   }
   sel.value = rv.chain;
   $("rv-title").textContent = title || (sym ? "Receive " + sym : "Receive");
