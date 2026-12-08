@@ -1170,6 +1170,7 @@ function coinQty(n, native, dp) {
   const x = Number(n);
   if (!Number.isFinite(x)) return "—";
   // Show the exact token amount (e.g. 35,293.992095); only huge meme-coin balances drop the decimals. dp lets an 8-decimal coin (cbBTC) show all 8.
+  if (x > 0 && x < 0.000001) return x.toLocaleString("en-US", { maximumSignificantDigits: 4, maximumFractionDigits: 18 });   // dust: never rounds to "0"
   return x.toLocaleString("en-US", { maximumFractionDigits: dp || (native ? 6 : x >= 1e6 ? 0 : 6) });
 }
 function shortAddr(a) { const s = String(a || ""); return s.length > 14 ? s.slice(0, 6) + "…" + s.slice(-4) : s; }
