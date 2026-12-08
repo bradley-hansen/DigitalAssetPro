@@ -983,3 +983,15 @@ body.cm-lock{overflow:hidden}
   .top-row > .balance > #holdings::-webkit-scrollbar-thumb{background:rgba(56,189,248,.45);border-radius:999px}
   .top-row > .balance > #holdings::-webkit-scrollbar-track{background:transparent}
 }
+
+/* On-chain transfer rows (wallet detail): network tag, in/out, TXID with copy */
+.tx-list .tx-type{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.tx-list .chain-badge{font-size:.65rem;font-weight:600;letter-spacing:.02em;color:var(--cyan);border:1px solid rgba(56,189,248,.6);background:rgba(56,189,248,.14);border-radius:999px;padding:1px 6px;line-height:1.3}
+.tx-list .tx-dir{font-size:.74rem;font-weight:700}
+.tx-list .tx-dir.in,.tx-list .tx-amt.in{color:#34d399}
+.tx-list .tx-dir.out,.tx-list .tx-amt.out{color:#f87171}
+.tx-list .tx-kind{font-weight:500;color:var(--muted);font-size:.78rem}
+.tx-list .tx-meta{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px;color:var(--muted);font-size:.74rem}
+.tx-list .tx-meta code{color:var(--fg,#e5e7eb);font-size:.76rem}
+.tx-list .tx-copy{border:1px solid var(--line);background:transparent;color:var(--cyan);border-radius:6px;font-size:.68rem;font-weight:600;padding:1px 7px;margin-left:6px;cursor:pointer}
+.tx-list .tx-copy:hover{background:rgba(56,189,248,.12)}

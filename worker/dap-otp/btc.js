@@ -218,6 +218,11 @@ async function loadConfig(env) {
     return { addresses: list, updatedAt };
   } catch { return { addresses: [], updatedAt: null }; }
 }
+/** Self-custody (non-Coinbase) Bitcoin addresses for the on-chain history. */
+export async function btcSelfAddresses(env) {
+  const c = await loadConfig(env);
+  return (c.addresses || []).filter((e) => e && e.address && !isCoinbaseHeld(e)).map((e) => e.address);
+}
 async function saveConfig(env, addresses, updatedAt) {
   const at = updatedAt || new Date().toISOString();
   await env.OTP_KV.put(CFG_KEY, JSON.stringify({ addresses, updatedAt: at }));

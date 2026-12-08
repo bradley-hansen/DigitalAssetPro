@@ -3348,7 +3348,55 @@ function mergeTxLists(prev, next) {
   for (const t of next) if (t && t.id) byId.set(t.id, t);
   return [...byId.values()].sort((a, b) => (b.at < a.at ? -1 : b.at > a.at ? 1 : 0));
 }
+const TX_EXPLORER_NAME = { bsc: "BscScan", eth: "Etherscan", base: "BaseScan", solana: "Solscan", bitcoin: "mempool.space" };
+function shortHash(h) { const x = String(h || ""); return x.length > 16 ? x.slice(0, 6) + "…" + x.slice(-4) : x; }
+function txAmount(qty, sym) {   // exact on-chain amount, never rounded to 0
+  const x = Number(qty);
+  if (!Number.isFinite(x)) return "—";
+  if (x > 0 && x < 1) return x.toLocaleString("en-US", { maximumSignificantDigits: 9, maximumFractionDigits: 18 });   // e.g. 0.000191703043 ETH
+  return x.toLocaleString("en-US", { maximumFractionDigits: sym === "BTC" || sym === "CBBTC" ? 8 : x >= 1e6 ? 2 : 6 });
+}
+// One on-chain transfer = one row: network tag, in/out, exact amount, time (ET), counterparty, shortened TXID with copy, explorer link.
+function onchainTxRow(t) {
+  const li = document.createElement("li"); li.className = "tx-onchain"; li.dataset.chain = t.chain || ""; li.dataset.tx = t.txHash || "";
+  const dir = t.dir || (t.type === "withdraw" ? "out" : "in");
+  const sym = t.symbol;
+  const left = document.createElement("div");
+  const top = el("div", "tx-type");
+  const tag = el("span", "chain-badge held tx-net", netTagLabel(t.chain, sym === "CBBTC" ? "BTC" : sym)); tag.dataset.net = t.chain || "";
+  tag.title = netLabelLong(t.chain, sym === "CBBTC" ? "BTC" : sym);
+  top.append(tag, el("span", "tx-dir " + dir, dir === "in" ? "↓ In" : "↑ Out"), el("span", "tx-kind", (t.orderType === "swap" ? " Swap" : dir === "in" ? " Received" : " Sent")));
+  left.append(top, el("div", "tx-when", formatEtDateTime(t.at)));
+  const right = document.createElement("div");
+  right.append(el("div", "tx-amt " + dir, `${dir === "in" ? "+" : "−"}${txAmount(t.qty, sym)} ${sym === "CBBTC" ? "cbBTC" : sym}`));
+  const bits = [];
+  if (t.value != null && Number.isFinite(Number(t.value))) bits.push(moneySmall(t.value));
+  if (bits.length) right.append(el("div", "tx-usd", bits.join(" · ")));
+  li.append(left, right);
+  const meta = el("div", "tx-meta");
+  if (t.counterparty) {
+    const cp = el("span", "tx-cp", `${dir === "in" ? "From" : "To"} `); const code = el("code", null, shortAddr(t.counterparty)); code.title = t.counterparty; cp.append(code); meta.append(cp);
+  }
+  if (t.txHash) {
+    const id = el("span", "tx-id", "TXID "); const code = el("code", "tx-hash", shortHash(t.txHash)); code.title = t.txHash; id.append(code);
+    const cb = document.createElement("button"); cb.type = "button"; cb.className = "tx-copy"; cb.textContent = "Copy"; cb.setAttribute("aria-label", "Copy full transaction ID"); cb.dataset.hash = t.txHash;
+    cb.addEventListener("click", async (e) => { e.stopPropagation(); const ok = await copyText(t.txHash); cb.textContent = ok ? "Copied" : "Copy failed"; setTimeout(() => { cb.textContent = "Copy"; }, 1400); });
+    id.append(cb); meta.append(id);
+  }
+  li.append(meta);
+  const foot = el("div", "tx-foot");
+  foot.append(el("span", "tx-status", txStatusLabel(t.status) + (t.stale ? " · last good" : "")));
+  if (t.explorerUrl) {
+    const a = document.createElement("a");
+    a.href = t.explorerUrl; a.target = "_blank"; a.rel = "noopener noreferrer";
+    a.textContent = (TX_EXPLORER_NAME[t.chain] || "Explorer") + " ↗";
+    foot.append(a);
+  }
+  li.append(foot);
+  return li;
+}
 function txRow(t) {
+  if (t.source === "onchain") return onchainTxRow(t);
   const li = document.createElement("li");
   const left = document.createElement("div");
   left.append(el("div", "tx-type", TX_TYPE[t.type] || t.type || "Transfer"), el("div", "tx-when", formatEtDateTime(t.at)));
@@ -3367,24 +3415,33 @@ function txRow(t) {
   if (t.explorerUrl) {
     const a = document.createElement("a");
     a.href = t.explorerUrl; a.target = "_blank"; a.rel = "noopener noreferrer";
-    a.textContent = (t.chain === "bsc" ? "BscScan" : t.chain === "base" ? "BaseScan" : t.chain === "solana" ? "Solscan" : "Etherscan") + " ↗";
+    a.textContent = (TX_EXPLORER_NAME[t.chain] || "Etherscan") + " ↗";
     foot.append(a);
   }
   li.append(foot);
   return li;
+}
+// Wallet detail: only on-chain wallet activity (never Robinhood fills), filtered to the selected network in a single-network view.
+function walletTxFilter(txs) {
+  const vc = viewChainsList();
+  return txs.filter((t) => t.venue !== "robinhood" && (!vc || !t.chain || vc.includes(t.chain === "btc" ? "bitcoin" : t.chain)));
 }
 function renderTxList(prefix, payload) {
   const box = $(prefix + "-tx");
   if (box) box.hidden = false;
   const list = $(prefix + "-tx-list"), empty = $(prefix + "-tx-empty");
   if (!list || !empty) return;
-  const txs = payload && Array.isArray(payload.txs) ? payload.txs : [];
+  const all = payload && Array.isArray(payload.txs) ? payload.txs : [];
+  const txs = prefix === "wd" ? walletTxFilter(all) : all;
   const failed = !!(payload && (payload.error || (payload.errors && payload.errors.length)));
+  const syncing = !!(payload && payload.syncing);
   if (!txs.length) {
     list.hidden = true; list.replaceChildren();
     empty.hidden = false;
-    empty.textContent = failed
-      ? "Couldn't load transactions. Try again in a moment."
+    const vc = prefix === "wd" ? viewChainsList() : null;
+    empty.textContent = syncing ? "Reading the chain history… this fills in over a few seconds."
+      : failed ? "Couldn't load transactions. Try again in a moment."
+      : vc && all.length ? `No transfers on ${walletChain === "evm" ? "the EVM networks" : netLabelLong(walletChain)} yet. Switch to All networks to see the rest.`
       : "No transactions yet.";
     return;
   }
@@ -3392,9 +3449,9 @@ function renderTxList(prefix, payload) {
   list.hidden = false;
   empty.hidden = true;
 }
-async function loadTxHistory(prefix, symbol) {
+async function loadTxHistory(prefix, symbol, tries = 0, keepSeq = 0) {
   symbol = String(symbol || "").trim().toUpperCase().replace(/-USD$/, "");
-  const seq = ++txSeq;
+  const seq = keepSeq || ++txSeq;
   const box = $(prefix + "-tx");
   if (box) box.hidden = false;
   const cached = txCache.get(symbol);
@@ -3417,6 +3474,7 @@ async function loadTxHistory(prefix, symbol) {
     const merged = { ...d, txs: mergeTxLists(cached && cached.txs, d.txs), error: false };
     txCache.set(symbol, merged);
     renderTxList(prefix, merged);
+    if (d.syncing && tries < 8) setTimeout(() => { if (seq === txSeq) loadTxHistory(prefix, symbol, tries + 1, seq); }, 1500);   // the chain history is read in slices: keep going until it's complete
   } catch {
     if (seq !== txSeq) return;
     if (cached && cached.txs && cached.txs.length) renderTxList(prefix, { ...cached, stale: true });
@@ -4337,6 +4395,7 @@ function initWallet() {
       walletChain = next;
       try { localStorage.setItem(WALLET_CHAIN_KEY, walletChain); } catch { /* ignore */ }
       if (acctMode === "wallet" && walletView) renderWalletBalance(walletView);
+      if (wd.open) { const c = txCache.get(wd.sym); if (c) renderTxList("wd", c); }
     });
   }
   if (saved === "wallet") setAcctMode("wallet", { save: false });

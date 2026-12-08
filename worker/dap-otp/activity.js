@@ -10,14 +10,16 @@
 //      Solana: getSignaturesForAddress on the owner and its token accounts (ATAs + getTokenAccountsByOwner), then getTransaction; last-good in KV.
 // Nothing here places, previews, or cancels an order, and nothing calls get_accounts.
 
+import { fetchBinplorerBsc, fetchBitcoinRows, advanceScan } from "./chainhist.js";
+import { btcSelfAddresses } from "./btc.js";
 import { TOKENS, CHAINS, loadConfig, keyAddress, solRpc, normalizeSolAddress, associatedTokenAddress, SPL_TOKEN, SPL_TOKEN_2022, solTokenUsd } from "./wallet.js";
 
 const RH_TX_KEY = "rh:transactions";
 const RH_TX_MAX = 500;
 const WALLET_LIST_KEY = "wallet:orders";
 const DAP_LIST_KEY = "orders:list";
-const CHAIN_CACHE_KEY = (chain, addr) => "activity:chain:" + chain + ":" + String(addr).toLowerCase();
-const LAST_KEY = (symbol) => "activity:lastgood:" + String(symbol || "").toUpperCase();
+const CHAIN_CACHE_KEY = (chain, addr) => "activity:chain:v2:" + chain + ":" + String(addr).toLowerCase();
+const LAST_KEY = (symbol) => "activity:lastgood:v2:" + String(symbol || "").toUpperCase();
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const UA = "dap-otp-activity/1.0 (+https://digitalassetpro.io)";
 
@@ -239,7 +241,7 @@ async function loadJsonList(env, key) {
 }
 
 async function etherscanAccount(base, action, address) {
-  const qs = new URLSearchParams({ module: "account", action, address, sort: "desc", page: "1", offset: "80" });
+  const qs = new URLSearchParams({ module: "account", action, address, sort: "desc", page: "1", offset: "100" });
   const r = await fetch(base + "?" + qs, { headers: { Accept: "application/json", "User-Agent": UA }, signal: AbortSignal.timeout(10000) });
   const text = await r.text();
   if (!r.ok) { const e = new Error("explorer_http_" + r.status); e.status = r.status; throw e; }
@@ -264,7 +266,7 @@ export async function fetchExplorerRows(chain, address) {
     ]);
     const [ext, intern, token] = results.map((r) => r.status === "fulfilled" ? r.value : []);
     if (results.some((r) => r.status === "fulfilled")) {
-      return { ext, intern, token, source: base };
+      return { ext, intern, token, source: base, tokenOk: results[2].status === "fulfilled" };
     }
     lastErr = (results[0].reason || results[1].reason || results[2].reason);
   }
@@ -309,7 +311,7 @@ export async function fetchBlockchairPack(address) {
       isError: "0",
     });
   }
-  return { ext, intern, token: [], source: "blockchair" };
+  return { ext, intern, token: [], source: "blockchair", tokenOk: false };
 }
 
 function tokenByAddress(chain, contract) {
@@ -338,11 +340,11 @@ export function rowsFromExplorer({ chain, address, ext = [], intern = [], token 
     const ts = Number(row.timeStamp);
     if (!hash || !Number.isFinite(ts)) return;
     out.push({
-      id: "onchain:" + chain + ":" + hash + ":" + type + ":" + kind,
-      symbol: nativeSym, type, at: new Date(ts * 1000).toISOString(), qty, price,
+      id: "onchain:" + chain + ":" + hash + ":" + type + ":" + kind + ":" + (row.traceId || row.index || out.length),
+      symbol: nativeSym, type, dir: to === me ? "in" : "out", at: new Date(ts * 1000).toISOString(), qty, price,
       value: price != null ? round(qty * price, 2) : null,
       status: "confirmed", venue: "hot_wallet", source: "onchain", chain,
-      txHash: hash, explorerUrl: EXPLORER_TX[chain] + hash,
+      txHash: hash, explorerUrl: EXPLORER_TX[chain] + hash, counterparty: to === me ? from : to,
     });
   };
   for (const r of ext) pushNative(r, "tx");
@@ -362,35 +364,44 @@ export function rowsFromExplorer({ chain, address, ext = [], intern = [], token 
     const ts = Number(r.timeStamp);
     if (!hash || !Number.isFinite(ts)) continue;
     out.push({
-      id: "onchain:" + chain + ":" + hash + ":" + (to === me ? "in" : "out") + ":" + meta.symbol,
-      symbol: meta.symbol, type: to === me ? "deposit" : "withdraw",
+      id: "onchain:" + chain + ":" + hash + ":" + (to === me ? "in" : "out") + ":" + meta.symbol + ":" + (r.logIndex != null && r.logIndex !== "" ? r.logIndex : out.length),
+      symbol: meta.symbol, type: to === me ? "deposit" : "withdraw", dir: to === me ? "in" : "out",
       at: new Date(ts * 1000).toISOString(), qty, price,
       value: price != null ? round(qty * price, 2) : null,
       status: "confirmed", venue: "hot_wallet", source: "onchain", chain,
-      txHash: hash, explorerUrl: EXPLORER_TX[chain] + hash,
+      txHash: hash, explorerUrl: EXPLORER_TX[chain] + hash, counterparty: to === me ? from : to,
     });
   }
   return out;
 }
 
-async function loadChainActivity(env, chain, address, prices) {
+// fetcher(chain, address, prices) -> rows. Default: the etherscan-compatible explorers (+ a balance-scan fallback if they all fail).
+async function loadChainActivity(env, chain, address, prices, fetcher) {
   const key = CHAIN_CACHE_KEY(chain, address);
   let cached = null;
   try { cached = JSON.parse((await env.OTP_KV.get(key)) || "null"); } catch { cached = null; }
   const fresh = cached && Date.now() - Date.parse(cached.at || 0) < CACHE_TTL_MS && Array.isArray(cached.rows);
   if (fresh) return { rows: cached.rows, stale: false, error: null };
   try {
-    const pack = await fetchExplorerRows(chain, address);
-    const rows = rowsFromExplorer({ chain, address, ext: pack.ext, intern: pack.intern, token: pack.token, prices });
-    const rec = { at: new Date().toISOString(), rows };
-    try { await env.OTP_KV.put(key, JSON.stringify(rec), { expirationTtl: 7 * 86400 }); } catch { /* best effort */ }
-    return { rows, stale: false, error: null };
+    const rows = fetcher ? await fetcher(chain, address, prices) : await explorerRows(chain, address, prices);
+    // Finalized transfers never change: keep every row ever seen, so a later explorer gap can't drop one.
+    const have = new Set(rows.map((r) => r.id));
+    const keep = cached && Array.isArray(cached.rows) ? cached.rows.filter((r) => !have.has(r.id)) : [];
+    const rec = { at: new Date().toISOString(), rows: [...rows, ...keep] };
+    try { await env.OTP_KV.put(key, JSON.stringify(rec), { expirationTtl: 30 * 86400 }); } catch { /* best effort */ }
+    return { rows: rec.rows, stale: false, error: null };
   } catch (e) {
     if (cached && Array.isArray(cached.rows) && cached.rows.length) {
       return { rows: cached.rows.map((r) => ({ ...r, stale: true })), stale: true, error: String(e && e.message || e).slice(0, 80) };
     }
     return { rows: [], stale: false, error: String(e && e.message || e).slice(0, 80) };
   }
+}
+async function explorerRows(chain, address, prices, extra) {
+  const pack = await fetchExplorerRows(chain, address);
+  const rows = rowsFromExplorer({ chain, address, ext: pack.ext, intern: pack.intern, token: pack.token, prices });
+  if (!pack.tokenOk && extra) rows.push(...(await extra()));   // explorer answered without token transfers: read those from the chain
+  return rows;
 }
 
 const SOL_CACHE_KEY = (addr) => "activity:chain:solana:v5:" + String(addr || "");
@@ -568,29 +579,37 @@ async function spotPrices() {
     if (r.ok) { const p = Number((await r.json()).price); if (p > 0) out.SOL = p; }
   } catch { /* next */ }
   try {
+    const r = await fetch("https://api.exchange.coinbase.com/products/BTC-USD/ticker", { headers: { Accept: "application/json", "User-Agent": UA } });
+    if (r.ok) { const p = Number((await r.json()).price); if (p > 0) { out.BTC = p; out.CBBTC = p; } }
+  } catch { /* next */ }
+  try {
     const p = await solTokenUsd("USDAILY");
     if (p > 0) out.USDAILY = p;
   } catch { /* leave unset; rows still show qty */ }
   return out;
 }
 
+// One row per transfer, never grouped. An on-chain transfer is never dropped or merged into another; a DAP wallet order that
+// produced the transfer only lends its label (Swap/Withdraw) and price to it. Duplicate sightings of the same transfer from two
+// sources (explorer + scan) collapse to one.
 export function mergeActivity(rows) {
-  const byId = new Map();
-  const byHash = new Map();
+  const onchain = new Map(), others = new Map();
+  const tkey = (t) => [t.chain, lc(t.txHash), t.symbol, t.dir || t.type, round(Number(t.qty) || 0, 6), lc(t.counterparty)].join("|");
   for (const t of rows) {
     if (!t || !t.id) continue;
-    // Prefer a wallet-order row over a raw on-chain transfer with the same hash (same swap).
-    if (t.txHash) {
-      const prev = byHash.get(lc(t.txHash) + ":" + t.symbol);
-      if (prev && prev.source === "wallet_order" && t.source === "onchain") continue;
-      if (prev && prev.source === "onchain" && t.source === "wallet_order") {
-        byId.delete(prev.id);
-      }
-    }
-    byId.set(t.id, t);
-    if (t.txHash) byHash.set(lc(t.txHash) + ":" + t.symbol, t);
+    if (t.source === "onchain" && t.txHash) { const k = tkey(t); const prev = onchain.get(k); if (!prev || (prev.stale && !t.stale)) onchain.set(k, t); }
+    else others.set(t.id, t);
   }
-  return collapseDapAndRh([...byId.values()]).sort((a, b) => (b.at < a.at ? -1 : b.at > a.at ? 1 : 0));
+  const byHash = new Map();
+  for (const t of onchain.values()) { const k = lc(t.txHash) + ":" + t.symbol; (byHash.get(k) || byHash.set(k, []).get(k)).push(t); }
+  for (const [id, t] of [...others]) {
+    if (t.source !== "wallet_order" || !t.txHash) continue;
+    const hit = byHash.get(lc(t.txHash) + ":" + t.symbol);
+    if (!hit) continue;
+    others.delete(id);   // the on-chain row(s) stand for it
+    for (const o of hit) { o.orderType = o.orderType || t.type; if (o.price == null && t.price != null) { o.price = t.price; o.value = o.value != null ? o.value : round(o.qty * t.price, 2); } }
+  }
+  return collapseDapAndRh([...others.values(), ...onchain.values()]).sort((a, b) => (b.at < a.at ? -1 : b.at > a.at ? 1 : 0));
 }
 
 export async function buildActivity(env, symbol) {
@@ -614,20 +633,37 @@ export async function buildActivity(env, symbol) {
     } catch { /* no key */ }
   }
   const chainRows = [];
-  let chainStale = false;
+  let chainStale = false, syncing = false;
+  const wantSyms = sym === "BTC" ? ["BTC", "CBBTC"] : [sym];   // the Bitcoin coin: self-custody BTC + cbBTC on Base
+  const tokOn = (c) => wantSyms.some((x) => TOKENS[x] && TOKENS[x].addrs && TOKENS[x].addrs[c]);
   if (addr) {
     const wantChains = [];
-    // Only query explorers that actually list this asset. Skip Base by default:
-    // Routescan does not support chain 8453 and the extra calls 429 the shared Worker IP.
-    if (sym === "ETH" || (TOKENS[sym] && TOKENS[sym].addrs && TOKENS[sym].addrs.eth)) wantChains.push("eth");
-    if (sym === "BNB" || (TOKENS[sym] && TOKENS[sym].addrs && TOKENS[sym].addrs.bsc)) wantChains.push("bsc");
-    if (TOKENS[sym] && TOKENS[sym].addrs && TOKENS[sym].addrs.base) wantChains.push("base");
-    const packs = await Promise.all(wantChains.map((c) => loadChainActivity(env, c, addr, prices)));
+    if (sym === "ETH" || tokOn("eth")) wantChains.push("eth");
+    if (sym === "BNB" || tokOn("bsc")) wantChains.push("bsc");
+    if (sym === "ETH" || tokOn("base")) wantChains.push("base");
+    const bscFetch = async (chain, a, pr) => { try { return await fetchBinplorerBsc(a, pr); } catch (e) { const r = await advanceScan({ chain, address: a, prices: pr, budget: 10, env }); if (r.partial) syncing = true; return r.rows; } };
+    const ethFetch = async (chain, a, pr) => { try { return await explorerRows(chain, a, pr, async () => { const r = await advanceScan({ chain, address: a, prices: pr, budget: 12, env }); if (r.partial) syncing = true; return r.rows.filter((x) => x.symbol !== "ETH"); }); } catch (e) { const r = await advanceScan({ chain, address: a, prices: pr, budget: 12, env }); if (r.partial) syncing = true; return r.rows; } };
+    const baseFetch = async (chain, a, pr) => { const r = await advanceScan({ chain, address: a, prices: pr, budget: 22, env }); if (r.partial) syncing = true; if (r.error && !r.rows.length) throw new Error(r.error); return r.rows; };
+    const fetchers = { eth: ethFetch, bsc: bscFetch, base: baseFetch };
+    // Base is scanned incrementally (cache would hide progress): skip the 5-minute row cache while a scan is unfinished.
+    const packs = await Promise.all(wantChains.map(async (c) => {
+      if (c === "base") {   // always advance: a finished scan costs about 4 RPC calls
+        const r = await baseFetch(c, addr, prices).then((rows) => ({ rows, stale: false, error: null })).catch((e) => ({ rows: [], stale: false, error: String(e && e.message || e).slice(0, 80) }));
+        return r;
+      }
+      return loadChainActivity(env, c, addr, prices, fetchers[c]);
+    }));
     for (const p of packs) {
       if (p.error) errors.push(p.error);
       if (p.stale) chainStale = true;
-      for (const row of p.rows) if (row.symbol === sym) chainRows.push(row);
+      for (const row of p.rows) if (wantSyms.includes(row.symbol)) chainRows.push(row);
     }
+  }
+  if (sym === "BTC") {
+    try {
+      const btcAddrs = await btcSelfAddresses(env);
+      for (const a of btcAddrs) chainRows.push(...(await fetchBitcoinRows(a, prices.BTC)));
+    } catch (e) { errors.push(String(e && e.message || e).slice(0, 80)); chainStale = true; }
   }
   const solAddr = normalizeSolAddress(cfg && cfg.solAddress);
   if (solAddr && (sym === "SOL" || (TOKENS[sym] && TOKENS[sym].solana))) {
@@ -655,7 +691,7 @@ export async function buildActivity(env, symbol) {
   if (txs.length && !stale) {
     try { await env.OTP_KV.put(LAST_KEY(sym), JSON.stringify({ at: new Date().toISOString(), txs }), { expirationTtl: 30 * 86400 }); } catch { /* best effort */ }
   }
-  return { symbol: sym, asOf: new Date().toISOString(), txs, stale, errors, address: addr || null };
+  return { symbol: sym, asOf: new Date().toISOString(), txs, stale, errors, address: addr || null, syncing };
 }
 
 export function createActivity({ json }) {
