@@ -2647,8 +2647,16 @@ function closeSend() { if (!sn.open) return; sn.open = false; sn.seq++; clearInt
 function snAsset() { return sendAssetList().find((x) => snKey(x) === sn.key) || null; }
 function snFillAssets() {
   const sel = $("sn-asset"); sel.replaceChildren();
-  for (const x of sendAssetList()) { const o = document.createElement("option"); o.value = snKey(x); o.textContent = `${x.symbol} · ${CHAIN_INFO[x.chain].label}`; sel.append(o); }
+  for (const x of sendAssetList()) { const o = document.createElement("option"); o.value = snKey(x); o.textContent = `${x.symbol} · ${sendNetName(x.chain)} — ${sendAvail(x)} available`; sel.append(o); }
   sel.value = sn.key;
+}
+// Network name for Send titles/options, and the amount that can actually go out: a native coin keeps its gas reserve behind.
+function sendNetName(chain) { return NET_FULL_NAME[chain] || (CHAIN_INFO[chain] || {}).label || chain; }
+function sendAvail(x) {
+  const caps = (walletView || {}).caps || {};
+  const reserve = x.native ? (x.chain === "solana" ? SOL_RESERVE : gasReserveFor(caps, x.chain)) : 0;
+  const n = Math.max(0, Number(x.qty) - reserve);
+  return coinQty(Math.floor(n * 1e8) / 1e8, x.native, x.native ? 6 : 0);
 }
 function snShowStep() { $("sn-form").hidden = sn.step !== "form"; $("sn-confirm").hidden = sn.step !== "confirm"; }
 function snRenderAllow() {
@@ -2745,6 +2753,7 @@ function snRender() {
     const nat = CHAIN_INFO[a.chain].native, reserveN = a.chain === "solana" ? SOL_RESERVE : gasReserveFor(caps, a.chain);
     $("sn-bal").textContent = `Balance: ${fmtCoins(a.qty)} ${a.symbol} on ${CHAIN_INFO[a.chain].label}`;
     $("sn-reserve").textContent = `${reserveN} ${nat}`;
+    $("sn-title").textContent = `Send ${a.symbol} on ${sendNetName(a.chain)}`;
     $("sn-sub").textContent = `From your hot wallet · ${CHAIN_INFO[a.chain].label}`;
     $("sn-to").placeholder = a.chain === "solana" ? "Solana address…" : "0x…";
   }
@@ -2830,11 +2839,12 @@ function snReview() {
   const list = $("sn-review-list"); list.replaceChildren();
   const row = (k, val, cls) => { const d = el("div"); d.append(el("dt", null, k), el("dd", cls || null, val)); list.append(d); };
   const sol = a.chain === "solana";
+  $("sn-confirm-title").textContent = `Review: send ${a.symbol} on ${sendNetName(a.chain)}`;
   row("Asset", `${a.symbol}${a.native ? " (native)" : ""}`);
-  row("Network", CHAIN_INFO[a.chain].label);
+  row("Network", sendNetName(a.chain));
   row("From", sol ? v.solAddress : v.address, "addr");
   row("To", `${c.entry.label}\n${c.to}`, "addr");
-  row("Amount", `${c.raw} ${a.symbol}`);
+  row("Amount", `${c.raw} ${a.symbol} on ${sendNetName(a.chain)}`);
   row("USD value", `≈ ${usdSmall(c.usd)}`);
   row("Est. network fee", `${g.nativeText} ${CHAIN_INFO[a.chain].native}${g.usd != null ? ` (~${feeUsd(g.usd)})` : ""}`);
   if (sol && g.rent > 0) row("Token account rent", `${g.rent} SOL (~${feeUsd(g.rentUsd)}), one time. The recipient has no ${a.symbol} account yet, so this send creates it.`);
@@ -4219,7 +4229,9 @@ function renderRecvSheet() {
     if ($("rv-memo")) $("rv-memo").textContent = xrpMemo || "";
   }
   const btcLbl = rv.sym === "BTC" ? btcNetLabel(chain, "long") : "";
-  $("rv-sub").textContent = rv.sym ? `Receive ${rv.sym} on ${btcLbl || meta.name}` : `Receive on ${meta.name}`;
+  const rvNet = btcLbl || meta.name;
+  if (rv.sym) $("rv-title").textContent = rvNet === rv.sym ? `Receive ${rv.sym}` : `Receive ${rv.sym} on ${rvNet}`;   // the network is always in the title ("Receive BABYDOGE on Base")
+  $("rv-sub").textContent = rv.sym ? `Network: ${rvNet} · scan or copy this address` : `Receive on ${meta.name}`;
   if (rv.sym === "BTC") $("rv-net-name").textContent = btcLbl || meta.name;
   // Token on a network where it isn't native (e.g. BABYDOGE on Ethereum, PEPE on BSC): say to send only that token on that network.
   const tokNet = rv.sym && !xrpMemo && !(rvBtcNetChoice() && chain === "base") && !(rv.sym === "BTC" && (chain === "bitcoin" || chain === "btc")) ? recvTokenNetLabel(rv.sym, chain) : "";
