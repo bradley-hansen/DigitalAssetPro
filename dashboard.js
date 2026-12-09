@@ -1270,7 +1270,7 @@ function mergeWalletView(prev, next) {
 }
 
 async function loadWallet() {
-  if (acctMode === "wallet") { loadBtc(); loadXrp(); loadXrpHot(); loadDoge(); loadCash(); }
+  if (acctMode === "wallet") { loadBtc(); loadXrp(); loadXrpHot(); loadDoge(); loadCash(); loadRequestSenders(); }
   const seq = ++walletSeq;
   const had = !!(walletView && walletView.address);
   if (acctMode === "wallet" && had) {
@@ -2295,7 +2295,7 @@ let serverSkewMs = 0;
 const nowMs = () => Date.now() + serverSkewMs;
 function allowEntries(chain) {
   const list = (walletView && walletView.allowlist) || [];
-  return list.filter((e) => !chain || e.chain === chain).map((e) => ({ ...e, left: Date.parse(e.usableAt) - nowMs() }));
+  return list.filter((e) => (!chain || e.chain === chain) && !requestSenders.has(String(e.address || "").toLowerCase())).map((e) => ({ ...e, left: Date.parse(e.usableAt) - nowMs() }));
 }
 
 const feeUsd = (n) => (Number(n) < 0.01 ? "$" + Number(n).toFixed(4) : money(Number(n)));
@@ -3496,6 +3496,66 @@ function onchainTxRow(t) {
   li.append(foot);
   return li;
 }
+/* ------------------------------ Requests folder (inside each History section) ------------------------------ */
+// The Worker sorts on-chain transfers: dust, unknown/spam tokens and look-alike senders go to Requests; the owner can move any item
+// either way (stored by the Worker). Senders of items still in Requests are never offered as a send-to address.
+let requestSenders = new Set();
+function noteRequestSenders(list) { if (Array.isArray(list)) requestSenders = new Set(list.map((a) => String(a || "").toLowerCase())); }
+async function loadRequestSenders() {
+  try {
+    const r = await fetch(API + "/activity/requests?t=" + Date.now(), { headers: await authHeaders(), cache: "no-store" });
+    if (r.ok) noteRequestSenders((await r.json().catch(() => ({}))).requestSenders);
+  } catch { /* keeps the last list */ }
+}
+const isRequestTx = (t) => !!t && t.bucket === "requests";
+function markMoved(key, bucket) {   // the same item may sit in several cached lists (per coin, BTC/XRP cards)
+  const fix = (t) => { if (t && t.requestKey === key && t.bucket !== bucket) { t.moved = !t.moved; t.bucket = bucket; } };
+  for (const v of txCache.values()) (v.txs || []).forEach(fix);
+  if (typeof btcView !== "undefined" && btcView && Array.isArray(btcView.txs)) btcView.txs.forEach(fix);
+  if (typeof xrpView !== "undefined" && xrpView && Array.isArray(xrpView.txs)) xrpView.txs.forEach(fix);
+}
+function reqMoveBtn(t, bucket, rerender) {
+  const b = document.createElement("button"); b.type = "button"; b.className = "tx-move";
+  b.textContent = bucket === "history" ? "Move to History" : "Move to Requests";
+  b.addEventListener("click", async (e) => {
+    e.stopPropagation(); b.disabled = true; b.textContent = "Moving…";
+    try {
+      const r = await fetch(API + "/activity/requests", { method: "POST", headers: { ...(await authHeaders()), "Content-Type": "application/json" }, body: JSON.stringify({ key: t.requestKey, bucket, counterparty: t.counterparty || "" }) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.ok) throw new Error(d.error || String(r.status));
+      noteRequestSenders(d.requestSenders);
+      markMoved(t.requestKey, bucket);
+      rerender();
+    } catch { b.disabled = false; b.textContent = "Couldn't move. Try again"; }
+  });
+  return b;
+}
+// History rows go in the list; Requests rows go in a collapsed folder right under it. rowFn builds one row; rerender repaints after a move.
+function paintTxWithRequests(prefix, list, empty, rows, rowFn, rerender, emptyText) {
+  const hist = rows.filter((t) => !isRequestTx(t)), reqs = rows.filter(isRequestTx);
+  const decorate = (t, li, inRequests) => {
+    if (!t.requestKey) return li;
+    const meta = el("div", "tx-req-meta");
+    if (inRequests) meta.append(el("span", "tx-req-why", t.requestReason || "Not recognized"), el("span", "tx-req-warn", "Don't send to this address"));
+    if (inRequests) meta.append(reqMoveBtn(t, "history", rerender));
+    else if (t.moved) meta.append(reqMoveBtn(t, "requests", rerender));
+    if (meta.childNodes.length) li.append(meta);
+    return li;
+  };
+  if (hist.length) { list.replaceChildren(...hist.map((t) => decorate(t, rowFn(t), false))); list.hidden = false; empty.hidden = true; }
+  else { list.hidden = true; list.replaceChildren(); empty.hidden = false; empty.textContent = emptyText; }
+  let box = $(prefix + "-tx-req");
+  if (!reqs.length) { if (box) box.hidden = true; return; }
+  if (!box) {
+    box = document.createElement("details"); box.id = prefix + "-tx-req"; box.className = "tx-req";
+    box.append(document.createElement("summary"), el("p", "muted small tx-req-note", "Transfers we didn't recognize: dust, unknown tokens and look-alike senders (often address poisoning). Never send to these addresses. Move an item to History if it's yours."));
+    const ul = document.createElement("ul"); ul.className = "tx-list tx-req-list"; box.append(ul);
+    list.after(box);
+  }
+  box.hidden = false;
+  box.querySelector("summary").textContent = `Requests (${reqs.length})`;
+  box.querySelector("ul").replaceChildren(...reqs.map((t) => decorate(t, rowFn(t), true)));
+}
 function txRow(t) {
   if (t.source === "onchain") return onchainTxRow(t);
   const li = document.createElement("li");
@@ -3542,19 +3602,13 @@ function renderTxList(prefix, payload) {
   const txs = walletHist ? walletTxFilter(all) : all;
   const failed = !!(payload && (payload.error || (payload.errors && payload.errors.length)));
   const syncing = !!(payload && payload.syncing);
-  if (!txs.length) {
-    list.hidden = true; list.replaceChildren();
-    empty.hidden = false;
-    const vc = walletHist ? viewChainsList() : null;
-    empty.textContent = syncing ? "Reading the chain history… this fills in over a few seconds."
-      : failed ? "Couldn't load transactions. Try again in a moment."
-      : vc && all.length ? `No transfers on ${walletChain === "evm" ? "the EVM networks" : netLabelLong(walletChain)} yet. Switch to All networks to see the rest.`
-      : "No transactions yet.";
-    return;
-  }
-  list.replaceChildren(...txs.map(txRow));
-  list.hidden = false;
-  empty.hidden = true;
+  if (payload && payload.requestSenders) noteRequestSenders(payload.requestSenders);
+  const vc = walletHist ? viewChainsList() : null;
+  const emptyText = syncing ? "Reading the chain history… this fills in over a few seconds."
+    : failed ? "Couldn't load transactions. Try again in a moment."
+    : vc && all.length ? `No transfers on ${walletChain === "evm" ? "the EVM networks" : netLabelLong(walletChain)} yet. Switch to All networks to see the rest.`
+    : "No transactions yet.";
+  paintTxWithRequests(prefix, list, empty, txs, txRow, () => renderTxList(prefix, payload), emptyText);
 }
 async function loadTxHistory(prefix, symbol, tries = 0, keepSeq = 0) {
   symbol = String(symbol || "").trim().toUpperCase().replace(/-USD$/, "");
@@ -3773,14 +3827,8 @@ function renderBtcCard() {
   if (code) { code.textContent = shortAddr(v.address); code.title = v.address; code.dataset.full = v.address; }
   const txs = Array.isArray(v.txs) ? v.txs : [];
   const list = $("btc-tx-list"), empty = $("btc-tx-empty");
-  if (!txs.length) {
-    list.hidden = true; list.replaceChildren();
-    empty.hidden = false;
-    empty.textContent = (v.errors || []).includes("transactions") ? "Couldn't load transactions. Try again in a moment." : "No transactions yet.";
-  } else {
-    list.replaceChildren(...txs.map(btcTxRow));
-    list.hidden = false; empty.hidden = true;
-  }
+  if (v.requestSenders) noteRequestSenders(v.requestSenders);
+  paintTxWithRequests("btc", list, empty, txs, btcTxRow, renderBtcCard, (v.errors || []).includes("transactions") ? "Couldn't load transactions. Try again in a moment." : "No transactions yet.");
   const bits = [];
   if (v.balance && v.balance.pendingSats) bits.push(`${btcFmt(Math.abs(v.balance.pendingBtc))} BTC ${v.balance.pendingSats > 0 ? "incoming" : "outgoing"} (unconfirmed)`);
   if (v.priceUsd) bits.push(`BTC ${money(v.priceUsd)}`);
@@ -3892,18 +3940,12 @@ function renderXrpCard() {
   if (code) { code.textContent = shortAddr(v.address); code.title = v.address; code.dataset.full = v.address; }
   const txs = Array.isArray(v.txs) ? v.txs : [];
   const list = $("xrp-tx-list"), empty = $("xrp-tx-empty");
-  if (!txs.length) {
-    list.hidden = true; list.replaceChildren();
-    empty.hidden = false;
-    const elsewhere = (coinEntries(v).length && coinEntries(v).every((e) => e.balanceHeldElsewhere || e.memo)) || shared;
-    const places = [...new Set(coinEntries(v).map((e) => (e.heldAt && String(e.heldAt).trim()) || "").filter(Boolean))];
-    empty.textContent = elsewhere
-      ? ("Activity is at " + (places.join(" and ") || place) + "; it isn't listed here.")
-      : ((v.errors || []).includes("transactions") ? "Couldn't load transactions. Try again in a moment." : "No transactions yet.");
-  } else {
-    list.replaceChildren(...txs.map(xrpTxRow));
-    list.hidden = false; empty.hidden = true;
-  }
+  const elsewhere = (coinEntries(v).length && coinEntries(v).every((e) => e.balanceHeldElsewhere || e.memo)) || shared;
+  const places = [...new Set(coinEntries(v).map((e) => (e.heldAt && String(e.heldAt).trim()) || "").filter(Boolean))];
+  if (v.requestSenders) noteRequestSenders(v.requestSenders);
+  paintTxWithRequests("xrp", list, empty, txs, xrpTxRow, renderXrpCard, elsewhere
+    ? ("Activity is at " + (places.join(" and ") || place) + "; it isn't listed here.")
+    : ((v.errors || []).includes("transactions") ? "Couldn't load transactions. Try again in a moment." : "No transactions yet."));
   const bits = [];
   if (v.priceUsd) bits.push(`XRP ${money(v.priceUsd)}`);
   if (v.asOf) bits.push(formatEt(v.asOf));

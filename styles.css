@@ -1009,3 +1009,11 @@ body.cm-lock{overflow:hidden}
 /* XRP Hot Wallet history: unrequested dust payments are flagged until the Requests folder takes them */
 .tx-list li.tx-dust{opacity:.75}
 .tx-dust-flag{margin-left:6px;font-size:11px;font-weight:600;color:#f59e0b;border:1px dashed rgba(245,158,11,.6);border-radius:6px;padding:0 5px}
+/* Requests folder inside each History section (dust, unknown tokens, look-alike senders) */
+.tx-req{margin-top:10px;border:1px dashed var(--line);border-radius:10px;padding:6px 10px}
+.tx-req summary{cursor:pointer;font-size:.8rem;font-weight:600;color:var(--muted)}
+.tx-req .tx-req-note{margin:6px 0}
+.tx-req-list li{opacity:.85}
+.tx-req-meta{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;font-size:.72rem;color:var(--muted)}
+.tx-req-warn{color:#f59e0b;font-weight:600}
+.tx-move{font-size:.72rem;padding:2px 8px;border-radius:6px;border:1px solid var(--line);background:transparent;color:inherit;cursor:pointer}
