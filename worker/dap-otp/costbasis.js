@@ -85,7 +85,9 @@ const isCounted = (r) => r && r.source === "onchain" && r.txHash && r.symbol && 
  * entry = { symbol, chain, remainingQty, remainingCostUsd, avgCost, usd (= remainingCostUsd, null when any receive is unpriced), receipts, sends, unpriced }
  */
 export async function computeCostBasis(rows, { recorded = {}, store = { prices: {}, dirty: false }, maxFetch = 24 } = {}) {
-  const list = (Array.isArray(rows) ? rows : []).filter(isCounted);
+  // Solana rows (SOL, USDAILY) carry type "deposit"/"withdraw" but no dir; read the direction from type when dir is missing.
+  const withDir = (r) => (r && r.dir == null && (r.type === "deposit" || r.type === "withdraw")) ? { ...r, dir: r.type === "withdraw" ? "out" : "in" } : r;
+  const list = (Array.isArray(rows) ? rows : []).map(withDir).filter(isCounted);
   const ins = list.filter((r) => r.dir === "in" && r.bucket !== "requests");
   const need = new Map();
   for (const r of ins) {
