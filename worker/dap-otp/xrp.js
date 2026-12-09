@@ -592,7 +592,7 @@ export async function readXrpHotView(env) {
   try { cached = JSON.parse((await env.OTP_KV.get(HOT_LAST_KEY)) || "null"); } catch { cached = null; }
   if (cached && cached.address === XRP_HOT_ADDRESS && Date.now() - Date.parse(cached.asOf || 0) < HOT_TTL_MS) {
     const cv = cached.vault;
-    if (cv && cv.address === XRP_VAULT_ADDRESS && Date.now() - Date.parse(cv.asOf || 0) < HOT_TTL_MS) return cached;
+    if (cv && cv.address === XRP_VAULT_ADDRESS && Array.isArray(cv.txs) && Date.now() - Date.parse(cv.asOf || 0) < HOT_TTL_MS) return cached;
     return { ...cached, vault: await readXrpVaultPart(env) };
   }
   const errors = [];
@@ -636,10 +636,12 @@ export async function readXrpVaultPart(env, shared = {}) {
   let cached = null;
   try { cached = JSON.parse((await env.OTP_KV.get(VAULT_LAST_KEY)) || "null"); } catch { cached = null; }
   if (cached && cached.address !== XRP_VAULT_ADDRESS) cached = null;
-  if (cached && Date.now() - Date.parse(cached.asOf || 0) < HOT_TTL_MS) return cached;
+  if (cached && Array.isArray(cached.txs) && Date.now() - Date.parse(cached.asOf || 0) < HOT_TTL_MS) return cached;
   const errors = [];
   let info = null, activated = true, reserve = shared.reserve || null, price = shared.price > 0 ? shared.price : null;
+  let histRows = null, histFailed = false;
   const jobs = [
+    fetchXrpHotRows(XRP_VAULT_ADDRESS, null).then((rows) => { histRows = rows; }).catch(() => { histFailed = true; }),
     rpc("account_info", { account: XRP_VAULT_ADDRESS, ledger_index: "validated", strict: true }).then((r) => { info = r; })
       .catch((e) => { if (e && e.message === "actNotFound") activated = false; else errors.push("balance"); }),
   ];
@@ -663,7 +665,17 @@ export async function readXrpVaultPart(env, shared = {}) {
     sendEnabled: XRP_SEND_ENABLED, sendNote: XRP_SEND_OFF, receiveNote: XRP_RECV_NOTE, destinationTagNeeded: false,
     balanceFailed: !okBal, stale: !okBal && !!prevOk, errors: [...new Set(errors)], asOf: new Date().toISOString(),
   };
-  if (okBal) { try { await env.OTP_KV.put(VAULT_LAST_KEY, JSON.stringify(part), { expirationTtl: 30 * 86400 }); } catch { /* best effort */ } }
+  // Vault history: its own account_tx rows, tagged for the Requests folder (dust) exactly like the Hot Wallet. Never merged into the Hot Wallet history.
+  let txs = null, requestSenders = null;
+  if (!histFailed && Array.isArray(histRows)) {
+    const own = histRows.map((r) => ({ ...r, venue: "vault", wallet: XRP_LABELS.vault }));
+    try { const t = await applyRequests(env, own, { chain: "xrpl", sym: "XRP", own: [XRP_VAULT_ADDRESS] }); txs = t.rows; requestSenders = t.requestSenders; }
+    catch { txs = own; }
+  } else if (cached && Array.isArray(cached.txs)) { txs = cached.txs.map((r) => ({ ...r, stale: true })); requestSenders = cached.requestSenders || null; }
+  if (txs) { part.txs = txs; if (requestSenders) part.requestSenders = requestSenders; }
+  part.historyFailed = histFailed && !txs;
+  part.historyStale = histFailed && !!txs;
+  if (okBal && !histFailed) { try { await env.OTP_KV.put(VAULT_LAST_KEY, JSON.stringify(part), { expirationTtl: 30 * 86400 }); } catch { /* best effort */ } }
   return part;
 }
 

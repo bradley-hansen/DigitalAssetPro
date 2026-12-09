@@ -234,6 +234,9 @@
             <button type="button" id="xrp-vault-send" class="cb-btn" disabled aria-describedby="xrp-vault-note">Send</button>
           </div>
           <p class="muted small coin-note" id="xrp-vault-note">XRP sends aren't turned on yet</p>
+          <h4 class="coin-sub">Recent transactions</h4>
+          <p class="muted small" id="xrp-vault-tx-empty">Loading…</p>
+          <ul class="tx-list" id="xrp-vault-tx-list" hidden></ul>
         </section>
 
         <section class="card" id="chart-card" aria-label="Balance growth">
@@ -747,6 +750,6 @@
   </div>
   <div class="toast" id="toast" role="status" hidden></div>
   <script src="qrcode-generator.js?v=55"></script>
-  <script type="module" src="dashboard.js?v=93"></script>
+  <script type="module" src="dashboard.js?v=94"></script>
 </body>
 </html>

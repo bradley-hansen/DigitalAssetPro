@@ -2029,11 +2029,12 @@ function renderWalletDetail() {
     if (n.version) { li.dataset.version = n.version; li.classList.add("xrp-version"); }
     const l = el("span"); l.append(el("span", "net", n.label));
     if (!n.supported) l.append(el("div", "na", n.note || "Not supported in this wallet"));
+    else if (n.version === "vault") { const vst = xrpVaultStatus(); l.append(xrpVaultAddrLine("xv-addr"), el("div", "na xv-status", vst.status)); }
     else if (n.note) l.append(el("div", "na", n.note));
     else if (n.tradable) l.append(el("div", "na", "Buy / Sell here"));
     const r = el("span", "r");
     if (n.version) {   // XRP versions: real numbers only; a dash (never a made-up figure) when there is none
-      if (n.version === "vault") { /* not set up yet: no balance, no numbers */ }
+      if (n.version === "vault") { const vr = xrpVaultStatus().right; if (vr) r.append(el("span", null, vr)); }
       else if (n.qty == null) r.append(el("span", null, "—"));
       else { if (coinQty(n.qty, true, 6) !== posQty) r.append(el("span", null, `${coinQty(n.qty, true, 6)} XRP`)); r.append(el("small", null, n.value == null ? "—" : money(n.value))); }   // the Hot Wallet amount is shown once, in "Your position"
       li.append(l, r); ul.append(li); continue;
@@ -3638,6 +3639,8 @@ function markMoved(key, bucket) {   // the same item may sit in several cached l
   for (const v of txCache.values()) (v.txs || []).forEach(fix);
   if (typeof btcView !== "undefined" && btcView && Array.isArray(btcView.txs)) btcView.txs.forEach(fix);
   if (typeof xrpView !== "undefined" && xrpView && Array.isArray(xrpView.txs)) xrpView.txs.forEach(fix);
+  if (typeof xrpVaultTxsLast !== "undefined" && xrpVaultTxsLast && Array.isArray(xrpVaultTxsLast.txs)) xrpVaultTxsLast.txs.forEach(fix);
+  if (typeof xrpHotView !== "undefined" && xrpHotView && xrpHotView.vault && Array.isArray(xrpHotView.vault.txs)) xrpHotView.vault.txs.forEach(fix);
 }
 function reqMoveBtn(t, bucket, rerender) {
   const b = document.createElement("button"); b.type = "button"; b.className = "tx-move";
@@ -3802,7 +3805,7 @@ function xrpVersionRows() {
   const cb = xrpCoinbaseVersion();
   return [
     { chain: "xrpl", version: "hot", label: XRP_LABEL.hot, qty: h.qty != null ? Number(h.qty) : null, value: h.valueUsd != null ? Number(h.valueUsd) : null, supported: true, note: hotNote },
-    { chain: "xrp-vault", version: "vault", label: XRP_LABEL.vault, qty: null, value: null, supported: true, note: "Not set up yet" },
+    { chain: "xrp-vault", version: "vault", label: XRP_LABEL.vault, qty: null, value: null, supported: true, note: "" },   // filled in below from xrpVaultStatus(), same as the chart-window row and the main-page card
     { chain: "xrp-coinbase", version: "coinbase", label: XRP_LABEL.coinbase, qty: cb.qty, value: cb.qty != null ? (cb.value != null ? cb.value : null) : null, supported: true, note: cb.note },
   ];
 }
@@ -3856,6 +3859,23 @@ function renderXrpVaultCard() {
   if (st.big) { bal.textContent = st.big; if (usd) usd.textContent = st.usd || ""; if (note) { note.textContent = st.status; note.hidden = false; } }
   else { bal.textContent = st.status; if (usd) usd.textContent = ""; if (note) { note.textContent = ""; note.hidden = true; } }
 }
+// XRP Vault card: its own history (read-only, public XRP Ledger account_tx via the Worker), with the collapsed Requests folder for dust, same row style as the Hot Wallet.
+let xrpVaultTxsLast = null;
+function renderXrpVaultHistory() {
+  const list = $("xrp-vault-tx-list"), empty = $("xrp-vault-tx-empty");
+  if (!list || !empty) return;
+  const v = xrpHotView && xrpHotView.vault && xrpHotView.vault.address === XRP_VAULT_ADDRESS ? xrpHotView.vault : null;
+  if (v && Array.isArray(v.txs)) xrpVaultTxsLast = v;
+  const src = v && Array.isArray(v.txs) ? v : xrpVaultTxsLast;
+  if (!src) {
+    list.hidden = true; list.replaceChildren(); empty.hidden = false;
+    empty.textContent = (v && v.historyFailed) || xrpVaultLoadFailed ? "Couldn't load transactions. Try again in a moment." : "Loading transactions…";
+    const box = $("xrp-vault-tx-req"); if (box) box.hidden = true;
+    return;
+  }
+  if (src.requestSenders) noteRequestSenders(src.requestSenders);
+  paintTxWithRequests("xrp-vault", list, empty, src.txs, onchainTxRow, renderXrpVaultHistory, "No transactions yet.");
+}
 async function loadXrpHot() {
   const seq = ++xrpHotSeq;
   try {
@@ -3869,7 +3889,7 @@ async function loadXrpHot() {
     if (seq !== xrpHotSeq) return;
     xrpVaultLoadFailed = true;
     if (xrpHotView) xrpHotView = { ...xrpHotView, errors: ["balance"], stale: true, ...(xrpHotView.vault ? { vault: { ...xrpHotView.vault, stale: true } } : {}) };   // keep the last good balance, flagged
-    if (acctMode === "wallet") renderXrpVaultCard();
+    if (acctMode === "wallet") { renderXrpVaultCard(); renderXrpVaultHistory(); }
     return;
   }
   if (acctMode === "wallet") {
@@ -3877,6 +3897,7 @@ async function loadXrpHot() {
     if (wd.open && wd.sym === "XRP") renderWalletDetail();
     if (cm.open && cm.wallet && cm.sym === "XRP") renderXrpVersions(cm.sym, true);
     renderXrpVaultCard();
+    renderXrpVaultHistory();
   }
 }
 let tonView = null, tonSeq = 0;   // TON + $MISSION: view-only (public address, balances, prices from the Worker); no TON wallet yet; no key, sends off
@@ -3890,7 +3911,7 @@ function btcFmt(n) {
 function syncCoinCards() {
   const on = acctMode === "wallet";
   for (const id of ["btc-card", "xrp-card", "xrp-vault-card", "cash-card"]) { const c = $(id); if (c) c.hidden = !on; }
-  if (on) renderXrpVaultCard();
+  if (on) { renderXrpVaultCard(); renderXrpVaultHistory(); }
 }
 
 function coinEntries(v) {
