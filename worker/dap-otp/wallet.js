@@ -99,7 +99,7 @@ export const TOKEN_EXPLORERS = { bsc: ["BscScan", "https://bscscan.com/token/"],
 export const DEFAULT_CONFIG = { address: null, solAddress: null, maxTradeUsd: 25, maxDailyUsd: 50, slippagePct: 3, gasReserveBnb: 0.002, gasReserveEth: 0.002, gasReserveBase: 0.0005, costBasisUsd: {} };
 const HARD = { maxTradeUsd: 100, maxDailyUsd: 250, slippagePct: 15 };   // config ceilings
 const CFG_KEY = "wallet:config", LIST_KEY = "wallet:orders", POS_KEY = "wallet:positions", WATCH_KEY = "wallet:watchlist";
-const WATCH_SYMS = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "BTC", "CBBTC", "DOGE", "USDAILY"];
+const WATCH_SYMS = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "BTC", "CBBTC", "DOGE", "XRP", "USDAILY"];
 const ACTIVE = ["executing", "approving", "submitted", "swapping"];          // "swapping": THORChain deposit confirmed, BTC not out yet
 const SPENT = ["executing", "approving", "submitted", "swapping", "confirmed", "refunded"];
 
@@ -1919,7 +1919,7 @@ export function createWallet({ json, rateLimit }) {
     if (path === "/wallet/btc" || path === "/wallet/btc/" || path === "/wallet/btc/address" || path === "/wallet/btc/activity" || path === "/wallet/btc/amount") {
       return btcRoutes.handle(request, url, env, cors, auth);   // view-only Bitcoin card; no key, no signing
     }
-    if (path === "/wallet/xrp" || path === "/wallet/xrp/" || path === "/wallet/xrp/address" || path === "/wallet/xrp/activity" || path === "/wallet/xrp/amount") {
+    if (path === "/wallet/xrp" || path === "/wallet/xrp/" || path === "/wallet/xrp/address" || path === "/wallet/xrp/activity" || path === "/wallet/xrp/amount" || path === "/wallet/xrp/hot") {
       return xrpRoutes.handle(request, url, env, cors, auth);   // view-only XRP card; no key, no signing; no default account
     }
     if (path === "/wallet/doge" || path === "/wallet/doge/") {

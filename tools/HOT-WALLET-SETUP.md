@@ -98,3 +98,9 @@ It is also separate from the XRP Vault and from XRP on Coinbase. XRP sends are d
    **2 to 3 XRP** is safer. The reserve stays locked and can't be sent out.
 7. No destination tag is needed when you send from Coinbase to your own XRP Hot Wallet.
    Don't send ETH, BNB, Solana, Bitcoin or other coins to this XRP address.
+
+### XRP Vault (later, not set up yet)
+The **XRP Vault** is a second, separate XRP wallet for long-term storage. When you're ready, in the same folder run:
+`node new-xrp-wallet.js --vault`
+It follows the same rules: the seed goes **only** into `xrp-vault-secret.txt` (never printed, never overwritten), and it never touches `xrp-hot-wallet-secret.txt`.
+Keep a backup copy of that file offline. Send Grok Bot only the public `r` address. Like the Hot Wallet, it needs at least 1 XRP before it's active.

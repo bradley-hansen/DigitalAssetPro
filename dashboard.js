@@ -1152,13 +1152,17 @@ let walletView = null;
 let walletSeq = 0;
 let walletOrders = [];
 const WALLET_TRADABLE = ["BABYDOGE", "SHIB", "PEPE"];
-const WALLET_ORDER_ROW = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "BTC", "CBBTC", "DOGE", "USDAILY"];
+const WALLET_ORDER_ROW = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "BTC", "CBBTC", "DOGE", "XRP", "USDAILY"];
 // Coinbase Wrapped BTC on Base is a token (not native Bitcoin); the code key is upper-case, the display name is cbBTC.
 const SYM_LABEL = { CBBTC: "cbBTC" };
-const symDp = (s) => (s === "CBBTC" || s === "DOGE" ? 8 : 0);   // coins shown to 8 decimals (cbBTC, DOGE)
+// XRP: three separate versions, labeled exactly like this everywhere (Bradley, 2026-12-09).
+const XRP_LABEL = { hot: "XRP Hot Wallet", vault: "XRP Vault", coinbase: "XRP on Coinbase (view-only)" };
+const XRP_SEND_OFF = "XRP sends aren't turned on yet";
+const XRP_RECV_WARN = "Only send XRP on the XRP Ledger. No memo or destination tag is needed.";
+const symDp = (s) => (s === "CBBTC" || s === "DOGE" ? 8 : s === "XRP" ? 6 : 0);   // coins shown to 8 decimals (cbBTC, DOGE); XRP to 6 (drops)
 const symLabel = (s) => SYM_LABEL[s] || s;
 const WALLET_CHAIN_KEY = "dap.walletChain";
-const WALLET_CHAIN_OPTS = ["all", "evm", "bsc", "eth", "base", "solana", "bitcoin", "doge"];
+const WALLET_CHAIN_OPTS = ["all", "evm", "bsc", "eth", "base", "solana", "bitcoin", "doge", "xrpl"];
 let walletChain = "all";     // default: All networks (was All EVM, which is still in the list)
 const WALLET_LIST_TAB_KEY = "dap.walletListTab";
 const WALLET_STARS_KEY = "dap.walletWatchlist";
@@ -1166,7 +1170,7 @@ let walletListTab = "holdings";
 let walletStars = [];
 let walletQuotes = {};
 let walletQuotesInflight = null;
-const WALLET_GECKO = { BNB: "binancecoin", ETH: "ethereum", SOL: "solana", BABYDOGE: "baby-doge-coin", SHIB: "shiba-inu", PEPE: "pepe", BTC: "bitcoin", CBBTC: "coinbase-wrapped-btc", DOGE: "dogecoin" };
+const WALLET_GECKO = { BNB: "binancecoin", ETH: "ethereum", SOL: "solana", BABYDOGE: "baby-doge-coin", SHIB: "shiba-inu", PEPE: "pepe", BTC: "bitcoin", CBBTC: "coinbase-wrapped-btc", DOGE: "dogecoin", XRP: "ripple" };
 const WALLET_SETUP_MSG = "Your hot wallet isn't set up yet. Run the setup script on your PC, add HOT_WALLET_PK in Cloudflare, then send Grok Bot your wallet's public 0x address.";
 const NET_EXPLORER_TX = { bsc: "https://bscscan.com/address/", eth: "https://etherscan.io/address/", base: "https://basescan.org/address/" };
 const wd = { open: false, sym: null, chain: null, busy: false };
@@ -1266,7 +1270,7 @@ function mergeWalletView(prev, next) {
 }
 
 async function loadWallet() {
-  if (acctMode === "wallet") { loadBtc(); loadXrp(); loadDoge(); loadCash(); }
+  if (acctMode === "wallet") { loadBtc(); loadXrp(); loadXrpHot(); loadDoge(); loadCash(); }
   const seq = ++walletSeq;
   const had = !!(walletView && walletView.address);
   if (acctMode === "wallet" && had) {
@@ -1312,8 +1316,8 @@ async function loadWallet() {
 }
 
 
-const CHAIN_BADGE = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana", bitcoin: "BTC", btc: "BTC", doge: "DOGE" };   // tiny network tags (network names, never tickers; "BTC" is the BTC coin's native tag by the owner's decision)
-const NET_FULL_NAME = { bsc: "BNB Smart Chain (BSC)", eth: "Ethereum", base: "Base", solana: "Solana", bitcoin: "Bitcoin", btc: "Bitcoin", doge: "Dogecoin" };   // long names: Receive picker, tooltips, Send dropdown
+const CHAIN_BADGE = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana", bitcoin: "BTC", btc: "BTC", doge: "DOGE", xrpl: "XRP" };   // tiny network tags (network names, never tickers; "BTC" is the BTC coin's native tag by the owner's decision)
+const NET_FULL_NAME = { bsc: "BNB Smart Chain (BSC)", eth: "Ethereum", base: "Base", solana: "Solana", bitcoin: "Bitcoin", btc: "Bitcoin", doge: "Dogecoin", xrpl: "XRP Ledger" };   // long names: Receive picker, tooltips, Send dropdown
 function netLabelLong(c, sym) { return (sym === "BTC" && btcNetLabel(c, "long")) || NET_FULL_NAME[c] || (CHAIN_INFO[c] && CHAIN_INFO[c].label) || c; }
 function netTagLabel(c, sym) { return (sym === "BTC" && btcNetLabel(c, "tag")) || CHAIN_BADGE[c] || c; }
 // BTC-coin network labels (Bradley, final 2026-12-07). ONE place to swap:
@@ -1327,17 +1331,18 @@ const BTC_NET_LABEL = {
 };
 const BTC_BASE_RECV_WARN = "Send only cbBTC or ETH on the Base network. Don't send real Bitcoin to this 0x address.";
 function btcNetLabel(chain, kind) { const e = BTC_NET_LABEL[chain]; return e ? e[kind === "tag" ? "tag" : "long"] : ""; }
-const HOME_CHAINS = { BNB: ["bsc"], ETH: ["eth"], SHIB: ["eth"], PEPE: ["eth"], BABYDOGE: ["bsc", "base"], SOL: ["solana"], USDAILY: ["solana"], BTC: ["bitcoin"], CBBTC: ["base"], DOGE: ["doge"] };
+const HOME_CHAINS = { BNB: ["bsc"], ETH: ["eth"], SHIB: ["eth"], PEPE: ["eth"], BABYDOGE: ["bsc", "base"], SOL: ["solana"], USDAILY: ["solana"], BTC: ["bitcoin"], CBBTC: ["base"], DOGE: ["doge"], XRP: ["xrpl"] };
 
 function evmChainsOf(a) {
   if (a.native && a.perChain) return Object.keys(a.perChain);        // ETH on Ethereum and on Base
-  if (a.native) return a.chain && a.chain !== "solana" && a.chain !== "bitcoin" && a.chain !== "btc" && a.chain !== "doge" ? [a.chain] : [];
+  if (a.native) return a.chain && a.chain !== "solana" && a.chain !== "bitcoin" && a.chain !== "btc" && a.chain !== "doge" && a.chain !== "xrpl" ? [a.chain] : [];
   return (a.networks || []).filter((n) => n.supported && n.chain !== "solana" && n.chain !== "ton").map((n) => n.chain);
 }
 function assetOnWalletChain(a, chain) {
   if (a.symbol === "BTC" || a.chain === "bitcoin" || a.chain === "btc") return chain === "bitcoin" || chain === "all";
   if (a.symbol === "DOGE" || a.chain === "doge") return chain === "doge" || chain === "all";   // Dogecoin: its own network, never an EVM/Solana/BTC view
-  if (chain === "bitcoin" || chain === "doge") return false;
+  if (a.symbol === "XRP" || a.chain === "xrpl") return chain === "xrpl" || chain === "all";   // XRP Hot Wallet: its own network (XRP Ledger)
+  if (chain === "bitcoin" || chain === "doge" || chain === "xrpl") return false;
   if (chain === "all") return true;                              // every spendable chain: EVM, Base, Solana (+ self-custody BTC above)
   if (chain === "solana") {
     if (a.symbol === "SOL" || a.symbol === "USDAILY") return true;
@@ -1350,7 +1355,7 @@ function assetOnWalletChain(a, chain) {
 }
 function assetQtyOnChain(a, chain) {
   if (chain === "evm" || chain === "all") {
-    if (chain === "evm" && a.native) return (a.chain !== "solana" && a.chain !== "bitcoin" && a.chain !== "btc" && a.chain !== "doge") ? a.qty : null;
+    if (chain === "evm" && a.native) return (a.chain !== "solana" && a.chain !== "bitcoin" && a.chain !== "btc" && a.chain !== "doge" && a.chain !== "xrpl") ? a.qty : null;
     if (chain === "all" && a.native) return a.qty;
     const nets = (a.networks || []).filter((n) => n.supported && (chain === "all" || n.chain !== "solana") && n.chain !== "ton");
     if (!nets.length) return null;
@@ -1463,6 +1468,15 @@ function selfCustodyDogeAsset() {
   const value = d.valueUsd != null && Number.isFinite(Number(d.valueUsd)) ? Number(d.valueUsd) : (px != null ? Math.round(Number(d.qty) * px * 100) / 100 : null);
   return { symbol: "DOGE", native: true, qty: Number(d.qty), value, costBasis: null, chain: "doge", name: "Dogecoin", priceUsd: px, address: d.address, heldAt: d.heldAt || "", stale: !!d.stale };
 }
+// XRP Hot Wallet (self custody, view-only). The wallet row is the XRP Hot Wallet only; XRP on Coinbase (view-only) stays in its own
+// card and balance line, and the XRP Vault isn't set up yet. All three are listed in the XRP detail (XRP_VERSIONS below).
+function selfCustodyXrpAsset() {
+  const d = xrpHotView;
+  if (!d || !d.address || d.qty == null || !Number.isFinite(Number(d.qty))) return null;   // no answer yet = no row (never a made-up balance)
+  const px = d.priceUsd != null && Number.isFinite(Number(d.priceUsd)) ? Number(d.priceUsd) : null;
+  const value = d.valueUsd != null && Number.isFinite(Number(d.valueUsd)) ? Number(d.valueUsd) : (px != null ? Math.round(Number(d.qty) * px * 100) / 100 : null);
+  return { symbol: "XRP", native: true, qty: Number(d.qty), value, costBasis: null, chain: "xrpl", name: "XRP", priceUsd: px, address: d.address, heldAt: d.heldAt || "", stale: !!d.stale };
+}
 function walletAssets(v) {
   const out = [];
   const addN = (x, y) => (x == null && y == null ? null : (Number(x) || 0) + (Number(y) || 0));
@@ -1481,6 +1495,8 @@ function walletAssets(v) {
   if (btc && !out.some((a) => a.symbol === "BTC")) out.push(btc);
   const doge = selfCustodyDogeAsset();
   if (doge && !out.some((a) => a.symbol === "DOGE")) out.push(doge);
+  const xrpHot = selfCustodyXrpAsset();
+  if (xrpHot && !out.some((a) => a.symbol === "XRP")) out.push(xrpHot);
   if (walletChain === "all") {
     const cb = out.find((a) => a.symbol === "CBBTC");
     if (cb) {                                   // All networks: one BTC row (self-custody Bitcoin + cbBTC on Base)
@@ -1681,6 +1697,7 @@ function hideBalanceBreakdown() {
 function viewOnlyPlace(kind, v) {
   const name = kind === "btc" ? "BTC" : "XRP";
   if (!v) return name;
+  if (kind === "xrp" && (v.balanceSource === "coinbase" || /coinbase/i.test((v.heldAt || "") + " " + (v.balanceLabel || "")))) return XRP_LABEL.coinbase;
   if (v.balanceSource === "coinbase" || (v.balanceSource === "combined" && /coinbase/i.test(v.balanceLabel || v.heldAt || ""))) return name + " (Coinbase)";
   if (v.balanceSource === "entered") return name + " (entered)";
   const held = (v.heldAt && String(v.heldAt).trim()) || "";
@@ -1725,7 +1742,9 @@ function spendableWalletUsd() {
   const btcUsd = btcA && btcA.value != null && Number.isFinite(Number(btcA.value)) ? Math.round(Number(btcA.value) * 100) / 100 : null;
   const dogeA = selfCustodyDogeAsset();
   const dogeUsd = dogeA && dogeA.value != null ? Math.round(Number(dogeA.value) * 100) / 100 : null;
-  const parts = [evm, btcUsd, dogeUsd].filter((n) => n != null);
+  const xrpA = selfCustodyXrpAsset();
+  const xrpHotUsd = xrpA && xrpA.value != null ? Math.round(Number(xrpA.value) * 100) / 100 : null;
+  const parts = [evm, btcUsd, dogeUsd, xrpHotUsd].filter((n) => n != null);
   if (!parts.length) return evm;
   return Math.round(parts.reduce((s, n) => s + n, 0) * 100) / 100;
 }
@@ -1873,8 +1892,8 @@ function renderWalletDetail() {
   syncStarButton($("wd-star"), a.symbol);
   const v = walletView;
   $("wd-ico").textContent = a.symbol.slice(0, 2);
-  $("wd-title").textContent = a.native ? `${a.name || a.symbol} (${a.symbol})` : (a.title || symLabel(a.symbol) + " Wallet");
-  if (a.native) $("wd-sub").textContent = "Native coin · " + (a.perChain ? (wd.chain === "base" ? "Base" : "Ethereum") : a.chain === "bsc" ? "BSC" : a.chain === "solana" ? "Solana" : a.chain === "bitcoin" || a.chain === "btc" ? "Bitcoin" : a.chain === "doge" ? "Dogecoin" : "ETH");
+  $("wd-title").textContent = a.symbol === "XRP" ? "XRP" : a.native ? `${a.name || a.symbol} (${a.symbol})` : (a.title || symLabel(a.symbol) + " Wallet");
+  if (a.native) $("wd-sub").textContent = "Native coin · " + (a.perChain ? (wd.chain === "base" ? "Base" : "Ethereum") : a.chain === "bsc" ? "BSC" : a.chain === "solana" ? "Solana" : a.chain === "bitcoin" || a.chain === "btc" ? "Bitcoin" : a.chain === "doge" ? "Dogecoin" : a.chain === "xrpl" ? "XRP Ledger" : "ETH");
   else if (a.tradeChain === "solana" || (a.networks || []).every((n) => n.chain === "solana")) {
     $("wd-sub").textContent = v.solAddress ? `${a.symbol} · Solana ${shortAddr(v.solAddress)}` : `${a.symbol} · Solana wallet not set up yet`;
   } else if (a.symbol === "CBBTC") $("wd-sub").textContent = `cbBTC · Coinbase Wrapped BTC on Base (a token, not native Bitcoin) · Hot wallet ${shortAddr(v.address)}`;
@@ -1889,11 +1908,12 @@ function renderWalletDetail() {
       { chain: "base", label: btcNetLabel("base", "long"), qty: a.btcMerge.cb.qty, value: a.btcMerge.cb.value, supported: true },
     ]
     : a.native && a.perChain ? Object.entries(a.perChain).map(([c, x]) => ({ chain: c, label: NATIVE_NET_LABEL[c] || c, qty: x.qty, value: x.value, supported: true }))
+    : a.symbol === "XRP" ? xrpVersionRows()
     : a.native ? [{ chain: a.chain, label: a.chain === "bsc" ? "BSC (BEP-20)" : a.chain === "solana" ? "Solana" : a.chain === "bitcoin" || a.chain === "btc" ? btcNetLabel("bitcoin", "long") : a.chain === "doge" ? "Dogecoin" : "ETH (ERC-20)", qty: a.qty, value: a.value, supported: true }] : a.networks || [];
-  const CHIP = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana", bitcoin: "BTC", btc: "BTC", doge: "DOGE" };   // detail-sheet network chips = tiny tag labels
+  const CHIP = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana", bitcoin: "BTC", btc: "BTC", doge: "DOGE", xrpl: "XRP" };   // detail-sheet network chips = tiny tag labels
   const chips = $("wd-chips"); chips.replaceChildren();
   chips.hidden = !!a.btcMerge;
-  const chipNets = a.symbol === "BABYDOGE" ? ["bsc", "eth", "base", "solana"] : nets.map((n) => n.chain);
+  const chipNets = a.symbol === "BABYDOGE" ? ["bsc", "eth", "base", "solana"] : a.symbol === "XRP" ? ["xrpl"] : nets.map((n) => n.chain);
   for (const c of chipNets) {
     const b = document.createElement("button"); b.type = "button"; b.dataset.net = c; b.textContent = CHIP[c] || c.toUpperCase();
     b.classList.toggle("on", c === wd.chain); b.setAttribute("aria-pressed", String(c === wd.chain));
@@ -1902,11 +1922,18 @@ function renderWalletDetail() {
   const ul = $("wd-nets"); ul.replaceChildren();
   for (const n of nets) {
     const li = document.createElement("li"); li.dataset.net = n.chain; li.classList.toggle("on", n.chain === wd.chain);
+    if (n.version) { li.dataset.version = n.version; li.classList.add("xrp-version"); }
     const l = el("span"); l.append(el("span", "net", n.label));
     if (!n.supported) l.append(el("div", "na", n.note || "Not supported in this wallet"));
     else if (n.note) l.append(el("div", "na", n.note));
     else if (n.tradable) l.append(el("div", "na", "Buy / Sell here"));
     const r = el("span", "r");
+    if (n.version) {   // XRP versions: real numbers only; a dash (never a made-up figure) when there is none
+      if (n.version === "vault") { /* not set up yet: no balance, no numbers */ }
+      else if (n.qty == null) r.append(el("span", null, "—"));
+      else r.append(el("span", null, `${coinQty(n.qty, true, 6)} XRP`), el("small", null, n.value == null ? "—" : money(n.value)));
+      li.append(l, r); ul.append(li); continue;
+    }
     r.append(el("span", null, `${coinQty(n.qty, a.native, symDp(a.symbol))} ${a.native || a.symbol === "CBBTC" ? symLabel(a.symbol) : "coins"}`), el("small", null, n.value == null ? "—" : money(n.value)));
     li.append(l, r); ul.append(li);
   }
@@ -2092,8 +2119,13 @@ function walletRoutes(a, chain) {
     if (c === "solana") return v.solAddress ? yes : no("Solana wallet not set up yet.");
     if (c === "bitcoin" || c === "btc") return selfCustodyBtcEntry() ? yes : no("Add a Bitcoin address in Security.");
     if (c === "doge") return dogeView && dogeView.address ? yes : no("The Dogecoin address didn't load. Tap refresh to try again.");
+    if (c === "xrpl") return xrpHotView && xrpHotView.address ? yes : no("The XRP Hot Wallet address didn't load. Tap refresh to try again.");
     return v.address ? yes : no("The wallet address isn't set up yet.");
   };
+  if (a.native && a.chain === "xrpl") {   // XRP Hot Wallet is view-only: Receive works, nothing moves or trades XRP
+    const m = no("XRP trading isn't turned on yet.");
+    return { buy: m, sell: m, swap: m, send: no(XRP_SEND_OFF), receive: recvFor("xrpl") };
+  }
   if (a.native && a.chain === "doge") {   // Dogecoin is view-only: Receive works, everything that moves or trades coins is off
     const m = no("Dogecoin trading isn't turned on yet.");
     return { buy: m, sell: m, swap: m, send: no("Dogecoin sends aren't turned on yet."), receive: recvFor("doge") };
@@ -3294,7 +3326,8 @@ function renderWalletRecv(v) {
   const hasEvm = !!(v && v.address);
   const hasBtc = !!selfCustodyBtcEntry();
   const hasDoge = !!(dogeView && dogeView.address);
-  if (acctMode !== "wallet" || (!hasEvm && !hasBtc && !hasDoge && !(v && v.solAddress))) { box.hidden = true; return; }
+  const hasXrpHot = !!(xrpHotView && xrpHotView.address);
+  if (acctMode !== "wallet" || (!hasEvm && !hasBtc && !hasDoge && !hasXrpHot && !(v && v.solAddress))) { box.hidden = true; return; }
   const sel = $("wallet-recv-net");
   if (sel && WALLET_CHAIN_OPTS.includes(walletChain) && sel.value !== walletChain) sel.value = walletChain;
   const code = $("wallet-recv-addr");
@@ -3335,6 +3368,19 @@ function renderWalletRecv(v) {
       note.hidden = !addr;
       if (addr) note.textContent = "Bitcoin only. Don't send Ethereum, BNB, Solana, or other coins to this address.";
     }
+    box.hidden = false;
+    return;
+  }
+  if (walletChain === "xrpl") {
+    const addr = xrpHotView && xrpHotView.address;
+    if (code) {
+      if (addr) { code.hidden = false; code.textContent = shortAddr(addr); code.title = addr; code.dataset.full = addr; }
+      else { code.hidden = true; code.textContent = ""; code.removeAttribute("title"); delete code.dataset.full; }
+    }
+    if (setup) { setup.hidden = !!addr; setup.textContent = addr ? "" : "Loading the XRP Hot Wallet address…"; }
+    if (copy) copy.hidden = !addr;
+    const qrBtn = $("wallet-recv-qr"); if (qrBtn) qrBtn.hidden = !addr;
+    if (note) { note.hidden = !addr; if (addr) note.textContent = XRP_LABEL.hot + ": " + XRP_RECV_WARN; }
     box.hidden = false;
     return;
   }
@@ -3394,13 +3440,13 @@ function mergeTxLists(prev, next) {
   for (const t of next) if (t && t.id) byId.set(t.id, t);
   return [...byId.values()].sort((a, b) => (b.at < a.at ? -1 : b.at > a.at ? 1 : 0));
 }
-const TX_EXPLORER_NAME = { bsc: "BscScan", eth: "Etherscan", base: "BaseScan", solana: "Solscan", bitcoin: "mempool.space", doge: "Dogechain" };
+const TX_EXPLORER_NAME = { bsc: "BscScan", eth: "Etherscan", base: "BaseScan", solana: "Solscan", bitcoin: "mempool.space", doge: "Dogechain", xrpl: "XRPScan" };
 function shortHash(h) { const x = String(h || ""); return x.length > 16 ? x.slice(0, 6) + "…" + x.slice(-4) : x; }
 function txAmount(qty, sym) {   // exact on-chain amount, never rounded to 0
   const x = Number(qty);
   if (!Number.isFinite(x)) return "—";
   if (x > 0 && x < 1) return x.toLocaleString("en-US", { maximumSignificantDigits: 9, maximumFractionDigits: 18 });   // e.g. 0.000191703043 ETH
-  return x.toLocaleString("en-US", { maximumFractionDigits: sym === "BTC" || sym === "CBBTC" || sym === "DOGE" ? 8 : x >= 1e6 ? 2 : 6 });
+  return x.toLocaleString("en-US", { maximumFractionDigits: sym === "BTC" || sym === "CBBTC" || sym === "DOGE" ? 8 : sym === "XRP" ? 6 : x >= 1e6 ? 2 : 6 });
 }
 // One on-chain transfer = one row: network tag, in/out, exact amount, time (ET), counterparty, shortened TXID with copy, explorer link.
 function onchainTxRow(t) {
@@ -3412,6 +3458,10 @@ function onchainTxRow(t) {
   const tag = el("span", "chain-badge held tx-net", netTagLabel(t.chain, sym === "CBBTC" ? "BTC" : sym)); tag.dataset.net = t.chain || "";
   tag.title = netLabelLong(t.chain, sym === "CBBTC" ? "BTC" : sym);
   top.append(tag, el("span", "tx-dir " + dir, dir === "in" ? "↓ In" : "↑ Out"), el("span", "tx-kind", (t.orderType === "swap" ? " Swap" : dir === "in" ? " Received" : " Sent")));
+  if (t.dust) {   // unrequested tiny payment (spam dust): flagged here until the Requests folder takes it
+    li.classList.add("tx-dust"); li.dataset.folder = t.folder || "requests";
+    const d = el("span", "tx-dust-flag", " Dust · Requests"); d.title = t.note || "A tiny payment you didn't ask for. It belongs in Requests, not your history."; top.append(d);
+  }
   left.append(top, el("div", "tx-when", formatEtDateTime(t.at)));
   const right = document.createElement("div");
   right.append(el("div", "tx-amt " + dir, `${dir === "in" ? "+" : "−"}${txAmount(t.qty, sym)} ${sym === "CBBTC" ? "cbBTC" : sym}`));
@@ -3540,6 +3590,55 @@ async function loadTxHistory(prefix, symbol, tries = 0, keepSeq = 0) {
 // XRP is never connected to an account until the owner pastes a classic r-address (it may be a Coinbase deposit address).
 let btcView = null, btcSeq = 0, btcLoaded = false;
 let xrpView = null, xrpSeq = 0, xrpLoaded = false;
+let xrpHotView = null, xrpHotSeq = 0;   // XRP Hot Wallet: public address, balance, 1 XRP reserve (from the Worker); no key, sends off
+// SEND HOOK (XRP sends are OFF): when they're turned on, the Send form must call this for the destination. A saved Coinbase XRP
+// deposit address needs Bradley's Coinbase memo (destination tag) before review; the Worker repeats the check (xrpSendGuard in xrp.js).
+function xrpSendNeedsCoinbaseMemo(address) {
+  const e = coinEntries(xrpView).find((x) => x && x.address === address);
+  return e && /coinbase/i.test(e.heldAt || "") ? { required: true, savedMemo: e.memo || "" } : { required: false };
+}
+function xrpCoinbaseVersion() {
+  const v = xrpView;
+  if (!coinConfigured(v)) return { qty: null, note: "No Coinbase XRP address saved yet" };
+  const cb = coinEntries(v).find((e) => /coinbase/i.test(e.heldAt || ""));
+  if (!cb) return { qty: null, note: "No Coinbase XRP address saved yet" };
+  const q = cb.balance && cb.balance.xrp;
+  if (q != null && Number.isFinite(Number(q))) return { qty: Number(q), value: cb.valueUsd != null ? Number(cb.valueUsd) : null, note: "Balance read from Coinbase (view-only, can't move XRP)" };
+  return { qty: null, note: coinbaseCardNote(v) || "Coinbase didn't return an XRP balance" };
+}
+// The XRP detail lists the three versions: XRP Hot Wallet, XRP Vault (not set up yet), XRP on Coinbase (view-only).
+function xrpVersionRows() {
+  const h = xrpHotView || {};
+  let hotNote;
+  if (h.activated === false) hotNote = "Self custody · not active yet: send at least 1 XRP";
+  else if (h.reserveXrp != null && h.spendableXrp != null) hotNote = `Self custody · ${coinQty(h.spendableXrp, true, 6)} XRP spendable · ${coinQty(h.reserveXrp, true, 6)} XRP reserve (locked)`;
+  else hotNote = "Self custody · reserve didn't load";
+  if (h.stale) hotNote += " · last good";
+  const cb = xrpCoinbaseVersion();
+  return [
+    { chain: "xrpl", version: "hot", label: XRP_LABEL.hot, qty: h.qty != null ? Number(h.qty) : null, value: h.valueUsd != null ? Number(h.valueUsd) : null, supported: true, note: hotNote },
+    { chain: "xrp-vault", version: "vault", label: XRP_LABEL.vault, qty: null, value: null, supported: true, note: "Not set up yet" },
+    { chain: "xrp-coinbase", version: "coinbase", label: XRP_LABEL.coinbase, qty: cb.qty, value: cb.qty != null ? (cb.value != null ? cb.value : null) : null, supported: true, note: cb.note },
+  ];
+}
+async function loadXrpHot() {
+  const seq = ++xrpHotSeq;
+  try {
+    const r = await fetch(API + "/wallet/xrp/hot?t=" + Date.now(), { headers: await authHeaders(), cache: "no-store" });
+    const d = await r.json().catch(() => ({}));
+    if (seq !== xrpHotSeq) return;
+    if (!r.ok) throw new Error(d.error || String(r.status));
+    xrpHotView = d;
+  } catch {
+    if (seq !== xrpHotSeq) return;
+    if (xrpHotView) xrpHotView = { ...xrpHotView, errors: ["balance"], stale: true };   // keep the last good balance, flagged
+    return;
+  }
+  if (acctMode === "wallet") {
+    if (walletView) renderWalletBalance(walletView); else paintDisplayedBalance();
+    if (wd.open && wd.sym === "XRP") renderWalletDetail();
+  }
+}
 let dogeView = null, dogeSeq = 0;   // Dogecoin: view-only (public address, balance, price from the Worker); no key, sends off
 function btcFmt(n) {
   const x = Number(n);
@@ -4212,6 +4311,7 @@ const RECV_NET = {
   solana: { name: "Solana", warn: "Send only Solana assets here. Don't send ETH, BNB, or Bitcoin to this QR." },
   btc: { name: "Bitcoin", warn: "Send only Bitcoin (BTC) here. Don't send Ethereum, BNB, Solana, or any other coin to this QR." },
   doge: { name: "Dogecoin", warn: DOGE_RECV_WARN },
+  xrpl: { name: "XRP Ledger", warn: XRP_RECV_WARN },
   bitcoin: { name: "Bitcoin", warn: "Send only Bitcoin (BTC) here. Don't send Ethereum, BNB, Solana, or any other coin to this QR." },
   xrp: { name: "XRP", warn: "Send only XRP here. If this address needs a destination tag, include the memo on every send. Don't send Bitcoin, ETH, BNB, or Solana to this QR." },
   evm: { name: "BNB Smart Chain, Ethereum, and Base", warn: "This same address works on BNB Smart Chain, Ethereum, and Base. Send only those EVM assets here. Don't send Solana, TON, or Bitcoin." },
@@ -4241,6 +4341,7 @@ function recvAddress(chain) {
   }
   if (chain === "solana") return v.solAddress || "";
   if (chain === "doge") return (dogeView && dogeView.address) || "";
+  if (chain === "xrpl") return (xrpHotView && xrpHotView.address) || "";   // XRP Hot Wallet only (never the Coinbase deposit address)
   return v.address || "";
 }
 const TOKEN_STD = { bsc: "BEP-20", eth: "ERC-20", base: "ERC-20", solana: "SPL" };
@@ -4296,6 +4397,7 @@ function renderRecvSheet() {
   const rvNet = btcLbl || meta.name;
   if (rv.sym) $("rv-title").textContent = rvNet === rv.sym ? `Receive ${rv.sym}` : `Receive ${rv.sym} on ${rvNet}`;   // the network is always in the title ("Receive BABYDOGE on Base")
   $("rv-sub").textContent = rv.sym ? `Network: ${rvNet} · scan or copy this address` : `Receive on ${meta.name}`;
+  if (chain === "xrpl") { $("rv-title").textContent = "Receive XRP · " + XRP_LABEL.hot; $("rv-sub").textContent = "Network: XRP Ledger · " + XRP_LABEL.hot + " (self custody) · scan or copy this address"; }
   if (rv.sym === "BTC") $("rv-net-name").textContent = btcLbl || meta.name;
   // Token on a network where it isn't native (e.g. BABYDOGE on Ethereum, PEPE on BSC): say to send only that token on that network.
   const tokNet = rv.sym && !xrpMemo && !(rvBtcNetChoice() && chain === "base") && !(rv.sym === "BTC" && (chain === "bitcoin" || chain === "btc")) ? recvTokenNetLabel(rv.sym, chain) : "";
@@ -4401,7 +4503,7 @@ function initReceive() {
   const home = $("wallet-recv-qr");
   if (home) home.addEventListener("click", () => {
     if (walletChain === "all") {
-      const nets = ["bsc", "eth", "base", "solana", "bitcoin", "doge"].filter((c) => c === "doge" ? !!(dogeView && dogeView.address) : c === "bitcoin" ? !!selfCustodyBtcEntry() : c === "solana" ? !!(walletView && walletView.solAddress) : !!(walletView && walletView.address));
+      const nets = ["bsc", "eth", "base", "solana", "bitcoin", "doge", "xrpl"].filter((c) => c === "xrpl" ? !!(xrpHotView && xrpHotView.address) : c === "doge" ? !!(dogeView && dogeView.address) : c === "bitcoin" ? !!selfCustodyBtcEntry() : c === "solana" ? !!(walletView && walletView.solAddress) : !!(walletView && walletView.address));
       if (walletView && walletView.address) nets.unshift("evm");
       openReceive({ chain: nets[0], nets, title: "Receive: pick a network" });
       return;
@@ -4410,6 +4512,11 @@ function initReceive() {
     if (chain === "bitcoin") {
       if (!selfCustodyBtcEntry()) return;
       openReceive({ chain: "bitcoin", nets: ["bitcoin"], title: "Receive Bitcoin" });
+      return;
+    }
+    if (chain === "xrpl") {
+      if (!(xrpHotView && xrpHotView.address)) return;
+      openReceive({ sym: "XRP", chain: "xrpl", nets: ["xrpl"] });
       return;
     }
     if (chain === "doge") {
@@ -4513,7 +4620,7 @@ function initWallet() {
     const el = $("wallet-recv-addr");
     const addr = (el && !el.hidden && (el.dataset.full || el.title)) || "";
     if (walletChain === "all") return;
-    if (!addr || (walletChain === "solana" && /^0x/i.test(addr)) || (walletChain === "bitcoin" && !/^(bc1)/i.test(addr)) || (walletChain === "doge" && !/^D/.test(addr))) return;
+    if (!addr || (walletChain === "solana" && /^0x/i.test(addr)) || (walletChain === "bitcoin" && !/^(bc1)/i.test(addr)) || (walletChain === "doge" && !/^D/.test(addr)) || (walletChain === "xrpl" && !/^r/.test(addr))) return;
     const ok = await copyText(addr);
     recvCopy.textContent = ok ? "Copied" : "Copy failed";
     setTimeout(() => { recvCopy.textContent = "Copy"; }, 1500);

@@ -532,6 +532,141 @@ async function readActivity(env, cfg) {
   return { ...extras, address: ledger[0].address, txs: all.slice(0, MAX_ACTIVITY_TXS), errors: [...new Set(errors)], truncated };
 }
 
+/* ------------------------------ XRP Hot Wallet (self custody, view-only) ------------------------------ */
+// Bradley's own XRP Hot Wallet (key made offline on his PC with tools/new-xrp-wallet.js; the seed never leaves it).
+// Public address only. NO key, NO Cloudflare secret, NO signing, NO send path. Balance + reserve come from public XRPL servers.
+export const XRP_HOT_ADDRESS = "rhaehY8C4hGXBHyhF2fSYBD35ktB8o5T44";
+// The three XRP versions. Use these labels exactly, everywhere (Bradley, 2026-12-09).
+export const XRP_LABELS = { hot: "XRP Hot Wallet", vault: "XRP Vault", coinbase: "XRP on Coinbase (view-only)" };
+export const XRP_VAULT_NOTE = "Not set up yet";
+export const XRP_SEND_ENABLED = false;
+export const XRP_SEND_OFF = "XRP sends aren't turned on yet";
+export const XRP_RECV_NOTE = "Only send XRP on the XRP Ledger. No memo or destination tag is needed.";
+// Unrequested tiny incoming payments (spam "dust") go to the Requests folder in History. 1,000 drops = 0.001 XRP.
+export const XRP_DUST_DROPS = 1000;
+const HOT_LAST_KEY = "wallet:xrp-hot-last";
+const HOT_TTL_MS = 20 * 1000;
+
+/**
+ * SEND HOOK (sends are OFF). When XRP sends are turned on, every send must pass this first.
+ * A destination that is one of the owner's saved Coinbase XRP deposit addresses needs his Coinbase memo
+ * (destination tag); without it, Coinbase can't credit the deposit. Returns { ok } or { ok:false, error, memo? }.
+ */
+export async function xrpSendGuard(env, destination, memoRaw) {
+  if (!XRP_SEND_ENABLED) return { ok: false, error: "xrp_send_disabled", hint: XRP_SEND_OFF };
+  const parsed = await parseXrpDestination(destination, memoRaw);
+  if (parsed.error) return { ok: false, error: parsed.error, hint: memoHint(parsed.error) };
+  if (parsed.address === XRP_HOT_ADDRESS) return { ok: false, error: "recipient_is_wallet" };
+  const cfg = await loadConfig(env);
+  const cb = (cfg.addresses || []).find((e) => e.address === parsed.address && isCoinbaseHeld(e));
+  if (cb && !parsed.memo) return { ok: false, error: "coinbase_memo_required", hint: "Enter your Coinbase memo (destination tag) for this address." };
+  if (cb && cb.memo && parsed.memo !== cb.memo) return { ok: false, error: "coinbase_memo_mismatch", hint: "That memo doesn't match the Coinbase memo saved for this address." };
+  return { ok: true, address: parsed.address, memo: parsed.memo };
+}
+
+/** Reserve in XRP from server_state (drops) or server_info (XRP). null if neither answered: never guessed. */
+export function reserveFromServer(r) {
+  const st = r && r.state && r.state.validated_ledger;
+  if (st && Number.isFinite(Number(st.reserve_base)) && Number.isFinite(Number(st.reserve_inc))) return { base: Number(st.reserve_base) / DROPS, inc: Number(st.reserve_inc) / DROPS };
+  const inf = r && r.info && r.info.validated_ledger;
+  if (inf && Number.isFinite(Number(inf.reserve_base_xrp)) && Number.isFinite(Number(inf.reserve_inc_xrp))) return { base: Number(inf.reserve_base_xrp), inc: Number(inf.reserve_inc_xrp) };
+  return null;
+}
+
+/** Hot-wallet numbers from account_info + reserve. Spendable = balance − (base + ownerCount × inc), never below 0. */
+export function hotNumbers({ balanceDrops, ownerCount, reserve, activated }) {
+  if (!activated) return { qty: 0, reserveXrp: reserve ? reserve.base : null, spendableXrp: 0, ownerCount: 0, activated: false };
+  const qty = balanceDrops / DROPS;
+  const res = reserve ? Math.round((reserve.base + (ownerCount || 0) * reserve.inc) * DROPS) / DROPS : null;
+  const spend = res == null ? null : Math.max(0, Math.round(balanceDrops - res * DROPS)) / DROPS;
+  return { qty, reserveXrp: res, spendableXrp: spend, ownerCount: ownerCount || 0, activated: true };
+}
+
+export async function readXrpHotView(env) {
+  let cached = null;
+  try { cached = JSON.parse((await env.OTP_KV.get(HOT_LAST_KEY)) || "null"); } catch { cached = null; }
+  if (cached && cached.address === XRP_HOT_ADDRESS && Date.now() - Date.parse(cached.asOf || 0) < HOT_TTL_MS) return cached;
+  const errors = [];
+  let info = null, activated = true, reserve = null, price = null;
+  await Promise.all([
+    rpc("account_info", { account: XRP_HOT_ADDRESS, ledger_index: "validated", strict: true }).then((r) => { info = r; })
+      .catch((e) => { if (e && e.message === "actNotFound") activated = false; else errors.push("balance"); }),
+    rpc("server_state", {}).then((r) => { reserve = reserveFromServer(r); }).catch(() => { reserve = null; }),
+    xrpPrice().then((p) => { price = p; }).catch(() => { price = null; }),
+  ]);
+  if (!reserve) reserve = cached && cached.reserveBase != null ? { base: cached.reserveBase, inc: cached.reserveInc } : null;
+  if (!reserve) errors.push("reserve");
+  if (!(price > 0)) errors.push("price");
+  const ad = info && info.account_data;
+  const okBal = !!ad || !activated;
+  const prevOk = cached && cached.address === XRP_HOT_ADDRESS && cached.qty != null;
+  let n;
+  if (okBal) n = hotNumbers({ balanceDrops: ad ? Number(ad.Balance) : 0, ownerCount: ad ? Number(ad.OwnerCount || 0) : 0, reserve, activated });
+  else n = prevOk ? { qty: cached.qty, reserveXrp: cached.reserveXrp, spendableXrp: cached.spendableXrp, ownerCount: cached.ownerCount, activated: cached.activated } : { qty: null, reserveXrp: null, spendableXrp: null, ownerCount: null, activated: null };
+  const px = price > 0 ? price : (prevOk ? cached.priceUsd : null);
+  const view = {
+    configured: true, chain: "xrpl", symbol: "XRP", name: "XRP", label: XRP_LABELS.hot, heldAt: "Self custody",
+    address: XRP_HOT_ADDRESS, addressUrl: ADDR_URL + XRP_HOT_ADDRESS,
+    ...n, reserveBase: reserve ? reserve.base : null, reserveInc: reserve ? reserve.inc : null,
+    priceUsd: px, valueUsd: n.qty != null && px ? usdOf(n.qty, px) : (n.qty === 0 ? 0 : null),
+    spendableUsd: n.spendableXrp != null && px ? usdOf(n.spendableXrp, px) : null,
+    sendEnabled: XRP_SEND_ENABLED, sendNote: XRP_SEND_OFF, receiveNote: XRP_RECV_NOTE, destinationTagNeeded: false,
+    vault: { label: XRP_LABELS.vault, setUp: false, note: XRP_VAULT_NOTE },
+    labels: XRP_LABELS,
+    stale: !okBal && !!prevOk, errors: [...new Set(errors)], asOf: new Date().toISOString(),
+  };
+  if (okBal) { try { await env.OTP_KV.put(HOT_LAST_KEY, JSON.stringify(view), { expirationTtl: 30 * 86400 }); } catch { /* best effort */ } }
+  return view;
+}
+
+/** History rows for the XRP Hot Wallet in the /activity format. Dust (incoming < XRP_DUST_DROPS) is flagged for the Requests folder. */
+export function rowsFromXrpTxs({ address = XRP_HOT_ADDRESS, transactions = [], hist = [], price = null }) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of transactions) {
+    const tx = (raw && (raw.tx || raw.tx_json)) || {};
+    const meta = (raw && (raw.meta || raw.metaData)) || {};
+    const hash = String(tx.hash || raw.hash || "");
+    if (!hash || seen.has(hash) || raw.validated === false) continue;
+    if (meta.TransactionResult && !/^tes/.test(meta.TransactionResult) && !/^tec/.test(meta.TransactionResult)) continue;
+    const drops = xrpDeltaDrops(raw, address);
+    if (!drops) continue;
+    seen.add(hash);
+    const dir = drops > 0 ? "in" : "out";
+    const qty = Math.abs(drops) / DROPS;
+    const at = rippleTimeToIso(tx.date != null ? tx.date : raw.date) || (raw.close_time_iso ? new Date(raw.close_time_iso).toISOString() : null);
+    if (!at) continue;
+    const px = priceAt(hist, at) != null ? priceAt(hist, at) : price;
+    const value = px != null ? (qty * px < 0.01 ? Math.round(qty * px * 1e6) / 1e6 : Math.round(qty * px * 100) / 100) : null;
+    const counterparty = dir === "in" ? (tx.Account && tx.Account !== address ? tx.Account : null) : (tx.Destination && tx.Destination !== address ? tx.Destination : null);
+    const dust = dir === "in" && Math.abs(drops) < XRP_DUST_DROPS;
+    out.push({
+      id: `onchain:xrpl:${hash}:${dir}:XRP:`, symbol: "XRP", type: dir === "in" ? "deposit" : "withdraw", dir, at, qty, price: px, value,
+      status: "confirmed", venue: "hot_wallet", wallet: XRP_LABELS.hot, source: "onchain", chain: "xrpl", txHash: hash, explorerUrl: TX_URL + hash, counterparty,
+      ...(tx.DestinationTag != null ? { destinationTag: tx.DestinationTag } : {}),
+      ...(dust ? { dust: true, folder: "requests", note: "Dust: a tiny XRP payment you didn't ask for. It moves to Requests." } : {}),
+    });
+  }
+  return out;
+}
+
+export async function fetchXrpHotRows(address = XRP_HOT_ADDRESS, price = null) {
+  let all = [];
+  let marker;
+  for (let i = 0; i < 8 && all.length < MAX_ACTIVITY_TXS; i++) {
+    const params = { account: address, ledger_index_min: -1, ledger_index_max: -1, limit: 100, binary: false, forward: false };
+    if (marker) params.marker = marker;
+    let pack;
+    try { pack = await rpc("account_tx", params); } catch (e) { if (e && e.message === "actNotFound") return []; throw e; }
+    const batch = (pack && pack.transactions) || [];
+    all = all.concat(batch);
+    if (!pack || !pack.marker || !batch.length) break;
+    marker = pack.marker;
+  }
+  const hist = await priceHistory();
+  return rowsFromXrpTxs({ address, transactions: all, hist, price: price != null ? price : await xrpPrice().catch(() => null) });
+}
+
 export function resetXrpMemo() { memo.clear(); priceMemo = { at: 0, v: null }; histMemo = { at: 0, rows: null }; }
 
 export function createXrpRoutes({ json, rateLimit }) {
@@ -546,6 +681,11 @@ export function createXrpRoutes({ json, rateLimit }) {
       if (!(cfg.addresses && cfg.addresses.length)) return json({ ...publicCfg(cfg), txs: [], errors: [] }, 200, corsNs);
       if (url.searchParams.get("config") === "1") return json({ ...publicCfg(cfg), updatedAt: cfg.updatedAt }, 200, corsNs);
       return json(await readView(env, cfg), 200, corsNs);
+    }
+
+    if (path === "/wallet/xrp/hot") {   // XRP Hot Wallet: GET only, public address, no key, sends off
+      if (request.method !== "GET") return json({ error: "not_found" }, 404, cors);
+      return json(await readXrpHotView(env), 200, corsNs);
     }
 
     if (path === "/wallet/xrp/activity" && request.method === "GET") {

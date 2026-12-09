@@ -1005,3 +1005,6 @@ body.cm-lock{overflow:hidden}
 .t-ext input{margin-top:3px;width:auto}
 .t-ext small{display:block;color:var(--muted);font-size:.72rem}
 .t-ext[hidden]{display:none}
+/* XRP Hot Wallet history: unrequested dust payments are flagged until the Requests folder takes them */
+.tx-list li.tx-dust{opacity:.75}
+.tx-dust-flag{margin-left:6px;font-size:11px;font-weight:600;color:#f59e0b;border:1px dashed rgba(245,158,11,.6);border-radius:6px;padding:0 5px}

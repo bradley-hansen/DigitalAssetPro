@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=75" />
+  <link rel="stylesheet" href="styles.css?v=76" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -73,6 +73,7 @@
                     <option value="solana">Solana</option>
                     <option value="bitcoin">Bitcoin</option>
                     <option value="doge">Dogecoin</option>
+                    <option value="xrpl">XRP Ledger</option>
                   </select>
                 </label>
                 <button type="button" id="wallet-recv-copy">Copy</button>
@@ -169,9 +170,9 @@
           </div>
         </section>
 
-        <section class="card coin-card" id="xrp-card" aria-label="XRP wallet" hidden>
+        <section class="card coin-card" id="xrp-card" aria-label="XRP on Coinbase (view-only)" hidden>
           <div class="chart-head">
-            <h3>XRP <span class="range">Wallet · view only</span></h3>
+            <h3>XRP on Coinbase (view-only)</h3>
             <button id="xrp-refresh" class="btn-ghost" type="button">Refresh</button>
           </div>
           <div id="xrp-empty" class="coin-empty">
@@ -207,7 +208,7 @@
               <button type="button" id="xrp-recv" class="cb-btn">Receive</button>
               <button type="button" id="xrp-send" class="cb-btn" disabled aria-describedby="xrp-send-note">Send</button>
             </div>
-            <p class="muted small coin-note" id="xrp-send-note">XRP sends coming after you add your key</p>
+            <p class="muted small coin-note" id="xrp-send-note">XRP sends aren't turned on yet</p>
             <h4 class="coin-sub">Recent transactions</h4>
             <p class="muted small" id="xrp-tx-empty">Loading…</p>
             <ul class="tx-list" id="xrp-tx-list" hidden></ul>
@@ -719,6 +720,6 @@
   </div>
   <div class="toast" id="toast" role="status" hidden></div>
   <script src="qrcode-generator.js?v=55"></script>
-  <script type="module" src="dashboard.js?v=86"></script>
+  <script type="module" src="dashboard.js?v=87"></script>
 </body>
 </html>
