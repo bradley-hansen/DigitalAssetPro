@@ -33,7 +33,7 @@ const lists = {
 
 function summary(venue, o) {
   const base = { venue, id: o.id, source: o.source || null, side: o.side, symbol: o.symbol, amountType: o.amountType, amount: o.amount, note: o.note || "", createdAt: o.createdAt, status: o.status };
-  if (venue === "robinhood") return { ...base, assetClass: o.assetClass, orderType: o.orderType || "market", limitPrice: o.limitPrice ?? null, timeInForce: o.timeInForce || null, account: "Robinhood MCP ••6892" };
+  if (venue === "robinhood") return { ...base, assetClass: o.assetClass, orderType: o.orderType || "market", limitPrice: o.limitPrice ?? null, timeInForce: o.timeInForce || null, marketHours: o.marketHours || "regular_hours", account: "Robinhood MCP ••6892" };
   return { ...base, kind: o.kind || null, chain: o.chain, to: o.to || null, usdEstimate: o.usdEstimate ?? null, hold: o.hold || null, account: "Hot wallet",
     ...(o.kind === "thorchain" ? { route: "THORChain", fromAsset: o.fromAsset || null, toAsset: "BTC.BTC", expectedBtc: o.quote && o.quote.expectedOut != null ? o.quote.expectedOut : null } : {}) };
 }

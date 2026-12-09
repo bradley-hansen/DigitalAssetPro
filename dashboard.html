@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=74" />
+  <link rel="stylesheet" href="styles.css?v=75" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -298,6 +298,7 @@
                 <input id="t-limit" type="text" inputmode="decimal" autocomplete="off" placeholder="0.00" />
               </label>
             </div>
+            <label class="t-ext" id="t-ext-wrap"><input id="t-ext" type="checkbox" /><span>Extended hours <small>premarket 4:00–9:30 AM ET or after hours 4:00–8:00 PM ET. Limit orders only.</small></span></label>
             <label class="tf"><span>Note (optional)</span>
               <input id="t-note" type="text" maxlength="280" autocomplete="off" placeholder="Why this trade?" />
             </label>
@@ -354,6 +355,7 @@
       </div>
       </div>
       <div class="cm-price"><b id="cm-price">—</b><span id="cm-change" aria-live="polite"></span></div>
+      <div class="ext cm-ext" id="cm-ext" hidden></div>
       <div class="chart-toolbar" id="cm-toolbar">
         <div class="chart-ranges cm-ranges" id="cm-ranges" role="group" aria-label="Chart range">
           <button type="button" data-r="1d">1D</button>
@@ -716,6 +718,6 @@
   </div>
   <div class="toast" id="toast" role="status" hidden></div>
   <script src="qrcode-generator.js?v=55"></script>
-  <script type="module" src="dashboard.js?v=83"></script>
+  <script type="module" src="dashboard.js?v=84"></script>
 </body>
 </html>

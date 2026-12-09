@@ -55,7 +55,7 @@ function round(n, dp) { const f = 10 ** dp; return Math.round(n * f) / f; }
 function decimals(n) { const s = String(n); const i = s.indexOf("."); return i < 0 ? 0 : s.length - i - 1; }
 
 // Returns {order} or {error}
-export function validateOrder(b) {
+export function validateOrder(b, now = new Date()) {
   if (!b || typeof b !== "object") return { error: "bad_body" };
   const assetClass = b.assetClass === undefined || b.assetClass === "" ? "stock" : String(b.assetClass).toLowerCase();
   if (assetClass !== "stock" && assetClass !== "crypto") return { error: "invalid_asset_class" };
@@ -91,7 +91,22 @@ export function validateOrder(b) {
     if (orderType === "limit" && amount * limitPrice > MAX_DOLLARS) return { error: "amount_too_large", max: MAX_DOLLARS };
   }
   const note = b.note ? String(b.note).replace(/[\u0000-\u001f]/g, " ").slice(0, 280) : "";
-  return { order: { assetClass, side, symbol, amountType, amount, orderType, limitPrice, note } };
+  // Extended hours (Robinhood MCP market_hours "extended_hours": premarket 4:00-9:30 AM ET, after hours 4:00-8:00 PM ET).
+  // Stocks only, LIMIT orders only with a limit price (whole shares, enforced above). Anything else is regular_hours (omitted).
+  const mh = b.marketHours == null || b.marketHours === "" ? (b.extendedHours === true ? "extended_hours" : "regular_hours") : String(b.marketHours).toLowerCase();
+  if (mh !== "regular_hours" && mh !== "extended_hours") return { error: "invalid_market_hours" };
+  if (mh === "extended_hours") {
+    if (assetClass !== "stock") return { error: "extended_hours_stocks_only" };
+    if (orderType !== "limit" || !(limitPrice > 0)) return { error: "extended_hours_limit_only" };
+    if (isWeekendET(now)) return { error: "extended_hours_closed" };
+  }
+  return { order: { assetClass, side, symbol, amountType, amount, orderType, limitPrice, ...(mh === "extended_hours" ? { marketHours: "extended_hours" } : {}), note } };
+}
+
+// Premarket/after-hours only exist Monday to Friday (holidays are not checked here; Robinhood rejects those).
+export function isWeekendET(d) {
+  const wd = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", weekday: "short" }).format(d);
+  return wd === "Sat" || wd === "Sun";
 }
 
 function newId() {
@@ -144,6 +159,7 @@ export async function notifyWebhook(env, order) {
     orderType: order.orderType, limitPrice: order.limitPrice,
     rationale: order.note || "", runId: order.runId || null, model: order.model || null,
     timeInForce: order.timeInForce || null, quote: order.quote || null,
+    marketHours: order.marketHours || "regular_hours",
     status: order.status, createdAt: order.createdAt,
   });
 }
@@ -173,6 +189,7 @@ export function createOrders(deps) {
   // extra: {runId, model, note} for Gemini orders. Never talks to Robinhood.
   async function enqueue(env, body, source, ctx, extra) {
     const v = validateOrder(body);
+    if (!v.error && v.order.marketHours && source === "gemini") return { error: "auto_trader_no_extended_hours", status: 400 };
     if (v.error) return { error: v.error, status: 400, ...(v.max ? { max: v.max } : {}), ...(v.min ? { min: v.min } : {}) };
     // Manual dashboard buys only: reject amounts that will not clear, including the ~1% crypto market-buy hold.
     // Gemini limits (maxOrderUsd, maxDailyUsd, cashReserveUsd, ...) stay in ai.js; dashboard orders are not held to the cash reserve.

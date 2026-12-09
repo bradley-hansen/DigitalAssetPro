@@ -8,6 +8,8 @@
 // Returns {symbol, asset, range, source, points:[[unixSeconds, close], ...], candles:[[t,o,h,l,c], ...]|null, fetchedAt}.
 // candles is null when the source has no real OHLC (never fabricated from line points).
 
+import { loadExt } from "./exthours.js";
+
 const CB = "https://api.exchange.coinbase.com";
 const KR = "https://api.kraken.com/0/public/OHLC";
 const KR_TICKER = "https://api.kraken.com/0/public/Ticker";
@@ -469,7 +471,25 @@ export function createChart({ json }) {
         quotes[it.symbol] = { error: e instanceof Unsupported ? "unsupported" : "unavailable", asset: it.asset };
       }
     }));
-    return json({ quotes, fetchedAt: new Date().toISOString() }, 200, cors);
+    // ext=1: premarket / after-hours price for stocks (see exthours.js) and the market session. Capped to keep subrequests low.
+    let session = null;
+    if (url.searchParams.get("ext") === "1") {
+      const stocks = items.filter((it) => it.asset === "stock").slice(0, 12);
+      const refs = new Set(stocks.map((it) => it.symbol));
+      if (!refs.has("SPY")) stocks.push({ symbol: "SPY", asset: "stock", ref: true });
+      await Promise.all(stocks.map(async (it) => {
+        try {
+          const x = await loadExt(it.symbol);
+          if (it.symbol === "SPY") session = x.session;
+          if (it.ref) return;
+          quotes[it.symbol] = { ...(quotes[it.symbol] || {}), session: x.session, ext: x.ext };
+        } catch (e) {
+          if (it.ref) return;
+          quotes[it.symbol] = { ...(quotes[it.symbol] || {}), ext: null, extError: e && e.unsupported ? "unsupported" : "unavailable" };
+        }
+      }));
+    }
+    return json({ quotes, session, fetchedAt: new Date().toISOString() }, 200, cors);
   }
 
   return { handle, handleQuotes };

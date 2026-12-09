@@ -8,7 +8,8 @@ const num = (x) => (x == null ? null : Number(x));
 export function approvalFields(venue, o) {
   if (venue === "robinhood") {
     return { venue, id: o.id, source: o.source || null, assetClass: o.assetClass, side: o.side, symbol: o.symbol, amountType: o.amountType, amount: num(o.amount),
-      orderType: o.orderType || "market", limitPrice: num(o.limitPrice), timeInForce: o.timeInForce || null };
+      orderType: o.orderType || "market", limitPrice: num(o.limitPrice), timeInForce: o.timeInForce || null,
+      ...(o.marketHours === "extended_hours" ? { marketHours: "extended_hours" } : {}) };   // only added when set, so existing approvals keep their hash
   }
   return { venue: "wallet", id: o.id, source: o.source || null, side: o.side, kind: o.kind || null, symbol: o.symbol, chain: o.chain || null, to: o.to ? (o.chain === "solana" ? String(o.to) : String(o.to).toLowerCase()) : null,   // base58 is case-sensitive
     amountType: o.amountType, amount: num(o.amount) };

@@ -246,6 +246,7 @@ function recDetail(rec) {
   if (rec.confidence) head.append(el("span", "rec-conf", `${rec.confidence} confidence`));
   if (rec.timing) head.append(el("span", "rec-timing", rec.timing));
   d.append(head);
+  if (rec.assetClass === "stock") d.append(extSlot(rec.symbol, false));
   const kv = el("dl", "rec-kv");
   const add = (k, v) => { kv.append(el("dt", null, k), el("dd", null, v)); };
   if (rec.assetClass === "stock") {
@@ -328,6 +329,7 @@ function renderRows(filter = "") {
     if (r.price != null) {
       price.append(document.createTextNode(money(r.price)));
       if (r.change24h != null) price.append(el("small", up ? "up" : "down", `${up ? "▲" : "▼"} ${Math.abs(r.change24h).toFixed(1)}%`));
+      if (r.assetClass !== "crypto") price.append(extSlot(r.symbol, true));
     } else {
       price.append(document.createTextNode("—"), el("small", "unavail", "Price unavailable"));
     }
@@ -747,6 +749,7 @@ function applyBalanceData(data, updatedText, opts) {
       const val = document.createElement("span");
       val.textContent = money(Number(h.value) || 0);
       right.append(val);
+      if (hsym && !crypto) right.append(extSlot(hsym, true));
       // Unrealized P/L vs cost basis (average cost × qty), with percent. Do not use dayChange.
       const g = formatHoldingGain(h);
       const c2 = document.createElement("small");
@@ -4485,6 +4488,7 @@ function init() {
   initAi();
   initWatchlist();
   initChartModal();
+  initExtHours();
   renderPmSummary();
   renderWatch();
   loadRecs();
@@ -4751,6 +4755,11 @@ const ERR_TEXT = {
   too_many_pending: "You already have 25 orders awaiting approval. Cancel some first.",
   rate_limited: "Too many orders this hour. Try again later.",
   mfa_required: "Two-factor check needed. Sign out and sign back in.",
+  extended_hours_limit_only: "Extended-hours orders must be limit orders with a limit price.",
+  extended_hours_stocks_only: "Extended hours is for stocks only.",
+  extended_hours_closed: "Premarket and after-hours trading is closed on weekends.",
+  invalid_market_hours: "Unsupported trading session.",
+  auto_trader_no_extended_hours: "The Auto-Trader doesn't trade extended hours.",
 };
 function exceedsBuyText(max, asset) {
   if (asset === "crypto") return "That's more than you can buy right now (max " + money(max) + "). Robinhood can hold about 1% extra on a crypto market buy.";
@@ -4788,14 +4797,16 @@ function readTicket() {
     if (asset === "stock" && orderType === "limit" && !Number.isInteger(amount)) return { error: ERR_TEXT.stock_limit_whole_shares };
     if (orderType === "limit" && amount * limitPrice > 10000) return { error: ERR_TEXT.amount_too_large };
   }
-  return { order: { assetClass: asset, side: ticket.side, symbol, amountType, amount, orderType, limitPrice, note } };
+  const ext = asset === "stock" && !!$("t-ext").checked;
+  if (ext && (orderType !== "limit" || !limitRaw)) return { error: ERR_TEXT.extended_hours_limit_only };
+  return { order: { assetClass: asset, side: ticket.side, symbol, amountType, amount, orderType, limitPrice, ...(ext ? { marketHours: "extended_hours" } : {}), note } };
 }
 
 function describe(o) {
   const unit = o.assetClass === "crypto" ? o.symbol : (o.amount === 1 ? "share" : "shares");
   const qty = o.amountType === "dollars" ? money(Number(o.amount)) + " of " + o.symbol : `${o.amount} ${unit}${o.assetClass === "crypto" ? "" : " of " + o.symbol}`;
   const how = o.orderType === "limit" ? `limit at ${money(Number(o.limitPrice))}` : "market";
-  return `${o.side === "buy" ? "Buy" : "Sell"} ${qty} · ${how}`;
+  return `${o.side === "buy" ? "Buy" : "Sell"} ${qty} · ${how}${o.marketHours === "extended_hours" ? " · extended hours" : ""}`;
 }
 
 function syncTicketUi() {
@@ -4805,13 +4816,22 @@ function syncTicketUi() {
   $("t-symbol").placeholder = crypto ? "BTC, ETH, ZEC" : "AAPL";
   $("t-sym-label").textContent = crypto ? "Coin" : "Symbol";
   $("t-units-opt").textContent = crypto ? "Coins" : "Shares";
+  // Extended hours (stocks only): locks the ticket to a whole-share LIMIT order, the only kind Robinhood runs outside regular hours.
+  $("t-ext-wrap").hidden = crypto;
+  if (crypto) $("t-ext").checked = false;
+  const ext = !crypto && $("t-ext").checked;
+  if (ext) { $("t-order-type").value = "limit"; $("t-amount-type").value = "shares"; }
+  const locked = !!ticket.pending;   // review step: everything stays disabled
+  $("t-order-type").disabled = ext || locked;
+  $("t-amount-type").disabled = ext || locked;
   const dollars = $("t-amount-type").value === "dollars";
   $("t-amount-label").textContent = dollars ? "Amount ($)" : crypto ? "Coins" : "Shares";
   $("t-amount").placeholder = dollars ? "25.00" : crypto ? "0.05" : "1";
   const limit = $("t-order-type").value === "limit";
   $("t-limit-wrap").hidden = !limit;
   let hint = "";
-  if (!crypto && dollars) hint = "Dollar-amount stock orders are market orders during regular hours (9:30–4:00 ET). Use shares for a limit order.";
+  if (ext) hint = "Extended-hours order: limit price required, whole shares, only fills in premarket (4:00–9:30 AM ET) or after hours (4:00–8:00 PM ET)." + (extState.session === "regular" ? " The market is open right now, so it won't fill until the next extended session." : extState.session && sessionText() ? " Market now: " + sessionText() + "." : "");
+  else if (!crypto && dollars) hint = "Dollar-amount stock orders are market orders during regular hours (9:30–4:00 ET). Use shares for a limit order.";
   else if (!crypto && limit) hint = "Stock limit orders take whole shares.";
   else if (crypto) hint = "Crypto trades 24/7. Minimum size depends on the coin.";
   $("t-hint").textContent = hint;
@@ -4829,6 +4849,7 @@ function resetReview() {
   $("t-back").hidden = true;
   $("t-review-btn").hidden = false;
   document.querySelectorAll("#ticket-form input, #ticket-form select, #ticket-form [data-asset], #ticket-form [data-side]").forEach((el) => (el.disabled = false));
+  syncTicketUi();   // re-lock order type / amount type when Extended hours is checked
 }
 
 function reviewTicket() {
@@ -4843,7 +4864,7 @@ function reviewTicket() {
   head.querySelector("b").textContent = describe(r.order);
   const meta = document.createElement("div");
   meta.className = "muted small";
-  meta.textContent = `${r.order.assetClass === "crypto" ? "Crypto" : "Stock"} · Robinhood MCP account${r.order.note ? " · Note: " + r.order.note : ""}`;
+  meta.textContent = `${r.order.assetClass === "crypto" ? "Crypto" : "Stock"}${r.order.marketHours === "extended_hours" ? " · Extended hours (limit only)" : ""} · Robinhood MCP account${r.order.note ? " · Note: " + r.order.note : ""}`;
   const warn = document.createElement("div");
   warn.className = "warn";
   warn.textContent = "This creates a request. Nothing is placed in Robinhood until you approve it with a 2FA code here or say yes in the Grok Bot chat.";
@@ -4879,6 +4900,7 @@ async function submitTicket() {
     addMsg(`Order request: ${describe(d.order)}. Waiting for your approval (2FA on the website, or chat).`, "ai", "order queued");
     resetReview();
     $("t-amount").value = ""; $("t-limit").value = ""; $("t-note").value = "";
+    $("t-ext").checked = false; syncTicketUi();
     const ok = $("t-success");
     if (ok) {
       ok.textContent = "Request sent: " + describe(d.order) + ". Approve it in your Orders list with a 2FA code, or say yes in the Grok Bot chat.";
@@ -5056,6 +5078,7 @@ function apRows(venue, o) {
     rows.push(["Quantity", o.amountType === "dollars" ? money(Number(o.amount)) + " worth" : `${o.amount} ${o.assetClass === "crypto" ? o.symbol : (o.amount === 1 ? "share" : "shares")}`]);
     rows.push(["Est. USD", o.amountType === "dollars" ? money(Number(o.amount)) : "At the market price when it runs"]);
     rows.push(["Order type", o.orderType === "limit" ? `Limit at ${money(Number(o.limitPrice))}${o.timeInForce === "gtc" ? ", good till canceled" : ""}` : "Market"]);
+    if (o.marketHours === "extended_hours") rows.push(["Session", "Extended hours (premarket or after hours), limit only"]);
     rows.push(["Network", "Robinhood (no wallet)"]);
   } else {
     const nat = (CHAIN_INFO[o.chain] || {}).native || "";
@@ -5180,6 +5203,7 @@ function initTrading() {
     if (ticket.asset === "stock" && $("t-amount-type").value === "dollars") $("t-order-type").value = "market";
     syncTicketUi();
   });
+  $("t-ext").addEventListener("change", syncTicketUi);
   $("t-order-type").addEventListener("change", () => {
     if (ticket.asset === "stock" && $("t-order-type").value === "limit") $("t-amount-type").value = "shares";
     syncTicketUi();
@@ -5394,7 +5418,7 @@ function syncWatchNote() {
       (recsDoc && recsDoc.scan && recsDoc.scan.crypto && Number.isFinite(recsDoc.scan.crypto.universe) ? ` · scanned ${recsDoc.scan.crypto.universe.toLocaleString("en-US")} Robinhood US coins` : "") +
       (when ? ` · engine run ${when}.` : ".")
     : recsState === "ok"
-      ? `Value-engine calls from SEC filings and daily closes · run ${when}` + (recsDoc.scan && Number.isFinite(recsDoc.scan.universe) ? ` · scanned ${recsDoc.scan.universe.toLocaleString("en-US")} stocks` : "") + `. Prices are the last close, not live. Tap a call for the reasoning.`
+      ? `Value-engine calls from SEC filings and daily closes · run ${when}` + (recsDoc.scan && Number.isFinite(recsDoc.scan.universe) ? ` · scanned ${recsDoc.scan.universe.toLocaleString("en-US")} stocks` : "") + `. Prices are the last close, not live; premarket and after-hours prices show under them when available. Tap a call for the reasoning.` + (sessionText() ? ` Market: ${sessionText()}.` : "")
       : recsState === "loading" ? "Loading value-engine calls…" : "Recommendations unavailable.";
 }
 
@@ -5411,6 +5435,95 @@ function initWatchlist() {
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && watchTab === "crypto") loadCryptoQuotes();
   });
+}
+
+/* ------------------------------ premarket / after hours ------------------------------ */
+// Prices come from the Worker's GET /quotes?ext=1 (Yahoo extended-hours bars, see worker exthours.js). Shown under the regular
+// price as "Premarket" / "After hours" with the change vs the regular close. Nothing is shown during the regular session, and
+// nothing is guessed: no data, no line.
+const EXT_LABEL = { premarket: "Premarket", after_hours: "After hours" };
+const SESSION_LABEL = { premarket: "Premarket", regular: "Market open", after_hours: "After hours", closed: "Closed" };
+const extState = { session: null, bySym: new Map(), busy: false, at: 0 };
+const extClock = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit" });
+const extDay = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" });
+const extWeekday = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", weekday: "short" });
+
+function extInfo(sym) { const q = extState.bySym.get(String(sym || "").toUpperCase()); return q && q.ext ? q.ext : null; }
+function extWhen(x) {
+  const d = new Date(x.time * 1000);
+  const same = extDay.format(d) === extDay.format(new Date());
+  return (same ? "" : extWeekday.format(d) + " ") + extClock.format(d) + " ET";
+}
+/** Text for one stock's extended-hours price, e.g. "After hours $352.87 ▼ −$1.18 (−0.33%) · 7:59 PM ET". compact drops the dollar change. */
+function extText(x, compact) {
+  const up = x.change == null ? null : x.change >= 0;
+  const sg = up ? "+" : "−";
+  let t = `${EXT_LABEL[x.kind]} ${money(x.price)}`;
+  if (x.change != null && x.changePct != null) t += compact ? ` ${up ? "▲" : "▼"} ${sg}${formatPct(x.changePct)}%` : ` ${up ? "▲" : "▼"} ${sg}${money(Math.abs(x.change))} (${sg}${formatPct(x.changePct)}%)`;
+  if (!compact || !x.live) t += ` · ${extWhen(x)}`;
+  return t;
+}
+function fillExt(node, sym, compact) {
+  const x = extInfo(sym);
+  node.classList.remove("up", "down");
+  if (!x) { node.hidden = true; node.textContent = ""; node.removeAttribute("title"); return; }
+  node.textContent = extText(x, compact);
+  if (x.change != null) node.classList.add(x.change >= 0 ? "up" : "down");
+  node.title = x.close != null ? `Change vs the regular-session close ${money(x.close)}${x.closeDate ? " (" + x.closeDate + ")" : ""}` : "";
+  node.hidden = false;
+}
+function extSlot(sym, compact) {
+  const n = el("small", "ext"); n.dataset.extSym = sym; if (compact) n.dataset.extCompact = "1"; n.hidden = true;
+  fillExt(n, sym, !!compact);
+  return n;
+}
+function paintExt() {
+  document.querySelectorAll("[data-ext-sym]").forEach((n) => fillExt(n, n.dataset.extSym, n.dataset.extCompact === "1"));
+  if (cm.open && cm.asset === "stock") fillExt($("cm-ext"), cm.sym, false); else if ($("cm-ext")) $("cm-ext").hidden = true;
+  syncWatchNote();
+  if ($("ticket-form")) syncTicketUi();
+}
+function sessionText() {
+  const s = extState.session;
+  return s && SESSION_LABEL[s] ? `${SESSION_LABEL[s]} · ${extClock.format(new Date())} ET` : "";
+}
+function extSymbols() {
+  const out = [];
+  const add = (s) => { s = String(s || "").toUpperCase(); if (s && /^[A-Z]{1,5}([.-][A-Z]{1,2})?$/.test(s) && !out.includes(s)) out.push(s); };
+  if (cm.open && cm.asset === "stock") add(cm.sym);
+  [...lastHoldings.values()].filter((h) => String(h.assetClass || "").toLowerCase() !== "crypto").forEach((h) => add(h.symbol));
+  stockRecs().forEach((r) => add(r.symbol));
+  return out.slice(0, 48);
+}
+async function loadExt() {
+  if (!currentUser || extState.busy || document.hidden) return;
+  extState.busy = true;
+  try {
+    const syms = extSymbols();
+    const batches = [];
+    for (let i = 0; i < syms.length; i += 12) batches.push(syms.slice(i, i + 12));
+    if (!batches.length) batches.push(["SPY"]);
+    const headers = await authHeaders();
+    for (const b of batches) {
+      const qs = b.map((s) => encodeURIComponent(s) + ":stock").join(",");
+      let d = null;
+      try {
+        const r = await fetch(API + "/quotes?symbols=" + qs + "&ext=1&t=" + Date.now(), { headers, cache: "no-store" });
+        if (r.ok) d = await r.json();
+      } catch { /* leave the previous values */ }
+      if (!d) continue;
+      if (d.session) extState.session = d.session;
+      Object.entries(d.quotes || {}).forEach(([s, q]) => { if (q && (q.ext || q.session)) extState.bySym.set(s.toUpperCase(), { ext: q.ext || null, session: q.session || null }); });
+      paintExt();
+    }
+    extState.at = Date.now();
+  } finally { extState.busy = false; }
+}
+function initExtHours() {
+  loadExt();
+  setInterval(() => { if (!document.hidden) loadExt(); }, 90000);
+  setInterval(() => { if (!document.hidden) syncWatchNote(); }, 60000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && Date.now() - extState.at > 30000) loadExt(); });
 }
 
 /* ------------------------------ price chart modal (CoinMarketCap-style) ------------------------------ */
@@ -5880,6 +5993,7 @@ function openChart(sym, asset, opts = {}) {
   syncStarButton($("cm-star"), walletAsset(sym) ? sym : null);
   cmRenderPosition();
   cmRenderContracts();
+  if (asset === "stock") { fillExt($("cm-ext"), sym, false); if (!extInfo(sym)) loadExt(); } else $("cm-ext").hidden = true;
   if (cm.wallet) $("cm-pos").hidden = true;
   cmRenderActions();
   $("cm").hidden = false;
