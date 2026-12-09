@@ -4737,6 +4737,7 @@ function renderRecvSheet() {
   if (rv.sym) $("rv-title").textContent = rvNet === rv.sym ? `Receive ${rv.sym}` : `Receive ${rv.sym} on ${rvNet}`;   // the network is always in the title ("Receive BABYDOGE on Base")
   $("rv-sub").textContent = rv.sym ? `Network: ${rvNet} · scan or copy this address` : `Receive on ${meta.name}`;
   if (chain === "xrpl") { const who = rv.xrpVault ? XRP_LABEL.vault : XRP_LABEL.hot; $("rv-title").textContent = "Receive XRP · " + who; $("rv-sub").textContent = "Network: XRP Ledger · " + who + " (self custody) · scan or copy this address"; }
+  syncRecvXrpWho(chain);
   if (rv.sym === "BTC") $("rv-net-name").textContent = btcLbl || meta.name;
   // Token on a network where it isn't native (e.g. BABYDOGE on Ethereum, PEPE on BSC): say to send only that token on that network.
   const tokNet = rv.sym && !xrpMemo && !(rvBtcNetChoice() && chain === "base") && !(rv.sym === "BTC" && (chain === "bitcoin" || chain === "btc")) ? recvTokenNetLabel(rv.sym, chain) : "";
@@ -4753,6 +4754,39 @@ function renderRecvSheet() {
   const multi = rv.nets.length > 1;
   $("rv-net").hidden = !multi; $("rv-net-label").hidden = !multi;
   drawRecvQr(addr);
+}
+// Receive dialog: switch between "XRP Hot Wallet" and "XRP Vault" (both self custody). Shown only on the XRP Ledger, including when the XRP Vault's own Receive opened it.
+function recvXrpWhoBox() {
+  let box = $("rv-xrp-who");
+  if (box) return box;
+  const dlg = $("rv") && $("rv").querySelector(".cm-dialog"), head = dlg && dlg.querySelector(".cm-head");
+  if (!head) return null;
+  box = el("div", "seg"); box.id = "rv-xrp-who"; box.setAttribute("role", "group"); box.setAttribute("aria-label", "XRP wallet"); box.hidden = true;
+  for (const [v, label] of [["0", XRP_LABEL.hot], ["1", XRP_LABEL.vault]]) { const b = el("button", null, label); b.type = "button"; b.dataset.xrpVault = v; box.append(b); }
+  head.after(box);   // older cached dashboard.html without the switch: build the same switch here
+  bindRecvXrpWho(box);
+  return box;
+}
+function bindRecvXrpWho(box) {
+  if (box.dataset.bound) return;
+  box.dataset.bound = "1";
+  box.addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-xrp-vault]");
+    if (!b) return;
+    const vault = b.dataset.xrpVault === "1";
+    if (!!rv.xrpVault === vault) return;
+    rv.xrpVault = vault;
+    renderRecvSheet();
+  });
+}
+function syncRecvXrpWho(chain) {
+  const box = recvXrpWhoBox();
+  if (!box) return;
+  box.hidden = chain !== "xrpl";
+  for (const b of box.querySelectorAll("button[data-xrp-vault]")) {
+    const on = (b.dataset.xrpVault === "1") === !!rv.xrpVault;
+    b.classList.toggle("on", on); b.setAttribute("aria-pressed", on ? "true" : "false");
+  }
 }
 function openReceive({ sym, chain, nets, title, xrpVault } = {}) {
   const v = walletView || {};
@@ -4804,6 +4838,7 @@ function initReceive() {
   $("rv-net").addEventListener("change", () => { rv.chain = $("rv-net").value; renderRecvSheet(); });
   const rvp = $("rv-pick");
   if (rvp) rvp.addEventListener("change", () => { rv.pickId = rvp.value; renderRecvSheet(); });
+  const rvx = recvXrpWhoBox(); if (rvx) bindRecvXrpWho(rvx);
 
   $("rv-copy").addEventListener("click", async () => {
     const addr = recvAddress(rv.chain === "evm" ? "eth" : rv.chain);

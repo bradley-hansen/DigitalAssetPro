@@ -637,6 +637,10 @@
         <div class="sym"><span class="ico" aria-hidden="true">↓</span><div><b id="rv-title">Receive</b><small id="rv-sub">Scan this address</small></div></div>
         <button type="button" id="rv-close" class="trade-close" aria-label="Close receive">×</button>
       </div>
+      <div class="seg" id="rv-xrp-who" role="group" aria-label="XRP wallet" hidden>
+        <button type="button" data-xrp-vault="0" class="on" aria-pressed="true">XRP Hot Wallet</button>
+        <button type="button" data-xrp-vault="1" aria-pressed="false">XRP Vault</button>
+      </div>
       <div id="rv-pick-box" hidden>
         <label class="wd-amt" for="rv-pick">Address</label>
         <select id="rv-pick" class="sw-sel"></select>
@@ -761,6 +765,6 @@
   </div>
   <div class="toast" id="toast" role="status" hidden></div>
   <script src="qrcode-generator.js?v=55"></script>
-  <script type="module" src="dashboard.js?v=98"></script>
+  <script type="module" src="dashboard.js?v=99"></script>
 </body>
 </html>
