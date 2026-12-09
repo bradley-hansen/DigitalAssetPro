@@ -4,6 +4,7 @@
 // Changing the address or the "Held at" label needs a fresh 2FA check (auth.fresh), like the Bitcoin address.
 // This module is never connected to any XRP account until the owner pastes an address. No default address.
 
+import { applyRequests } from "./requests.js";
 import { readBtcXrpBalances, normalizeManualAmount, isCoinbaseHeld, usesLedgerBalance, MAX_WALLET_ADDRS, publicCoinbaseView } from "./coinbase.js";
 
 const CFG_KEY = "wallet:xrp-config";
@@ -183,6 +184,7 @@ export function summarizeXrpTx(entry, address) {
     confirmed: !!confirmed,
     at,
     explorerUrl: hash ? TX_URL + encodeURIComponent(hash) : "",
+    counterparty: drops > 0 ? (tx.Account && tx.Account !== address ? String(tx.Account) : null) : (drops < 0 && tx.Destination && tx.Destination !== address ? String(tx.Destination) : null),
   };
 }
 
@@ -669,6 +671,14 @@ export async function fetchXrpHotRows(address = XRP_HOT_ADDRESS, price = null) {
 
 export function resetXrpMemo() { memo.clear(); priceMemo = { at: 0, v: null }; histMemo = { at: 0, rows: null }; }
 
+// Requests folder: dust / look-alike senders are tagged so the card files them under Requests (see requests.js).
+async function withRequests(env, cfg, view) {
+  try {
+    const t = await applyRequests(env, view.txs || [], { chain: "xrp", sym: "XRP", own: (cfg.addresses || []).map((e) => e.address) });
+    return { ...view, txs: t.rows, requestSenders: t.requestSenders };
+  } catch { return view; }
+}
+
 export function createXrpRoutes({ json, rateLimit }) {
   async function handle(request, url, env, cors, auth) {
     const path = url.pathname.replace(/\/$/, "");
@@ -680,7 +690,7 @@ export function createXrpRoutes({ json, rateLimit }) {
       const cfg = await loadConfig(env);
       if (!(cfg.addresses && cfg.addresses.length)) return json({ ...publicCfg(cfg), txs: [], errors: [] }, 200, corsNs);
       if (url.searchParams.get("config") === "1") return json({ ...publicCfg(cfg), updatedAt: cfg.updatedAt }, 200, corsNs);
-      return json(await readView(env, cfg), 200, corsNs);
+      return json(await withRequests(env, cfg, await readView(env, cfg)), 200, corsNs);
     }
 
     if (path === "/wallet/xrp/hot") {   // XRP Hot Wallet: GET only, public address, no key, sends off
@@ -691,7 +701,7 @@ export function createXrpRoutes({ json, rateLimit }) {
     if (path === "/wallet/xrp/activity" && request.method === "GET") {
       const cfg = await loadConfig(env);
       if (!(cfg.addresses && cfg.addresses.length)) return json({ ...publicCfg(cfg), txs: [], errors: [] }, 200, corsNs);
-      return json(await readActivity(env, cfg), 200, corsNs);
+      return json(await withRequests(env, cfg, await readActivity(env, cfg)), 200, corsNs);
     }
 
     if (path === "/wallet/xrp/address" && request.method === "POST") {

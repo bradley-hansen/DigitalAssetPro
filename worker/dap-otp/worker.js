@@ -204,10 +204,10 @@ export default {
       catch (err) { console.error(err && err.stack || err); return json({ error: "server_error" }, 500, cors); }
     }
 
-    if (url.pathname === "/activity") {
+    if (url.pathname === "/activity" || url.pathname === "/activity/requests") {
       if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "forbidden_origin" }, 403, cors);
       try {
-        if (!(await syncAuth(request, env))) {
+        if (request.method !== "GET" || !(await syncAuth(request, env))) {   // moving a Requests item is owner-only
           const a = await ownerAuth(request, env, cors);
           if (a.response) return a.response;
         }

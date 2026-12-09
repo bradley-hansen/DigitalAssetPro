@@ -10,6 +10,7 @@
 //      Solana: getSignaturesForAddress on the owner and its token accounts (ATAs + getTokenAccountsByOwner), then getTransaction; last-good in KV.
 // Nothing here places, previews, or cancels an order, and nothing calls get_accounts.
 
+import { applyRequests, readRequestSenders, setChoice } from "./requests.js";
 import { fetchBinplorerBsc, fetchBitcoinRows, advanceScan, fetchNodeRealRows } from "./chainhist.js";
 import { btcSelfAddresses } from "./btc.js";
 import { DOGE_ADDRESS, fetchDogeRows, fetchDogePrice } from "./doge.js";
@@ -725,11 +726,21 @@ export async function buildActivity(env, symbol) {
 
 export function createActivity({ json }) {
   async function handle(request, url, env, cors) {
+    const ns = { ...cors, "Cache-Control": "private, no-store, no-cache" };
+    if (url.pathname === "/activity/requests") {   // Requests folder: GET sender list; POST { key, bucket, counterparty } moves one item
+      if (request.method === "GET") return json({ requestSenders: await readRequestSenders(env) }, 200, ns);
+      if (request.method !== "POST") return json({ error: "not_found" }, 404, cors);
+      let b = {};
+      try { b = await request.json(); } catch { return json({ error: "bad_json" }, 400, cors); }
+      const r = await setChoice(env, b || {});
+      return json(r, r.error ? 400 : 200, ns);
+    }
     if (request.method !== "GET") return json({ error: "not_found" }, 404, cors);
     const symbol = canonSymbol(url.searchParams.get("symbol") || "");
     if (!/^[A-Z0-9.-]{1,16}$/.test(symbol)) return json({ error: "invalid_symbol" }, 400, cors);
     const body = await buildActivity(env, symbol);
-    return json(body, 200, { ...cors, "Cache-Control": "private, no-store, no-cache" });
+    const tagged = await applyRequests(env, body.txs, { sym: symbol, own: [body.address].filter(Boolean) });
+    return json({ ...body, txs: tagged.rows, requestSenders: tagged.requestSenders }, 200, ns);
   }
   return { handle };
 }

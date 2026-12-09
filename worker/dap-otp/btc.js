@@ -3,6 +3,7 @@
 // There is NO key, NO signing and NO send path here. The Worker never sees or stores a private key or seed phrase.
 // Reads: owner session (same gate as GET /wallet). Changing the address needs a fresh 2FA check (auth.fresh), like the Allow list.
 
+import { applyRequests } from "./requests.js";
 import { readBtcXrpBalances, normalizeManualAmount, isCoinbaseHeld, usesLedgerBalance, MAX_WALLET_ADDRS, publicCoinbaseView } from "./coinbase.js";
 
 const CFG_KEY = "wallet:btc-config";
@@ -118,6 +119,9 @@ export function summarizeTx(tx, address) {
     at: confirmed && st.block_time ? new Date(st.block_time * 1000).toISOString() : null,
     blockHeight: confirmed ? (st.block_height || null) : null,
     explorerUrl: TX_URL + encodeURIComponent(String(tx && tx.txid || "")),
+    counterparty: net > 0
+      ? ((((tx && tx.vin) || []).find((i) => i && i.prevout && i.prevout.scriptpubkey_address && i.prevout.scriptpubkey_address !== address) || {}).prevout || {}).scriptpubkey_address || null
+      : net < 0 ? ((((tx && tx.vout) || []).find((o) => o && o.scriptpubkey_address && o.scriptpubkey_address !== address)) || {}).scriptpubkey_address || null : null,
   };
 }
 
@@ -427,7 +431,11 @@ export function createBtcRoutes({ json, rateLimit }) {
       const cfg = await loadConfig(env);
       if (!(cfg.addresses && cfg.addresses.length)) return json({ ...publicCfg(cfg), txs: [], errors: [] }, 200, corsNs);
       if (url.searchParams.get("config") === "1") return json({ ...publicCfg(cfg), updatedAt: cfg.updatedAt }, 200, corsNs);
-      return json(await readAll(env, cfg), 200, corsNs);
+      const view = await readAll(env, cfg);
+      try {   // Requests folder: dust / look-alike senders (see requests.js)
+        const t = await applyRequests(env, view.txs || [], { chain: "bitcoin", sym: "BTC", own: (cfg.addresses || []).map((e) => e.address) });
+        return json({ ...view, txs: t.rows, requestSenders: t.requestSenders }, 200, corsNs);
+      } catch { return json(view, 200, corsNs); }
     }
 
     if (path === "/wallet/btc/activity" && request.method === "GET") {
