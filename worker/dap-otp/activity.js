@@ -14,6 +14,7 @@ import { applyRequests, readRequestSenders, setChoice } from "./requests.js";
 import { fetchBinplorerBsc, fetchBitcoinRows, advanceScan, fetchNodeRealRows } from "./chainhist.js";
 import { btcSelfAddresses } from "./btc.js";
 import { DOGE_ADDRESS, fetchDogeRows, fetchDogePrice } from "./doge.js";
+import { TON_ADDRESS, fetchTonRows, fetchTonPrice } from "./ton.js";
 import { XRP_HOT_ADDRESS, fetchXrpHotRows } from "./xrp.js";
 import { TOKENS, CHAINS, loadConfig, keyAddress, solRpc, normalizeSolAddress, associatedTokenAddress, SPL_TOKEN, SPL_TOKEN_2022, solTokenUsd } from "./wallet.js";
 
@@ -688,6 +689,13 @@ export async function buildActivity(env, symbol) {
     if (p.error) errors.push(p.error);
     if (p.stale) chainStale = true;
     for (const row of p.rows) if (row.symbol === "DOGE") chainRows.push(row);
+  }
+  if ((sym === "TON" || sym === "MISSION") && TON_ADDRESS) {   // view-only TON address (TonAPI events); nothing to read until Bradley has a TON wallet
+    const px = { TON: (await fetchTonPrice()).price, MISSION: null };
+    const p = await loadChainActivity(env, "ton", TON_ADDRESS, px, (c, a, pr) => fetchTonRows(a, pr));
+    if (p.error) errors.push(p.error);
+    if (p.stale) chainStale = true;
+    for (const row of p.rows) if (row.symbol === sym) chainRows.push(row);
   }
   if (sym === "XRP") {   // XRP Hot Wallet (self custody, public address): XRPL account_tx; dust rows are flagged for Requests. Coinbase XRP never appears here.
     const p = await loadChainActivity(env, "xrpl", XRP_HOT_ADDRESS, prices, (c, a) => fetchXrpHotRows(a, null));
