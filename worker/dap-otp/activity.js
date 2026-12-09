@@ -12,6 +12,7 @@
 
 import { fetchBinplorerBsc, fetchBitcoinRows, advanceScan } from "./chainhist.js";
 import { btcSelfAddresses } from "./btc.js";
+import { DOGE_ADDRESS, fetchDogeRows, fetchDogePrice } from "./doge.js";
 import { TOKENS, CHAINS, loadConfig, keyAddress, solRpc, normalizeSolAddress, associatedTokenAddress, SPL_TOKEN, SPL_TOKEN_2022, solTokenUsd } from "./wallet.js";
 
 const RH_TX_KEY = "rh:transactions";
@@ -664,6 +665,13 @@ export async function buildActivity(env, symbol) {
       const btcAddrs = await btcSelfAddresses(env);
       for (const a of btcAddrs) chainRows.push(...(await fetchBitcoinRows(a, prices.BTC)));
     } catch (e) { errors.push(String(e && e.message || e).slice(0, 80)); chainStale = true; }
+  }
+  if (sym === "DOGE") {   // view-only Dogecoin address: Blockcypher, Blockchair as the fallback (see doge.js); last-good rows kept in KV
+    const px = prices.DOGE != null ? prices.DOGE : (await fetchDogePrice()).price;
+    const p = await loadChainActivity(env, "doge", DOGE_ADDRESS, { DOGE: px }, (c, a, pr) => fetchDogeRows(a, pr.DOGE));
+    if (p.error) errors.push(p.error);
+    if (p.stale) chainStale = true;
+    for (const row of p.rows) if (row.symbol === "DOGE") chainRows.push(row);
   }
   const solAddr = normalizeSolAddress(cfg && cfg.solAddress);
   if (solAddr && (sym === "SOL" || (TOKENS[sym] && TOKENS[sym].solana))) {

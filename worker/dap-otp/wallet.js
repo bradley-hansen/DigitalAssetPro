@@ -50,6 +50,7 @@ import { approvalStatus, markApprovalUsed } from "./approval-core.js";
 import { createBtcRoutes } from "./btc.js";
 import { BASE_V3, quoteBest, buildV3Swap, buildV3Approve, assertV3Allowed } from "./baseswap.js";
 import { createXrpRoutes } from "./xrp.js";
+import { createDogeRoutes } from "./doge.js";
 import { createTaxRoutes } from "./tax-settings.js";
 import { planThor, compareToApproved, assertThorDeposit, thorTxStatus, thorLinks, thorRouterData, btcDestination, THOR_CHAINS, MEMPOOL_TX } from "./thorswap.js";
 import { validateSolSendOrder, planSolSend, executeSolSend, checkSolSend, solSendSetup, solSendQuote, parseSolRecipient, findSolAllowed, solKeyCheck } from "./solsend.js";
@@ -98,7 +99,7 @@ export const TOKEN_EXPLORERS = { bsc: ["BscScan", "https://bscscan.com/token/"],
 export const DEFAULT_CONFIG = { address: null, solAddress: null, maxTradeUsd: 25, maxDailyUsd: 50, slippagePct: 3, gasReserveBnb: 0.002, gasReserveEth: 0.002, gasReserveBase: 0.0005, costBasisUsd: {} };
 const HARD = { maxTradeUsd: 100, maxDailyUsd: 250, slippagePct: 15 };   // config ceilings
 const CFG_KEY = "wallet:config", LIST_KEY = "wallet:orders", POS_KEY = "wallet:positions", WATCH_KEY = "wallet:watchlist";
-const WATCH_SYMS = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "BTC", "CBBTC", "USDAILY"];
+const WATCH_SYMS = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "BTC", "CBBTC", "DOGE", "USDAILY"];
 const ACTIVE = ["executing", "approving", "submitted", "swapping"];          // "swapping": THORChain deposit confirmed, BTC not out yet
 const SPENT = ["executing", "approving", "submitted", "swapping", "confirmed", "refunded"];
 
@@ -1909,6 +1910,7 @@ export function createWallet({ json, rateLimit }) {
   const taxRoutes = createTaxRoutes({ json, rateLimit });
   const btcRoutes = createBtcRoutes({ json, rateLimit });
   const xrpRoutes = createXrpRoutes({ json, rateLimit });
+  const dogeRoutes = createDogeRoutes({ json });
   async function handle(request, url, env, ctx, cors, auth) {
     const path = url.pathname;
     if (path === "/wallet/taxes/settings" || path === "/wallet/taxes/imports" || path === "/wallet/taxes/email") {
@@ -1919,6 +1921,9 @@ export function createWallet({ json, rateLimit }) {
     }
     if (path === "/wallet/xrp" || path === "/wallet/xrp/" || path === "/wallet/xrp/address" || path === "/wallet/xrp/activity" || path === "/wallet/xrp/amount") {
       return xrpRoutes.handle(request, url, env, cors, auth);   // view-only XRP card; no key, no signing; no default account
+    }
+    if (path === "/wallet/doge" || path === "/wallet/doge/") {
+      return dogeRoutes.handle(request, url, env, cors, auth);   // view-only Dogecoin card (public address, GET only); no key, no signing, sends disabled
     }
     if (path === "/wallet/watchlist" || path === "/wallet/watchlist/") return watchlist(request, url, env, cors, auth);
     if (path === "/bot/wallet/sol-diag" && request.method === "GET") {
