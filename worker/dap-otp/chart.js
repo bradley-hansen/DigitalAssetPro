@@ -41,7 +41,7 @@ const MAX_POINTS = 900;
 const MAX_ALL_CHUNKS = 10;
 
 // Known CoinGecko ids (others are looked up through CoinGecko search once and remembered).
-const GECKO_IDS = { BTC: "bitcoin", ETH: "ethereum", SOL: "solana", ZEC: "zcash", XRP: "ripple", DOGE: "dogecoin", ADA: "cardano", LINK: "chainlink", STRK: "starknet", BABYDOGE: "baby-doge-coin", SHIB: "shiba-inu", PEPE: "pepe", BNB: "binancecoin", CBBTC: "coinbase-wrapped-btc", TON: "the-open-network" };
+const GECKO_IDS = { BTC: "bitcoin", ETH: "ethereum", SOL: "solana", ZEC: "zcash", XRP: "ripple", DOGE: "dogecoin", ADA: "cardano", LINK: "chainlink", STRK: "starknet", BABYDOGE: "baby-doge-coin", SHIB: "shiba-inu", PEPE: "pepe", BNB: "binancecoin", CBBTC: "coinbase-wrapped-btc", TON: "the-open-network", USDC: "usd-coin" };
 
 const mem = new Map();   // per-isolate cache: key -> {at, body}
 

@@ -15,7 +15,7 @@ const GT_POOL = {
   BABYDOGE: { network: "bsc", pool: "0xc736ca3d9b1e90af4230bd8f9626528b3d4e0ee0", label: "GeckoTerminal BabyDoge/WBNB pool on BSC, 1-minute candle" },
   USDAILY: { network: "solana", pool: "en1WUCiM7UMmvuqEKdBybUGyNHAt4u8DkSuJ3RYK3zC", token: "CvbjdTr2JncrzyQG9i6wcFmwWRQZmjkZX6Tap6Mpmoon", label: "GeckoTerminal USDAILY pool on Solana, 1-minute candle" },
 };
-const GECKO_ID = { BABYDOGE: "baby-doge-coin" };
+const GECKO_ID = { BABYDOGE: "baby-doge-coin", USDC: "usd-coin" };
 export const COST_METHOD = "Average cost. Each receive costs its amount x the USD price at the receive time; a send out removes the cost of the amount sent in proportion (sending everything wipes it out); Requests dust isn't counted.";
 const iso = (t) => new Date(t * 1000).toISOString();
 const num = (x) => (x != null && Number.isFinite(Number(x)) ? Number(x) : null);
@@ -66,6 +66,7 @@ export async function priceAtReceive(symbol, at) {
   const s = String(symbol).toUpperCase();
   if (CB_PRODUCT[s]) return coinbasePrice(CB_PRODUCT[s], t);
   if (GT_POOL[s]) return (await poolPrice(GT_POOL[s], t)) || (GECKO_ID[s] ? await geckoHourly(GECKO_ID[s], t) : null);
+  if (s === "USDC") return geckoHourly(GECKO_ID.USDC, t);   // Coinbase Exchange has no USDC-USD book: CoinGecko hourly price at the receive time
   return null;
 }
 const minuteKey = (sym, at) => { const t = Math.floor(Date.parse(at) / 1000); return `${String(sym).toUpperCase()}|${t - (t % 60)}`; };

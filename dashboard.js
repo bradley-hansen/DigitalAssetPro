@@ -1152,7 +1152,7 @@ let walletView = null;
 let walletSeq = 0;
 let walletOrders = [];
 const WALLET_TRADABLE = ["BABYDOGE", "SHIB", "PEPE"];
-const WALLET_ORDER_ROW = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "BTC", "CBBTC", "DOGE", "XRP", "TON", "MISSION", "USDAILY"];
+const WALLET_ORDER_ROW = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "BTC", "CBBTC", "DOGE", "XRP", "TON", "MISSION", "USDAILY", "USDC"];
 // Coinbase Wrapped BTC on Base is a token (not native Bitcoin); the code key is upper-case, the display name is cbBTC.
 const SYM_LABEL = { CBBTC: "cbBTC" };
 // XRP: three separate versions, labeled exactly like this everywhere (Bradley, 2026-12-09).
@@ -1170,7 +1170,7 @@ let walletListTab = "holdings";
 let walletStars = [];
 let walletQuotes = {};
 let walletQuotesInflight = null;
-const WALLET_GECKO = { BNB: "binancecoin", ETH: "ethereum", SOL: "solana", BABYDOGE: "baby-doge-coin", SHIB: "shiba-inu", PEPE: "pepe", BTC: "bitcoin", CBBTC: "coinbase-wrapped-btc", DOGE: "dogecoin", XRP: "ripple", TON: "the-open-network" };
+const WALLET_GECKO = { BNB: "binancecoin", ETH: "ethereum", SOL: "solana", BABYDOGE: "baby-doge-coin", SHIB: "shiba-inu", PEPE: "pepe", BTC: "bitcoin", CBBTC: "coinbase-wrapped-btc", DOGE: "dogecoin", XRP: "ripple", TON: "the-open-network", USDC: "usd-coin" };
 const WALLET_SETUP_MSG = "Your hot wallet isn't set up yet. Run the setup script on your PC, add HOT_WALLET_PK in Cloudflare, then send Grok Bot your wallet's public 0x address.";
 const NET_EXPLORER_TX = { bsc: "https://bscscan.com/address/", eth: "https://etherscan.io/address/", base: "https://basescan.org/address/" };
 const wd = { open: false, sym: null, chain: null, busy: false };
@@ -1272,7 +1272,7 @@ function mergeWalletView(prev, next) {
 }
 
 async function loadWallet() {
-  if (acctMode === "wallet") { loadBtc(); loadXrp(); loadXrpHot(); loadDoge(); loadTon(); loadCash(); loadRequestSenders(); }
+  if (acctMode === "wallet") { loadBtc(); loadXrp(); loadXrpHot(); loadXrpUsdc(); loadDoge(); loadTon(); loadCash(); loadRequestSenders(); }
   const seq = ++walletSeq;
   const had = !!(walletView && walletView.address);
   if (acctMode === "wallet" && had) {
@@ -1335,7 +1335,7 @@ const BTC_NET_LABEL = {
 };
 const BTC_BASE_RECV_WARN = "Send only cbBTC or ETH on the Base network. Don't send real Bitcoin to this 0x address.";
 function btcNetLabel(chain, kind) { const e = BTC_NET_LABEL[chain]; return e ? e[kind === "tag" ? "tag" : "long"] : ""; }
-const HOME_CHAINS = { BNB: ["bsc"], ETH: ["eth"], SHIB: ["eth"], PEPE: ["eth"], BABYDOGE: ["bsc", "base"], SOL: ["solana"], USDAILY: ["solana"], BTC: ["bitcoin"], CBBTC: ["base"], DOGE: ["doge"], XRP: ["xrpl"], TON: ["ton"], MISSION: ["ton"] };
+const HOME_CHAINS = { BNB: ["bsc"], ETH: ["eth"], SHIB: ["eth"], PEPE: ["eth"], BABYDOGE: ["bsc", "base"], SOL: ["solana"], USDAILY: ["solana"], USDC: ["eth"], BTC: ["bitcoin"], CBBTC: ["base"], DOGE: ["doge"], XRP: ["xrpl"], TON: ["ton"], MISSION: ["ton"] };
 // TON network: the TON coin and the $MISSION jetton. Bradley has no TON wallet yet, so both are view-only rows that say "No TON wallet yet" until an address is set in the Worker.
 const isTonAsset = (a) => !!a && (a.symbol === "TON" || a.symbol === "MISSION");
 const TON_NO_WALLET = "No TON wallet yet";
@@ -2121,6 +2121,7 @@ function renderWalletDetail() {
   wd.routes = routes;
   renderWalletOrders();
   renderXrpVaultWindowHistory("wd");
+  renderXrpUsdc("wd", a.symbol === "XRP");
 }
 
 const WALLET_ERR = {
@@ -2273,6 +2274,10 @@ function walletRoutes(a, chain) {
   if (isTonAsset(a)) {   // TON and $MISSION are view-only: Receive works once there is a TON wallet, nothing moves or trades
     const m = no(`${a.symbol === "TON" ? "TON" : "MISSION"} trading isn't turned on yet.`);
     return { buy: m, sell: m, swap: m, send: no(`${a.symbol === "TON" ? "TON" : "MISSION"} sends aren't turned on yet.`), receive: recvFor("ton") };
+  }
+  if (a.symbol === "USDC") {   // USDC on Ethereum: held and received only; no trade route and no send route yet
+    const m = no("USDC trading isn't turned on yet.");
+    return { buy: m, sell: m, swap: m, send: no("USDC sends aren't turned on yet."), receive: recvFor("eth") };
   }
   if (a.native && a.chain === "xrpl") {   // XRP Hot Wallet is view-only: Receive works, nothing moves or trades XRP
     const m = no("XRP trading isn't turned on yet.");
@@ -3939,6 +3944,46 @@ function renderXrpVaultWindowHistory(pre) {
     return;
   }
   paintTxWithRequests(pre + "-xrp-vault", list, empty, src.txs, onchainTxRow, () => renderXrpVaultWindowHistory(pre), "No transactions yet.");
+}
+// USDC on the XRP Ledger (Circle) held by the XRP Hot Wallet and the XRP Vault: a read-only field in the XRP window (chart window + detail sheet).
+// Live from the Worker (/wallet/xrp/usdc -> public XRP Ledger account_lines). No trust line or a 0 balance reads 0; a read that failed reads a dash, never a made-up number.
+let xrpUsdcView = null, xrpUsdcSeq = 0, xrpUsdcFailed = false;
+function usdcQtyText(q) { return q == null ? "—" : coinQty(q, false, 6); }
+function renderXrpUsdc(pre, show) {
+  const box = $(pre + "-xrp-usdc"), dl = $(pre + "-xrp-usdc-list");
+  if (!box || !dl) return;
+  box.hidden = !show;
+  dl.replaceChildren();
+  if (!show) return;
+  const d = xrpUsdcView;
+  const row = (k, v, cls, note) => { const x = el("div"); const dd = el("dd", cls || null, v); if (note) dd.append(" ", el("small", "na", note)); x.append(el("dt", null, k), dd); dl.append(x); };
+  if (!d) { row("USDC", xrpUsdcFailed ? "—" : "…", "na", xrpUsdcFailed ? "Balance didn't load" : "Loading balance…"); return; }
+  const w = d.wallets || {};
+  const val = (x) => (x != null && Number.isFinite(Number(x)) ? " · " + moneySmall(x) : "");
+  const bal = el("div", "pos-bal"); bal.append(el("dt", null, "USDC"), el("dd", null, `${usdcQtyText(d.qty)} USDC${val(d.valueUsd)}`)); dl.append(bal);
+  for (const k of ["hot", "vault"]) {
+    const x = w[k]; if (!x) continue;
+    const note = x.qty == null ? "balance didn't load" : x.trustline === false ? "no USDC trust line yet" : x.stale ? "last good" : "";
+    row(x.label || (k === "hot" ? XRP_LABEL.hot : XRP_LABEL.vault), `${usdcQtyText(x.qty)} USDC`, x.qty == null ? "na" : null, note);
+  }
+}
+function renderXrpUsdcAll() {
+  renderXrpUsdc("cm", !!(cm.open && cm.wallet && String(cm.sym || "").toUpperCase() === "XRP"));
+  renderXrpUsdc("wd", !!(wd.open && wd.sym === "XRP"));
+}
+async function loadXrpUsdc() {
+  const seq = ++xrpUsdcSeq;
+  try {
+    const r = await fetch(API + "/wallet/xrp/usdc?t=" + Date.now(), { headers: await authHeaders(), cache: "no-store" });
+    const d = await r.json().catch(() => ({}));
+    if (seq !== xrpUsdcSeq) return;
+    if (!r.ok) throw new Error(d.error || String(r.status));
+    xrpUsdcView = d; xrpUsdcFailed = false;
+  } catch {
+    if (seq !== xrpUsdcSeq) return;
+    xrpUsdcFailed = true;   // keep the last good answer if there was one
+  }
+  if (acctMode === "wallet") renderXrpUsdcAll();
 }
 async function loadXrpHot() {
   const seq = ++xrpHotSeq;
@@ -6130,6 +6175,9 @@ const CONTRACTS = {
   USDAILY: [
     { label: "Solana", address: "CvbjdTr2JncrzyQG9i6wcFmwWRQZmjkZX6Tap6Mpmoon", explorerName: "Solscan", explorerUrl: "https://solscan.io/token/CvbjdTr2JncrzyQG9i6wcFmwWRQZmjkZX6Tap6Mpmoon" },
   ],
+  USDC: [
+    { label: "Ethereum", address: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", explorerName: "Etherscan", explorerUrl: "https://etherscan.io/token/0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48" },
+  ],
 };
 
 /** Price with enough decimals for sub-dollar coins (STRK $0.0501, BABYDOGE ~1e-10); deltas keep two significant digits.
@@ -6172,7 +6220,7 @@ async function cmCoinbaseDirect(product, range) {
   return { source: "coinbase", points: out, candles };
 }
 
-const CM_GECKO = { BTC: "bitcoin", ETH: "ethereum", SOL: "solana", ZEC: "zcash", XRP: "ripple", DOGE: "dogecoin", ADA: "cardano", LINK: "chainlink", STRK: "starknet", BABYDOGE: "baby-doge-coin", SHIB: "shiba-inu", PEPE: "pepe", BNB: "binancecoin", CBBTC: "coinbase-wrapped-btc" };
+const CM_GECKO = { BTC: "bitcoin", ETH: "ethereum", SOL: "solana", ZEC: "zcash", XRP: "ripple", DOGE: "dogecoin", ADA: "cardano", LINK: "chainlink", STRK: "starknet", BABYDOGE: "baby-doge-coin", SHIB: "shiba-inu", PEPE: "pepe", BNB: "binancecoin", CBBTC: "coinbase-wrapped-btc", USDC: "usd-coin" };
 const CM_CG_DAYS = { "1d": "1", "7d": "7", "1m": "30", "1y": "365", all: "365" };
 const CM_DEX = {
   BABYDOGE: { network: "bsc", address: "0xc748673057861a797275cd8a068abb95a902e8de", pool: "0xc736ca3d9b1e90af4230bd8f9626528b3d4e0ee0" },
@@ -6526,6 +6574,7 @@ function cmRenderPosition() {
   const list = $("cm-pos-list");
   renderXrpVersions(cm.sym, cm.wallet);
   renderXrpVaultWindowHistory("cm");
+  renderXrpUsdc("cm", !!cm.wallet && String(cm.sym || "").toUpperCase() === "XRP");
   if (cm.wallet) {
     const a = walletAsset(cm.sym);
     if (!a || a.qty == null) { box.hidden = true; return; }

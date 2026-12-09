@@ -120,7 +120,7 @@ export async function classifyXrpAddress(raw) {
   return { address: s };
 }
 
-async function rpc(method, params) {
+export async function rpc(method, params) {
   let last;
   for (const url of RPCS) {
     const ctl = new AbortController();

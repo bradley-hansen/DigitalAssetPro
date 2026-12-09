@@ -261,7 +261,7 @@ async function loadViewOnly() {
 // Receive-time cost basis, the same one the dashboard shows (the Worker prices each receive; see worker/dap-otp/costbasis.js).
 // BTC covers self-custody Bitcoin and cbBTC on Base. TON and $MISSION are on hold. XRP comes from the XRP Hot Wallet and XRP Vault only
 // (Coinbase XRP stays view-only).
-const RC_SYMBOLS = ["BNB", "ETH", "SOL", "USDAILY", "BABYDOGE", "SHIB", "PEPE", "DOGE", "BTC"];
+const RC_SYMBOLS = ["BNB", "ETH", "SOL", "USDAILY", "BABYDOGE", "SHIB", "PEPE", "USDC", "DOGE", "BTC"];
 const RC_NAME = { BTC: "Bitcoin/cbBTC", XRP: "XRP Hot Wallet/XRP Vault" };
 function setRcStatus(msg) { const el = $("tax-rc-status"); if (!el) return; el.textContent = msg || ""; el.hidden = !msg; }
 async function loadReceiveCost() {

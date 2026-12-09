@@ -50,6 +50,7 @@ import { approvalStatus, markApprovalUsed } from "./approval-core.js";
 import { createBtcRoutes } from "./btc.js";
 import { BASE_V3, quoteBest, buildV3Swap, buildV3Approve, assertV3Allowed } from "./baseswap.js";
 import { createXrpRoutes } from "./xrp.js";
+import { createXrpUsdcRoutes } from "./xrpl-usdc.js";
 import { createDogeRoutes } from "./doge.js";
 import { createTonRoutes } from "./ton.js";
 import { createTaxRoutes } from "./tax-settings.js";
@@ -89,6 +90,10 @@ export const TOKENS = {
   // Coinbase Wrapped BTC on Base: an ERC-20 backed 1:1 by BTC held at Coinbase. NOT native Bitcoin. Priced from BTC spot.
   CBBTC: { name: "Coinbase Wrapped BTC", title: "Coinbase Wrapped BTC on Base", display: "cbBTC", decimals: 8, trade: "base", gecko: "coinbase-wrapped-btc", priceAs: "BTC", noSend: true,
     addrs: { base: BASE_V3.cbbtc }, networks: [["base", "BASE"]] },
+  // USDC on Ethereum (Circle, 6 decimals; contract verified on-chain: symbol USDC, decimals 6). View/receive only: no trade route (trade null), no send (noSendOn).
+  // Priced from the Chainlink USDC/USD feed on Ethereum, CoinGecko as the fallback.
+  USDC: { name: "USD Coin", title: "USD Coin Wallet", decimals: 6, trade: null, gecko: "usd-coin", priceFeed: { chain: "eth", address: "0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6" },
+    addrs: { eth: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" }, networks: [["eth", "ETH (ERC-20)"]], noSendOn: ["eth"] },
   USDAILY: { name: "$USDAILY", title: "$USDAILY", decimals: 6, trade: "solana", gecko: null,
     solana: "CvbjdTr2JncrzyQG9i6wcFmwWRQZmjkZX6Tap6Mpmoon",
     gtPool: "en1WUCiM7UMmvuqEKdBybUGyNHAt4u8DkSuJ3RYK3zC",
@@ -100,7 +105,7 @@ export const TOKEN_EXPLORERS = { bsc: ["BscScan", "https://bscscan.com/token/"],
 export const DEFAULT_CONFIG = { address: null, solAddress: null, maxTradeUsd: 25, maxDailyUsd: 50, slippagePct: 3, gasReserveBnb: 0.002, gasReserveEth: 0.002, gasReserveBase: 0.0005, costBasisUsd: {} };
 const HARD = { maxTradeUsd: 100, maxDailyUsd: 250, slippagePct: 15 };   // config ceilings
 const CFG_KEY = "wallet:config", LIST_KEY = "wallet:orders", POS_KEY = "wallet:positions", WATCH_KEY = "wallet:watchlist";
-const WATCH_SYMS = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "BTC", "CBBTC", "DOGE", "XRP", "TON", "MISSION", "USDAILY"];
+const WATCH_SYMS = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "BTC", "CBBTC", "DOGE", "XRP", "TON", "MISSION", "USDAILY", "USDC"];
 const ACTIVE = ["executing", "approving", "submitted", "swapping"];          // "swapping": THORChain deposit confirmed, BTC not out yet
 const SPENT = ["executing", "approving", "submitted", "swapping", "confirmed", "refunded"];
 
@@ -541,6 +546,20 @@ async function tokenUsd(sym) {
   if (!t) throw new Error("price_unavailable");
   if (t.priceAs) return nativeUsd(t.priceAs);            // wrapped coin (cbBTC): the underlying coin's spot price
   if (t.trade === "solana" || (t.solana && !t.addrs)) return solTokenUsd(sym);
+  if (t.priceFeed) {   // stablecoin with no trade route: Chainlink aggregator (latestRoundData), then CoinGecko; never a guessed 1.00
+    return memoize("px:" + sym, 30000, async () => {
+      try {
+        const f = t.priceFeed, hex = await call(f.chain, f.address, "0xfeaf968c");   // latestRoundData(): answer is the 2nd 32-byte word, 8 decimals
+        const ans = BigInt.asIntN(256, BigInt("0x" + hex.slice(2).slice(64, 128)));
+        const p = Number(ans) / 1e8;
+        if (p > 0) return p;
+      } catch { /* fallback */ }
+      const r = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${t.gecko}&vs_currencies=usd&precision=18`, { headers: { Accept: "application/json" } });
+      const p = r.ok ? Number(((await r.json())[t.gecko] || {}).usd) : NaN;
+      if (!(p > 0)) throw new Error("price_unavailable");
+      return p;
+    });
+  }
   const ch = CHAINS[t.trade];
   return memoize("px:" + sym, 30000, async () => {
     const n = await nativeUsd(ch.native);
@@ -1911,6 +1930,7 @@ export function createWallet({ json, rateLimit }) {
   const taxRoutes = createTaxRoutes({ json, rateLimit });
   const btcRoutes = createBtcRoutes({ json, rateLimit });
   const xrpRoutes = createXrpRoutes({ json, rateLimit });
+  const xrpUsdcRoutes = createXrpUsdcRoutes({ json });
   const dogeRoutes = createDogeRoutes({ json });
   const tonRoutes = createTonRoutes({ json });
   async function handle(request, url, env, ctx, cors, auth) {
@@ -1924,6 +1944,7 @@ export function createWallet({ json, rateLimit }) {
     if (path === "/wallet/xrp" || path === "/wallet/xrp/" || path === "/wallet/xrp/address" || path === "/wallet/xrp/activity" || path === "/wallet/xrp/amount" || path === "/wallet/xrp/hot") {
       return xrpRoutes.handle(request, url, env, cors, auth);   // view-only XRP card; no key, no signing; no default account
     }
+    if (path === "/wallet/xrp/usdc") return xrpUsdcRoutes.handle(request, url, env, cors, auth);   // USDC (Circle) on the XRP Ledger for the XRP Hot Wallet + XRP Vault: GET only, public addresses, no key
     if (path === "/wallet/doge" || path === "/wallet/doge/") {
       return dogeRoutes.handle(request, url, env, cors, auth);   // view-only Dogecoin card (public address, GET only); no key, no signing, sends disabled
     }

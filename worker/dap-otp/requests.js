@@ -6,7 +6,7 @@ export const SENDERS_KEY = "activity:requests:senders:v1";
 const lc = (s) => String(s || "").toLowerCase();
 // Below these an incoming transfer is dust (address-poisoning bait). USD rule first when a value is known.
 const DUST_USD = 0.01;
-const DUST_QTY = { XRP: 0.005, DOGE: 0.05, BTC: 0.00000546, CBBTC: 0.00000546, ETH: 0.000003, BNB: 0.00001, SOL: 0.00005, SHIB: 1000, PEPE: 1000, BABYDOGE: 10000000 };
+const DUST_QTY = { XRP: 0.005, DOGE: 0.05, BTC: 0.00000546, CBBTC: 0.00000546, ETH: 0.000003, BNB: 0.00001, SOL: 0.00005, SHIB: 1000, PEPE: 1000, BABYDOGE: 10000000, USDC: 0.01 };
 
 export function rowDir(r) { return r.dir || r.direction || (r.type === "withdraw" ? "out" : "in"); }
 export function rowSymbol(r, fallback) { return String(r.symbol || fallback || "").toUpperCase(); }

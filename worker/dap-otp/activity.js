@@ -750,7 +750,7 @@ export async function buildActivity(env, symbol) {
 }
 
 // Self-custody wallet coins that get a receive-time cost basis (TON and $MISSION are skipped on purpose; XRP has its own in xrp.js).
-const COST_SYMBOLS = new Set(["BNB", "ETH", "SOL", "BTC", "CBBTC", "DOGE", "SHIB", "PEPE", "BABYDOGE", "USDAILY"]);
+const COST_SYMBOLS = new Set(["BNB", "ETH", "SOL", "BTC", "CBBTC", "DOGE", "SHIB", "PEPE", "BABYDOGE", "USDAILY", "USDC"]);
 
 export function createActivity({ json }) {
   async function handle(request, url, env, cors) {
