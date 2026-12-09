@@ -2029,7 +2029,7 @@ function renderWalletDetail() {
     if (n.version) { li.dataset.version = n.version; li.classList.add("xrp-version"); }
     const l = el("span"); l.append(el("span", "net", n.label));
     if (!n.supported) l.append(el("div", "na", n.note || "Not supported in this wallet"));
-    else if (n.version === "vault") { const vst = xrpVaultStatus(); l.append(xrpVaultAddrLine("xv-addr"), el("div", "na xv-status", vst.status)); }
+    else if (n.version === "vault") { const vst = xrpVaultStatus(); l.append(xrpVaultAddrLine("xv-addr"), el("div", "na xv-status", vst.status)); const vc = xrpVaultCostText(); if (vc) l.append(el("div", "na xv-cost", vc)); }
     else if (n.note) l.append(el("div", "na", n.note));
     else if (n.tradable) l.append(el("div", "na", "Buy / Sell here"));
     const r = el("span", "r");
@@ -2087,6 +2087,7 @@ function renderWalletDetail() {
   note.textContent = why; note.hidden = !why;
   wd.routes = routes;
   renderWalletOrders();
+  renderXrpVaultWindowHistory("wd");
 }
 
 const WALLET_ERR = {
@@ -3821,8 +3822,14 @@ function renderXrpVersions(sym, walletViewOn) {
   const li = document.createElement("li"); li.dataset.version = "vault"; li.classList.add("xrp-version");
   const st = xrpVaultStatus();
   const l = el("span"); l.append(el("span", "net", XRP_LABEL.vault), xrpVaultAddrLine("xv-addr"), el("div", "na xv-status", st.status));
+  const vc = xrpVaultCostText(); if (vc) l.append(el("div", "na xv-cost", vc));
   const r = el("span", "r"); if (st.right) r.append(el("span", null, st.right));
   li.append(l, r); ul.append(li);
+}
+function xrpVaultCostText() {
+  const v = xrpHotView && xrpHotView.vault && xrpHotView.vault.address === XRP_VAULT_ADDRESS ? xrpHotView.vault : null;
+  const c = v && v.costBasis && v.costBasis.usd != null && Number.isFinite(Number(v.costBasis.usd)) ? Number(v.costBasis.usd) : null;
+  return c == null ? "" : `Cost basis ${money(c)} (price when received)`;
 }
 // XRP Vault (self custody, view-only): public address only, balance from the public XRP Ledger via the Worker (/wallet/xrp/hot -> vault). No key, no seed, sends off.
 const XRP_VAULT_ADDRESS = "rwFVD477o9imXNCUyZ6dv1mtHNDKbKddPk";
@@ -3858,6 +3865,7 @@ function renderXrpVaultCard() {
   const bal = $("xrp-vault-bal"), usd = $("xrp-vault-usd"), note = $("xrp-vault-bal-note");
   if (st.big) { bal.textContent = st.big; if (usd) usd.textContent = st.usd || ""; if (note) { note.textContent = st.status; note.hidden = false; } }
   else { bal.textContent = st.status; if (usd) usd.textContent = ""; if (note) { note.textContent = ""; note.hidden = true; } }
+  const cst = $("xrp-vault-cost"); if (cst) { const t = xrpVaultCostText(); cst.textContent = t; cst.hidden = !t; }
 }
 // XRP Vault card: its own history (read-only, public XRP Ledger account_tx via the Worker), with the collapsed Requests folder for dust, same row style as the Hot Wallet.
 let xrpVaultTxsLast = null;
@@ -3875,6 +3883,27 @@ function renderXrpVaultHistory() {
   }
   if (src.requestSenders) noteRequestSenders(src.requestSenders);
   paintTxWithRequests("xrp-vault", list, empty, src.txs, onchainTxRow, renderXrpVaultHistory, "No transactions yet.");
+  for (const pre of ["cm", "wd"]) renderXrpVaultWindowHistory(pre);
+}
+// XRP chart window and XRP detail sheet: the Vault's own history (labeled "XRP Vault"), directly above the Hot Wallet's "Transaction History".
+// Wallet view only; the Vault rows are never mixed into the Hot Wallet list.
+function renderXrpVaultWindowHistory(pre) {
+  const box = $(pre + "-xrp-vault-tx"), list = $(pre + "-xrp-vault-tx-list"), empty = $(pre + "-xrp-vault-tx-empty");
+  if (!box || !list || !empty) return;
+  const sym = String((pre === "wd" ? wd.sym : cm.sym) || "").toUpperCase();
+  const walletOn = pre === "wd" ? acctMode === "wallet" : !!cm.wallet;
+  const show = walletOn && sym === "XRP";
+  box.hidden = !show;
+  if (!show) return;
+  const v = xrpHotView && xrpHotView.vault && xrpHotView.vault.address === XRP_VAULT_ADDRESS ? xrpHotView.vault : null;
+  const src = v && Array.isArray(v.txs) ? v : xrpVaultTxsLast;
+  if (!src) {
+    list.hidden = true; list.replaceChildren(); empty.hidden = false;
+    empty.textContent = (v && v.historyFailed) || xrpVaultLoadFailed ? "Couldn't load transactions. Try again in a moment." : "Loading transactions…";
+    const rq = $(pre + "-xrp-vault-tx-req"); if (rq) rq.hidden = true;
+    return;
+  }
+  paintTxWithRequests(pre + "-xrp-vault", list, empty, src.txs, onchainTxRow, () => renderXrpVaultWindowHistory(pre), "No transactions yet.");
 }
 async function loadXrpHot() {
   const seq = ++xrpHotSeq;
@@ -3895,7 +3924,7 @@ async function loadXrpHot() {
   if (acctMode === "wallet") {
     if (walletView) renderWalletBalance(walletView); else paintDisplayedBalance();
     if (wd.open && wd.sym === "XRP") renderWalletDetail();
-    if (cm.open && cm.wallet && cm.sym === "XRP") renderXrpVersions(cm.sym, true);
+    if (cm.open && cm.wallet && cm.sym === "XRP") { renderXrpVersions(cm.sym, true); cmRenderPosition(); }
     renderXrpVaultCard();
     renderXrpVaultHistory();
   }
@@ -6295,15 +6324,39 @@ function walletPositionArgs(a) {
   const value = single ? assetValueOnChain(a, walletChain, qty) : (a.value == null ? null : Number(a.value));
   // The recorded cost basis belongs to the coin's trade network; never apply it to another network's amount.
   const costOk = !single || !a.tradeChain || a.tradeChain === walletChain || walletChain === "evm" || ((a.networks || []).filter((n) => n.supported && Number(n.qty) > 0).length <= 1);
+  if (a.symbol === "XRP" && acctMode === "wallet") return xrpCombinedPositionArgs(a, dp);
   return {
     sym: a.symbol, asset: "crypto", qty: qty == null ? NaN : Number(qty), qtyText: qty == null ? "—" : coinQty(qty, a.native, dp), value: value == null ? null : Number(value),
     cost: costOk ? a.costBasis : null, noCostWhy: costOk ? "no purchase history on record" : `cost basis is recorded on ${a.tradeChain === "bsc" ? "BSC" : a.tradeChain === "base" ? "Base" : "Ethereum"} only`,
   };
 }
+// XRP "Your position" (XRP chart window + XRP detail sheet, Wallet view): XRP Hot Wallet + XRP Vault (Bradley, 2026-12-09).
+// XRP on Coinbase (view-only) is not included. Cost basis = receive-time cost of both (Worker: Coinbase 1-minute candle at each receive).
+function xrpCombinedPositionArgs(a, dp) {
+  const num = (x) => (x != null && Number.isFinite(Number(x)) ? Number(x) : null);
+  const h = xrpHotView || {};
+  const v = h.vault && h.vault.address === XRP_VAULT_ADDRESS ? h.vault : null;
+  const hq = num(h.qty), vq = v ? num(v.qty) : null;
+  const px = num(h.priceUsd) > 0 ? num(h.priceUsd) : (v && num(v.priceUsd) > 0 ? num(v.priceUsd) : num(a.priceUsd));
+  let qty = null, value = null, why = "no purchase history on record";
+  if (hq != null && vq != null) {
+    qty = Math.round((hq + vq) * 1e6) / 1e6;
+    value = px ? Math.round(qty * px * 100) / 100 : null;
+  } else if (hq != null) {   // Vault balance not loaded: don't pretend the position is the Hot Wallet alone
+    qty = hq; value = a.value == null ? null : Number(a.value);
+  }
+  let cost = null;
+  const hc = h.costBasis && num(h.costBasis.usd), vc = v && v.costBasis && num(v.costBasis.usd);
+  if (hq != null && vq != null && hc != null && vc != null) cost = Math.round((hc + vc) * 100) / 100;
+  else if (hq != null && vq == null) why = "XRP Vault balance didn't load";
+  else why = "receive-time price didn't load";
+  return { sym: "XRP", asset: "crypto", qty: qty == null ? NaN : qty, qtyText: qty == null ? "—" : coinQty(qty, true, dp || 6), value, cost, noCostWhy: why };
+}
 function cmRenderPosition() {
   const box = $("cm-pos");
   const list = $("cm-pos-list");
   renderXrpVersions(cm.sym, cm.wallet);
+  renderXrpVaultWindowHistory("cm");
   if (cm.wallet) {
     const a = walletAsset(cm.sym);
     if (!a || a.qty == null) { box.hidden = true; return; }

@@ -592,8 +592,8 @@ export async function readXrpHotView(env) {
   try { cached = JSON.parse((await env.OTP_KV.get(HOT_LAST_KEY)) || "null"); } catch { cached = null; }
   if (cached && cached.address === XRP_HOT_ADDRESS && Date.now() - Date.parse(cached.asOf || 0) < HOT_TTL_MS) {
     const cv = cached.vault;
-    if (cv && cv.address === XRP_VAULT_ADDRESS && Array.isArray(cv.txs) && Date.now() - Date.parse(cv.asOf || 0) < HOT_TTL_MS) return cached;
-    return { ...cached, vault: await readXrpVaultPart(env) };
+    if (Array.isArray(cached.txs) && cached.costBasis && cv && cv.address === XRP_VAULT_ADDRESS && Array.isArray(cv.txs) && cv.costBasis && Date.now() - Date.parse(cv.asOf || 0) < HOT_TTL_MS) return cached;
+    if (Array.isArray(cached.txs) && cached.costBasis) return { ...cached, vault: await readXrpVaultPart(env) };
   }
   const errors = [];
   let info = null, activated = true, reserve = null, price = null;
@@ -621,11 +621,20 @@ export async function readXrpHotView(env) {
     spendableUsd: n.spendableXrp != null && px ? usdOf(n.spendableXrp, px) : null,
     sendEnabled: XRP_SEND_ENABLED, sendNote: XRP_SEND_OFF, receiveNote: XRP_RECV_NOTE, destinationTagNeeded: false,
     vault: await readXrpVaultPart(env, { reserve, price }),
+    txs: await hotRowsTagged(env),
     labels: XRP_LABELS,
     stale: !okBal && !!prevOk, errors: [...new Set(errors)], asOf: new Date().toISOString(),
   };
+  view.costBasis = Array.isArray(view.txs) ? await xrpReceiveCostBasis(view.txs) : null;
   if (okBal) { try { await env.OTP_KV.put(HOT_LAST_KEY, JSON.stringify(view), { expirationTtl: 30 * 86400 }); } catch { /* best effort */ } }
   return view;
+}
+async function hotRowsTagged(env) {
+  try {
+    const rows = await fetchXrpHotRows(XRP_HOT_ADDRESS, null);
+    const t = await applyRequests(env, rows, { chain: "xrpl", sym: "XRP", own: [XRP_HOT_ADDRESS] });
+    return t.rows;
+  } catch { return null; }
 }
 
 /**
@@ -636,7 +645,7 @@ export async function readXrpVaultPart(env, shared = {}) {
   let cached = null;
   try { cached = JSON.parse((await env.OTP_KV.get(VAULT_LAST_KEY)) || "null"); } catch { cached = null; }
   if (cached && cached.address !== XRP_VAULT_ADDRESS) cached = null;
-  if (cached && Array.isArray(cached.txs) && Date.now() - Date.parse(cached.asOf || 0) < HOT_TTL_MS) return cached;
+  if (cached && Array.isArray(cached.txs) && cached.costBasis && Date.now() - Date.parse(cached.asOf || 0) < HOT_TTL_MS) return cached;
   const errors = [];
   let info = null, activated = true, reserve = shared.reserve || null, price = shared.price > 0 ? shared.price : null;
   let histRows = null, histFailed = false;
@@ -673,10 +682,50 @@ export async function readXrpVaultPart(env, shared = {}) {
     catch { txs = own; }
   } else if (cached && Array.isArray(cached.txs)) { txs = cached.txs.map((r) => ({ ...r, stale: true })); requestSenders = cached.requestSenders || null; }
   if (txs) { part.txs = txs; if (requestSenders) part.requestSenders = requestSenders; }
+  part.costBasis = txs ? await xrpReceiveCostBasis(txs) : null;
   part.historyFailed = histFailed && !txs;
   part.historyStale = histFailed && !!txs;
   if (okBal && !histFailed) { try { await env.OTP_KV.put(VAULT_LAST_KEY, JSON.stringify(part), { expirationTtl: 30 * 86400 }); } catch { /* best effort */ } }
   return part;
+}
+
+/* ------------------------------ Receive-time cost basis (XRP Hot Wallet + XRP Vault) ------------------------------ */
+// Bradley, 2026-12-09: "The cost basis would start when I received that crypto." For XRP received into self custody, the cost basis is the
+// XRP-USD market price at the receive time (Coinbase Exchange 1-minute candle that contains it, its close) x the amount received.
+// Dust filed in Requests is not counted. If a candle can't be loaded, the cost basis is null (shown as a dash), never guessed.
+const CB_CANDLES = "https://api.exchange.coinbase.com/products/XRP-USD/candles?granularity=60";
+const minutePxMemo = new Map();
+async function xrpMinuteClose(iso) {
+  const t = Math.floor(Date.parse(iso) / 1000);
+  if (!Number.isFinite(t)) return null;
+  const start = t - (t % 60);
+  if (minutePxMemo.has(start)) return minutePxMemo.get(start);
+  let out = null;
+  try {
+    const u = `${CB_CANDLES}&start=${new Date(start * 1000).toISOString()}&end=${new Date((start + 60) * 1000).toISOString()}`;
+    const r = await fetch(u, { headers: { Accept: "application/json", "User-Agent": UA } });
+    if (r.ok) {
+      const rows = await r.json();
+      const c = Array.isArray(rows) ? rows.find((x) => Number(x[0]) === start) : null;
+      if (c && Number(c[4]) > 0) out = { price: Number(c[4]), candleStart: new Date(start * 1000).toISOString() };
+    }
+  } catch { out = null; }
+  if (out) minutePxMemo.set(start, out);
+  return out;
+}
+/** Cost basis of the incoming XRP in `rows` (History bucket only; Requests/dust excluded). */
+export async function xrpReceiveCostBasis(rows) {
+  const ins = (Array.isArray(rows) ? rows : []).filter((r) => r && r.dir === "in" && r.bucket !== "requests" && Number(r.qty) > 0 && r.at);
+  const receipts = [];
+  let usd = 0, ok = ins.length > 0;
+  for (const r of ins) {
+    const px = await xrpMinuteClose(r.at);
+    if (!px) { ok = false; receipts.push({ qty: Number(r.qty), at: r.at, txHash: r.txHash || null, price: null, costUsd: null }); continue; }
+    const c = Math.round(Number(r.qty) * px.price * 1e6) / 1e6;
+    usd += c;
+    receipts.push({ qty: Number(r.qty), at: r.at, txHash: r.txHash || null, price: px.price, candleStart: px.candleStart, costUsd: c });
+  }
+  return { usd: ok ? Math.round(usd * 1e6) / 1e6 : null, receipts, source: "Coinbase Exchange XRP-USD 1-minute candles (close of the candle containing the receive time)", excludesRequests: true };
 }
 
 /** History rows for the XRP Hot Wallet in the /activity format. Dust (incoming < XRP_DUST_DROPS) is flagged for the Requests folder. */

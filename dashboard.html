@@ -223,6 +223,7 @@
           </div>
           <div class="coin-amt" id="xrp-vault-amt"><b id="xrp-vault-bal">Loading balance…</b><span id="xrp-vault-usd" class="muted"></span></div>
           <p class="coin-bal-note" id="xrp-vault-bal-note" hidden></p>
+          <p class="muted small" id="xrp-vault-cost" hidden></p>
           <div class="wallet-recv coin-addr">
             <div class="wallet-recv-row">
               <code id="xrp-vault-addr" title="rwFVD477o9imXNCUyZ6dv1mtHNDKbKddPk">rwFVD4…ddPk</code>
@@ -419,6 +420,11 @@
       <div class="cm-pos xrp-versions" id="cm-xrp-versions" hidden>
         <ul class="holdings wd-nets" id="cm-xrp-versions-list"></ul>
       </div>
+      <div class="cm-pos cm-tx xrp-vault-hist" id="cm-xrp-vault-tx" hidden>
+        <h4>XRP Vault</h4>
+        <p class="muted small cm-tx-empty" id="cm-xrp-vault-tx-empty">Loading transactions…</p>
+        <ul class="tx-list" id="cm-xrp-vault-tx-list" hidden></ul>
+      </div>
       <div class="cm-pos cm-tx" id="cm-tx">
         <h4>Transaction History</h4>
         <p class="muted small cm-tx-empty" id="cm-tx-empty">Loading transactions…</p>
@@ -467,6 +473,11 @@
       <div class="cm-pos" id="wd-orders-box" hidden>
         <h4>Wallet orders</h4>
         <ul class="orders" id="wd-orders"></ul>
+      </div>
+      <div class="cm-pos cm-tx xrp-vault-hist" id="wd-xrp-vault-tx" hidden>
+        <h4>XRP Vault</h4>
+        <p class="muted small cm-tx-empty" id="wd-xrp-vault-tx-empty">Loading transactions…</p>
+        <ul class="tx-list" id="wd-xrp-vault-tx-list" hidden></ul>
       </div>
       <div class="cm-pos cm-tx" id="wd-tx">
         <h4>Transaction History</h4>
@@ -750,6 +761,6 @@
   </div>
   <div class="toast" id="toast" role="status" hidden></div>
   <script src="qrcode-generator.js?v=55"></script>
-  <script type="module" src="dashboard.js?v=94"></script>
+  <script type="module" src="dashboard.js?v=95"></script>
 </body>
 </html>
