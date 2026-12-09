@@ -31,13 +31,13 @@ export function lookalike(a, known) {
 export function classifyRow(r, { known = [], sym = "" } = {}) {
   const dir = rowDir(r);
   if (r.unknownToken) return { bucket: "requests", reason: "Unknown token (likely spam)" };
-  if (r.dust || r.folder === "requests") return { bucket: "requests", reason: "Dust amount (possible address poisoning)" };
+  if (r.dust || r.folder === "requests") return { bucket: "requests", reason: "Dust amount (possible address poisoning)", dust: true };
   if (dir !== "in") return { bucket: "history", reason: "" };
   if (r.counterparty && lookalike(r.counterparty, known)) return { bucket: "requests", reason: "Sender looks like one of your addresses (possible address poisoning)" };
   const q = rowQty(r), v = r.value != null ? Number(r.value) : null;
   const s = rowSymbol(r, sym);
-  if (v != null && Number.isFinite(v) && v > 0 && v < DUST_USD) return { bucket: "requests", reason: "Dust amount (possible address poisoning)" };
-  if ((v == null || !Number.isFinite(v)) && q != null && DUST_QTY[s] != null && q > 0 && q < DUST_QTY[s]) return { bucket: "requests", reason: "Dust amount (possible address poisoning)" };
+  if (v != null && Number.isFinite(v) && v > 0 && v < DUST_USD) return { bucket: "requests", reason: "Dust amount (possible address poisoning)", dust: true };
+  if ((v == null || !Number.isFinite(v)) && q != null && DUST_QTY[s] != null && q > 0 && q < DUST_QTY[s]) return { bucket: "requests", reason: "Dust amount (possible address poisoning)", dust: true };
   return { bucket: "history", reason: "" };
 }
 export async function readChoices(env) {
@@ -54,10 +54,17 @@ export async function applyRequests(env, rows, { chain = "", sym = "", own = [] 
   if (!Array.isArray(rows) || !rows.length) return { rows: rows || [], requestSenders: await readRequestSenders(env) };
   const choices = await readChoices(env);
   const known = [...own, ...rows.filter((r) => rowDir(r) === "out" && r.counterparty && !r.unknownToken).map((r) => r.counterparty)].filter(Boolean);
+  const autos = new Map(rows.map((r) => [r, classifyRow(r, { known, sym })]));
+  // A tiny transfer is not dust when it comes from a sender that also made a real deposit (or one you sent to), or, with no
+  // sender on record, when a real deposit of the same coin on the same network followed within 2 hours (a test send first).
+  const realIn = rows.filter((r) => (!r.source || r.source === "onchain") && rowDir(r) === "in" && autos.get(r).bucket === "history");
+  const trustedFrom = new Set([...known, ...realIn.map((r) => r.counterparty)].filter(Boolean).map(lc));
+  const testSend = (r) => realIn.some((x) => lc(x.chain) === lc(r.chain) && rowSymbol(x, sym) === rowSymbol(r, sym) && Math.abs(Date.parse(x.at) - Date.parse(r.at)) <= 2 * 3600 * 1000);
   const out = rows.map((r) => {
     if (r.source && r.source !== "onchain") return r;   // only on-chain transfers are sorted; Robinhood/order rows are left as they are
     const key = reqKey(r, chain, sym);
-    const auto = classifyRow(r, { known, sym });
+    let auto = autos.get(r);
+    if (auto.dust && !r.dust && ((r.counterparty && trustedFrom.has(lc(r.counterparty))) || (!r.counterparty && testSend(r)))) auto = { bucket: "history", reason: "" };
     const pick = choices[key];
     const bucket = pick === "history" || pick === "requests" ? pick : auto.bucket;
     return { ...r, bucket, requestReason: bucket === "requests" ? (auto.reason || "Moved to Requests") : "", requestKey: key, moved: !!pick && pick !== auto.bucket };
