@@ -1782,15 +1782,27 @@ function viewOnlyCoinUsd(kind, view) {
   }
   return null;
 }
+// My Balance "Wallet" portion, XRP part: the whole self-custody XRP position = XRP Hot Wallet + XRP Vault, live from /wallet/xrp/hot
+// (same rule as the XRP list rows, xrpListTotals; Coinbase XRP stays in its own line). Vault balance not loaded = null, never the Hot Wallet alone.
+function xrpPositionUsd() {
+  const num = (x) => (x != null && Number.isFinite(Number(x)) ? Number(x) : null);
+  const h = xrpHotView || {};
+  const v = h.vault && h.vault.address === XRP_VAULT_ADDRESS ? h.vault : null;
+  const hq = num(h.qty);
+  const vq = v ? (v.activated === false ? 0 : num(v.qty)) : null;
+  if (hq == null || vq == null) return null;
+  const qty = Math.round((hq + vq) * 1e6) / 1e6;
+  const px = num(h.priceUsd) > 0 ? num(h.priceUsd) : (v && num(v.priceUsd) > 0 ? num(v.priceUsd) : null);
+  return px ? Math.round(qty * px * 100) / 100 : null;
+}
 function spendableWalletUsd() {
   const evm = walletView && walletView.totalUsd != null && Number.isFinite(Number(walletView.totalUsd)) ? Math.round(Number(walletView.totalUsd) * 100) / 100 : null;
   const btcA = selfCustodyBtcAsset();
   const btcUsd = btcA && btcA.value != null && Number.isFinite(Number(btcA.value)) ? Math.round(Number(btcA.value) * 100) / 100 : null;
   const dogeA = selfCustodyDogeAsset();
   const dogeUsd = dogeA && dogeA.value != null ? Math.round(Number(dogeA.value) * 100) / 100 : null;
-  const xrpA = selfCustodyXrpAsset();
-  const xrpHotUsd = xrpA && xrpA.value != null ? Math.round(Number(xrpA.value) * 100) / 100 : null;
-  const parts = [evm, btcUsd, dogeUsd, xrpHotUsd].filter((n) => n != null);
+  const xrpUsd = xrpPositionUsd();   // XRP Hot Wallet + XRP Vault; null (left out) when the Vault balance isn't loaded, never the Hot Wallet alone
+  const parts = [evm, btcUsd, dogeUsd, xrpUsd].filter((n) => n != null);
   if (!parts.length) return evm;
   return Math.round(parts.reduce((s, n) => s + n, 0) * 100) / 100;
 }
