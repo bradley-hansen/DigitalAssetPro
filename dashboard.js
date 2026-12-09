@@ -425,6 +425,7 @@ async function loadRecs() {
   renderPmSummary();
   renderWatch();
   syncWatchNote();
+  if (recsState === "ok") loadExt();
 }
 
 /* ------------------------------ growth chart (real synced history) ------------------------------ */
