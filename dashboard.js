@@ -3467,24 +3467,30 @@ function txRow(t) {
   li.append(foot);
   return li;
 }
-// Wallet detail: only on-chain wallet activity (never Robinhood fills), filtered to the selected network in a single-network view.
+// Wallet detail / wallet chart sheet: only on-chain wallet activity (never Robinhood fills or any order rows), filtered to the selected network in a single-network view.
+// A row counts as on-chain only when the Worker marked it source "onchain" and it carries a transaction hash. Orders (Robinhood snapshot, DAP orders, wallet orders)
+// are matched by exact symbol on the server, so a Robinhood DOGE order reached the self-custody DOGE wallet's chart sheet before this check.
+function isOnchainTx(t) { return !!t && t.source === "onchain" && !!t.txHash && t.venue !== "robinhood"; }
 function walletTxFilter(txs) {
   const vc = viewChainsList();
-  return txs.filter((t) => t.venue !== "robinhood" && (!vc || !t.chain || vc.includes(t.chain === "btc" ? "bitcoin" : t.chain)));
+  return txs.filter((t) => isOnchainTx(t) && (!vc || !t.chain || vc.includes(t.chain === "btc" ? "bitcoin" : t.chain)));
 }
+// The chart sheet (#cm) serves both the Robinhood MCP view and the Wallet view (cm.wallet). Only the Wallet view is on-chain only.
+function walletHistoryView(prefix) { return prefix === "wd" || (prefix === "cm" && !!cm.wallet); }
 function renderTxList(prefix, payload) {
   const box = $(prefix + "-tx");
   if (box) box.hidden = false;
   const list = $(prefix + "-tx-list"), empty = $(prefix + "-tx-empty");
   if (!list || !empty) return;
   const all = payload && Array.isArray(payload.txs) ? payload.txs : [];
-  const txs = prefix === "wd" ? walletTxFilter(all) : all;
+  const walletHist = walletHistoryView(prefix);
+  const txs = walletHist ? walletTxFilter(all) : all;
   const failed = !!(payload && (payload.error || (payload.errors && payload.errors.length)));
   const syncing = !!(payload && payload.syncing);
   if (!txs.length) {
     list.hidden = true; list.replaceChildren();
     empty.hidden = false;
-    const vc = prefix === "wd" ? viewChainsList() : null;
+    const vc = walletHist ? viewChainsList() : null;
     empty.textContent = syncing ? "Reading the chain history… this fills in over a few seconds."
       : failed ? "Couldn't load transactions. Try again in a moment."
       : vc && all.length ? `No transfers on ${walletChain === "evm" ? "the EVM networks" : netLabelLong(walletChain)} yet. Switch to All networks to see the rest.`
