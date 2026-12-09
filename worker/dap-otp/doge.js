@@ -154,11 +154,29 @@ async function blockchairTxs(address, fetchImpl) {
   return all;
 }
 // Returns rows for the address. Tries Blockcypher then Blockchair; throws only if both fail.
+// dogechain.info lists each tx with the address's net change (no inputs/outputs), so rows from it have no counterparty.
+// It is the last fallback: Blockcypher (429) and Blockchair (430) refuse Cloudflare Worker IPs (tested Dec 9 2026).
+export function rowsFromDogechain({ address = DOGE_ADDRESS, d, price = null }) {
+  if (!d || !d.success || !Array.isArray(d.transactions)) throw new Error("dogechain_bad_response");
+  const out = [];
+  for (const t of d.transactions) {
+    const net = Number(t && t.value);
+    if (!t || !t.hash || !Number.isFinite(net) || !net || !(Number(t.block) > 0) || !t.time) continue;
+    const dir = net > 0 ? "in" : "out", qty = Math.abs(net);
+    const value = price != null ? (Math.abs(qty * price) < 0.01 ? round(qty * price, 6) : round(qty * price, 2)) : null;
+    out.push({
+      id: `onchain:doge:${t.hash}:${dir}:DOGE:`, symbol: "DOGE", type: dir === "in" ? "deposit" : "withdraw", dir, at: new Date(Number(t.time) * 1000).toISOString(),
+      qty, price, value, status: "confirmed", venue: "hot_wallet", source: "onchain", chain: "doge", txHash: t.hash, explorerUrl: DOGE_TX_URL + t.hash, counterparty: null,
+    });
+  }
+  return out;
+}
 export async function fetchDogeRows(address = DOGE_ADDRESS, price = null, fetchImpl = fetch) {
   let lastErr;
   for (const read of [blockcypherTxs, blockchairTxs]) {
     try { return rowsFromDogeTxs({ address, txs: await read(address, fetchImpl), price }); } catch (e) { lastErr = e; }
   }
+  try { return rowsFromDogechain({ address, d: await getJson(`https://dogechain.info/api/v1/address/transactions/${address}`, fetchImpl, 12000), price }); } catch (e) { lastErr = e; }
   throw lastErr || new Error("doge_history_unavailable");
 }
 

@@ -10,7 +10,7 @@
 //      Solana: getSignaturesForAddress on the owner and its token accounts (ATAs + getTokenAccountsByOwner), then getTransaction; last-good in KV.
 // Nothing here places, previews, or cancels an order, and nothing calls get_accounts.
 
-import { fetchBinplorerBsc, fetchBitcoinRows, advanceScan } from "./chainhist.js";
+import { fetchBinplorerBsc, fetchBitcoinRows, advanceScan, fetchNodeRealRows } from "./chainhist.js";
 import { btcSelfAddresses } from "./btc.js";
 import { DOGE_ADDRESS, fetchDogeRows, fetchDogePrice } from "./doge.js";
 import { XRP_HOT_ADDRESS, fetchXrpHotRows } from "./xrp.js";
@@ -20,7 +20,7 @@ const RH_TX_KEY = "rh:transactions";
 const RH_TX_MAX = 500;
 const WALLET_LIST_KEY = "wallet:orders";
 const DAP_LIST_KEY = "orders:list";
-const CHAIN_CACHE_KEY = (chain, addr) => "activity:chain:v2:" + chain + ":" + String(addr).toLowerCase();
+const CHAIN_CACHE_KEY = (chain, addr) => "activity:chain:v3:" + chain + ":" + String(addr).toLowerCase();
 const LAST_KEY = (symbol) => "activity:lastgood:v2:" + String(symbol || "").toUpperCase();
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const UA = "dap-otp-activity/1.0 (+https://digitalassetpro.io)";
@@ -566,28 +566,19 @@ async function loadSolActivity(env, solAddr, prices) {
   }
 }
 
-async function spotPrices() {
+// Only the prices this coin's rows need (Workers allow 50 subrequests per request; every fetch counts).
+async function spotPrices(syms = []) {
   const out = {};
-  try {
-    const r = await fetch("https://api.exchange.coinbase.com/products/ETH-USD/ticker", { headers: { Accept: "application/json", "User-Agent": UA } });
-    if (r.ok) { const p = Number((await r.json()).price); if (p > 0) out.ETH = p; }
-  } catch { /* next */ }
-  try {
-    const r = await fetch("https://api.exchange.coinbase.com/products/BNB-USD/ticker", { headers: { Accept: "application/json", "User-Agent": UA } });
-    if (r.ok) { const p = Number((await r.json()).price); if (p > 0) out.BNB = p; }
-  } catch { /* next */ }
-  try {
-    const r = await fetch("https://api.exchange.coinbase.com/products/SOL-USD/ticker", { headers: { Accept: "application/json", "User-Agent": UA } });
-    if (r.ok) { const p = Number((await r.json()).price); if (p > 0) out.SOL = p; }
-  } catch { /* next */ }
-  try {
-    const r = await fetch("https://api.exchange.coinbase.com/products/BTC-USD/ticker", { headers: { Accept: "application/json", "User-Agent": UA } });
-    if (r.ok) { const p = Number((await r.json()).price); if (p > 0) { out.BTC = p; out.CBBTC = p; } }
-  } catch { /* next */ }
-  try {
-    const p = await solTokenUsd("USDAILY");
-    if (p > 0) out.USDAILY = p;
-  } catch { /* leave unset; rows still show qty */ }
+  const want = new Set(syms.map((x) => (x === "CBBTC" ? "BTC" : x)));
+  for (const s of ["ETH", "BNB", "SOL", "BTC"]) {
+    if (!want.has(s)) continue;
+    try {
+      const r = await fetch(`https://api.exchange.coinbase.com/products/${s}-USD/ticker`, { headers: { Accept: "application/json", "User-Agent": UA } });
+      if (r.ok) { const p = Number((await r.json()).price); if (p > 0) out[s] = p; }
+    } catch { /* leave unset; rows still show qty */ }
+  }
+  if (out.BTC) out.CBBTC = out.BTC;
+  if (want.has("USDAILY")) { try { const p = await solTokenUsd("USDAILY"); if (p > 0) out.USDAILY = p; } catch { /* unset */ } }
   return out;
 }
 
@@ -626,7 +617,7 @@ export async function buildActivity(env, symbol) {
   const fromRh = rhTx.filter((t) => canonSymbol(t.symbol) === sym);
   const fromDap = dapOrders.map(mapDapOrder).filter((t) => t && canonSymbol(t.symbol) === sym);
   const fromWallet = walletOrders.map(mapWalletOrder).filter((t) => t && canonSymbol(t.symbol) === sym);
-  const prices = await spotPrices();
+  const prices = await spotPrices(sym === "BTC" ? ["BTC", "CBBTC"] : [sym]);
   let addr = cfg && cfg.address;
   if (!addr) {
     try {
@@ -643,22 +634,45 @@ export async function buildActivity(env, symbol) {
     if (sym === "ETH" || tokOn("eth")) wantChains.push("eth");
     if (sym === "BNB" || tokOn("bsc")) wantChains.push("bsc");
     if (sym === "ETH" || tokOn("base")) wantChains.push("base");
-    const bscFetch = async (chain, a, pr) => { try { return await fetchBinplorerBsc(a, pr); } catch (e) { const r = await advanceScan({ chain, address: a, prices: pr, budget: 10, env }); if (r.partial) syncing = true; return r.rows; } };
-    const ethFetch = async (chain, a, pr) => { try { return await explorerRows(chain, a, pr, async () => { const r = await advanceScan({ chain, address: a, prices: pr, budget: 12, env }); if (r.partial) syncing = true; return r.rows.filter((x) => x.symbol !== "ETH"); }); } catch (e) { const r = await advanceScan({ chain, address: a, prices: pr, budget: 12, env }); if (r.partial) syncing = true; return r.rows; } };
-    const baseFetch = async (chain, a, pr) => { const r = await advanceScan({ chain, address: a, prices: pr, budget: 22, env }); if (r.partial) syncing = true; if (r.error && !r.rows.length) throw new Error(r.error); return r.rows; };
-    const fetchers = { eth: ethFetch, bsc: bscFetch, base: baseFetch };
-    // Base is scanned incrementally (cache would hide progress): skip the 5-minute row cache while a scan is unfinished.
+    // From Cloudflare Workers IPs (tested Dec 9 2026) Binplorer, Ethplorer, Blockscout and Routescan answer 429 (shared-IP rate limits);
+    // Blockchair answers. So: archive-RPC balance scan for every EVM asset (state in KV, a slice per request), Blockchair for native
+    // ETH on Ethereum (it also sees internal/contract transfers the scan can't attribute), Binplorer only as a last resort for BSC.
+    const budget = Math.max(8, Math.floor(38 / Math.max(1, wantChains.length)));
+    const scan = async (chain) => {
+      const symbols = wantSyms.filter((x) => (x === "ETH" && (chain === "eth" || chain === "base")) || (x === "BNB" && chain === "bsc") || (TOKENS[x] && TOKENS[x].addrs && TOKENS[x].addrs[chain]));
+      const want = chain === "eth" ? symbols.filter((x) => x !== "ETH") : symbols;
+      if (!want.length) return { rows: [], partial: false, error: null };
+      const r = await advanceScan({ chain, address: addr, prices, budget, env, symbols: want });
+      if (r.partial) syncing = true;
+      return r;
+    };
     const packs = await Promise.all(wantChains.map(async (c) => {
-      if (c === "base") {   // always advance: a finished scan costs about 4 RPC calls
-        const r = await baseFetch(c, addr, prices).then((rows) => ({ rows, stale: false, error: null })).catch((e) => ({ rows: [], stale: false, error: String(e && e.message || e).slice(0, 80) }));
-        return r;
+      const out = { rows: [], stale: false, error: null };
+      if (c === "bsc" || c === "eth") {   // NodeReal: every native + token transfer in ~2 calls (cached 5 minutes)
+        const p = await loadChainActivity(env, c, addr, prices, (ch, a, pr) => fetchNodeRealRows(ch, a, pr));
+        if (!p.error) return { rows: p.rows, stale: p.stale, error: null };
+        out.rows.push(...p.rows); out.stale = p.stale; out.error = p.error;
       }
-      return loadChainActivity(env, c, addr, prices, fetchers[c]);
+      if (c === "eth" && wantSyms.includes("ETH")) {
+        const p = await loadChainActivity(env, "eth-blockchair", addr, prices, async (ch, a, pr) => { const pk = await fetchBlockchairPack(a); return rowsFromExplorer({ chain: "eth", address: a, ext: pk.ext, intern: pk.intern, token: [], prices: pr }); });
+        out.rows.push(...p.rows); if (p.rows.length) out.error = null;
+      }
+      try {
+        const r = await scan(c);
+        out.rows.push(...r.rows);
+        if (r.rows.length) out.error = null; else if (r.error && !out.rows.length) out.error = r.error;
+      } catch (e) { if (!out.rows.length) out.error = String(e && e.message || e).slice(0, 80); }
+      if (c === "bsc" && !out.rows.length) {
+        const p = await loadChainActivity(env, "bsc-binplorer", addr, prices, (ch, a, pr) => fetchBinplorerBsc(a, pr));
+        out.rows.push(...p.rows); if (p.rows.length) out.error = null; if (p.stale) out.stale = true;
+      }
+      return out;
     }));
     for (const p of packs) {
       if (p.error) errors.push(p.error);
       if (p.stale) chainStale = true;
-      for (const row of p.rows) if (wantSyms.includes(row.symbol)) chainRows.push(row);
+      // the network's native coin also carries unknown/spam tokens sent to the address (they land in its Requests folder)
+      for (const row of p.rows) if (wantSyms.includes(row.symbol) || (row.unknownToken && ((sym === "BNB" && row.chain === "bsc") || (sym === "ETH" && (row.chain === "eth" || row.chain === "base"))))) chainRows.push(row);
     }
   }
   if (sym === "BTC") {

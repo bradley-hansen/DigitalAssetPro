@@ -77,6 +77,65 @@ export async function fetchBinplorerBsc(address, prices) {
   return rowsFromBinplorer({ address, ops, txs: Array.isArray(txs) ? txs : [], prices });
 }
 
+/* ------------------------------ NodeReal enhanced API (BSC + Ethereum) ------------------------------ */
+// nr_getAssetTransfers lists native (external + internal) and BEP-20/ERC-20 transfers for an address in one call per direction.
+// The key below is NodeReal's public endpoint published in the BNB Chain docs (not a secret). Tested from a Cloudflare Worker, Dec 9 2026.
+const NODEREAL = {
+  bsc: "https://bsc-mainnet.nodereal.io/v1/64a9df0874fb4a93b9d0a3849de012d3",
+  eth: "https://eth-mainnet.nodereal.io/v1/64a9df0874fb4a93b9d0a3849de012d3",
+};
+export function rowsFromNodeReal({ chain, address, transfers = [], prices = {} }) {
+  const me = lc(address), out = [];
+  const nativeSym = chain === "bsc" ? "BNB" : "ETH";
+  for (const t of transfers) {
+    if (!t || !t.hash || Number(t.receiptsStatus) === 0) continue;
+    const from = lc(t.from), to = lc(t.to);
+    if (from !== me && to !== me) continue;
+    if (from === me && to === me) continue;
+    const dir = to === me ? "in" : "out";
+    let raw;
+    try { raw = BigInt(String(t.value || "0x0")); } catch { continue; }
+    if (raw <= 0n) continue;
+    const ts = Number(t.blockTimeStamp);
+    if (!Number.isFinite(ts)) continue;
+    if (t.category === "external" || t.category === "internal") {
+      out.push(mkRow({ chain, hash: t.hash, symbol: nativeSym, dir, qty: Number(raw) / 1e18, ts, counterparty: dir === "in" ? from : to, prices, idx: t.category + (t.id != null ? t.id : "") }));
+    } else if (t.category === "20") {
+      const meta = tokenMeta(chain, t.contractAddress);
+      const dec = Number.isFinite(Number(t.decimal)) ? Number(t.decimal) : (meta ? meta.decimals : 18);
+      const qty = Number(raw) / 10 ** dec;
+      if (meta) { out.push(mkRow({ chain, hash: t.hash, symbol: meta.symbol, dir, qty, ts, counterparty: dir === "in" ? from : to, prices, idx: t.id != null ? t.id : "" })); continue; }
+      // Not a token this wallet tracks (airdropped spam, fake tickers): kept for the network's Requests folder only.
+      const name = String(t.asset || t.name || "Unknown token").replace(/[\u0000-\u001f]/g, "").slice(0, 24);
+      const r = mkRow({ chain, hash: t.hash, symbol: name, dir, qty, ts, counterparty: dir === "in" ? from : to, prices: {}, idx: t.id != null ? t.id : "" });
+      r.unknownToken = true; r.contract = lc(t.contractAddress);
+      out.push(r);
+    }
+  }
+  return out;
+}
+export async function fetchNodeRealRows(chain, address, prices, fetchImpl = fetch) {
+  const url = NODEREAL[chain];
+  if (!url) throw new Error("nodereal_unsupported");
+  const all = [];
+  for (const side of ["toAddress", "fromAddress"]) {
+    let pageKey = "";
+    for (let page = 0; page < 2; page++) {
+      const q = { category: ["external", "internal", "20"], [side]: address, order: "desc", excludeZeroValue: true, maxCount: "0x3e8" };
+      if (pageKey) q.pageKey = pageKey;
+      const r = await fetchImpl(url, { method: "POST", headers: { "content-type": "application/json", "User-Agent": UA }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "nr_getAssetTransfers", params: [q] }), signal: AbortSignal.timeout(10000) });
+      if (!r.ok) throw new Error("nodereal_http_" + r.status);
+      const d = await r.json();
+      if (d.error) throw new Error("nodereal_" + String(d.error.message || d.error.code).slice(0, 60));
+      const res = d.result || {};
+      all.push(...(res.transfers || []));
+      pageKey = res.pageKey || "";
+      if (!pageKey || (res.transfers || []).length < 1000) break;
+    }
+  }
+  return rowsFromNodeReal({ chain, address, transfers: all, prices });
+}
+
 /* ------------------------------ Bitcoin (mempool.space) ------------------------------ */
 export function rowsFromEsplora({ address, txs = [], price = null }) {
   const out = [];
@@ -110,10 +169,12 @@ export async function fetchBitcoinRows(address, price) {
 }
 
 /* ------------------------------ balance-bisection scanner ------------------------------ */
+// Order = what answers archive reads from Cloudflare Workers IPs (tested from a Worker, Dec 9 2026): PublicNode refuses archive
+// without a token (403) and the official Base RPC / 1RPC rate-limit the shared Worker IPs, so they are last-resort only.
 const ARCHIVE_RPCS = {
-  base: ["https://base-rpc.publicnode.com", "https://mainnet.base.org", "https://base.drpc.org"],
-  eth: ["https://ethereum-rpc.publicnode.com", "https://eth.drpc.org", "https://1rpc.io/eth"],
-  bsc: ["https://bsc-mainnet.public.blastapi.io"],
+  base: ["https://base.drpc.org", "https://api.zan.top/base-mainnet", "https://base-mainnet.public.blastapi.io", "https://mainnet.base.org"],
+  eth: ["https://eth.drpc.org", "https://eth-mainnet.public.blastapi.io", "https://api.zan.top/eth-mainnet"],
+  bsc: ["https://bsc-mainnet.public.blastapi.io", "https://api.zan.top/bsc-mainnet"],
 };
 const SCAN_KEY = (chain, addr) => "activity:scan:v1:" + chain + ":" + lc(addr);
 const REORG_SAFE = 12;
@@ -122,26 +183,31 @@ export function makeRpc(chain, budget, fetchImpl = fetch) {
   const ctx = { calls: 0, budget };
   ctx.call = async (method, params) => {
     let lastErr = new Error("rpc_failed");
-    for (const url of ARCHIVE_RPCS[chain] || []) {
-      if (ctx.calls >= ctx.budget) { const e = new Error("budget"); e.budget = true; throw e; }
-      ctx.calls++;
-      try {
-        const r = await fetchImpl(url, { method: "POST", headers: { "content-type": "application/json", "User-Agent": UA }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: AbortSignal.timeout(9000) });
-        if (!r.ok) { lastErr = new Error("rpc_http_" + r.status); continue; }
-        const d = await r.json();
-        if (d && d.error) { lastErr = new Error("rpc_" + String(d.error.message || d.error.code).slice(0, 60)); continue; }
-        return d.result;
-      } catch (e) { if (e && e.budget) throw e; lastErr = e; }
+    for (let round = 0; round < 2; round++) {   // a rate-limited round (429 everywhere) waits a moment and tries once more
+      let limited = 0;
+      for (const url of ARCHIVE_RPCS[chain] || []) {
+        if (ctx.calls >= ctx.budget) { const e = new Error("budget"); e.budget = true; throw e; }
+        ctx.calls++;
+        try {
+          const r = await fetchImpl(url, { method: "POST", headers: { "content-type": "application/json", "User-Agent": UA }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: AbortSignal.timeout(9000) });
+          if (!r.ok) { if (r.status === 429) limited++; lastErr = new Error("rpc_http_" + r.status); continue; }
+          const d = await r.json();
+          if (d && d.error) { if (/limit|rate|capacity|too many/i.test(String(d.error.message))) limited++; lastErr = new Error("rpc_" + String(d.error.message || d.error.code).slice(0, 60)); continue; }
+          return d.result;
+        } catch (e) { if (e && e.budget) throw e; lastErr = e; }
+      }
+      if (!limited) break;
+      await new Promise((res) => setTimeout(res, 900));
     }
     throw lastErr;
   };
   return ctx;
 }
 
-function scanAssets(chain) {
+function scanAssets(chain, symbols) {
   const list = [{ key: "native", kind: "native", symbol: (CHAINS[chain] && CHAINS[chain].native) || "ETH", decimals: 18 }];
   for (const [sym, t] of Object.entries(TOKENS)) if (t.addrs && t.addrs[chain]) list.push({ key: lc(t.addrs[chain]), kind: "erc20", symbol: sym, decimals: t.decimals, contract: t.addrs[chain] });
-  return list;
+  return symbols && symbols.length ? list.filter((a) => symbols.includes(a.symbol)) : list;
 }
 const BAL_DATA = (addr) => "0x70a08231" + lc(addr).replace(/^0x/, "").padStart(64, "0");
 async function balanceAt(ctx, asset, addr, block) {
@@ -157,13 +223,13 @@ async function balanceAt(ctx, asset, addr, block) {
   }
 }
 
-export async function advanceScan({ chain, address, prices = {}, budget = 28, env, fetchImpl, state: given }) {
+export async function advanceScan({ chain, address, prices = {}, budget = 28, env, fetchImpl, state: given, symbols }) {
   const ctx = makeRpc(chain, budget, fetchImpl);
   const key = SCAN_KEY(chain, address);
   let state = given;
   if (!state) { try { state = JSON.parse((await env.OTP_KV.get(key)) || "null"); } catch { state = null; } }
   state = state && state.assets ? state : { assets: {}, rows: [], doneAt: null };
-  const assets = scanAssets(chain);
+  const assets = scanAssets(chain, symbols);
   let error = null;
   const save = async () => { if (env) { try { await env.OTP_KV.put(key, JSON.stringify(state), { expirationTtl: 180 * 86400 }); } catch { /* best effort */ } } };
   try {
