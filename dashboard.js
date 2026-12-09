@@ -1929,7 +1929,8 @@ function renderWalletDetail() {
   $("wd-total").textContent = a.value == null ? "—" : money(a.value);
   const g = a.native ? { text: "", cls: "na" } : formatHoldingGain({ value: a.value, costBasis: a.costBasis, qty: a.qty });
   const ge = $("wd-gain"); ge.className = g.cls; ge.textContent = a.noWallet ? TON_NO_WALLET : a.native ? "" : g.text.trim();   // the coin amount lives only in "Your position"
-  renderPositionRows($("wd-pos-list"), walletPositionArgs(a));
+  const posBox = $("wd-pos"); if (posBox) posBox.hidden = !!a.noWallet;   // TON / $MISSION with no wallet: no position to show ("No TON wallet yet" is in the header and network row)
+  if (a.noWallet) $("wd-pos-list").replaceChildren(); else renderPositionRows($("wd-pos-list"), walletPositionArgs(a));
   // Network chips + per-network rows
   const NATIVE_NET_LABEL = { eth: "Ethereum", base: "Base" };
   const nets = a.btcMerge ? [
