@@ -1201,6 +1201,7 @@ function setAcctMode(mode, { save = true } = {}) {
     if (btn) { btn.setAttribute("aria-label", "Refresh balance"); btn.title = "Refresh balance"; }
     $("balance-source").textContent = "Robinhood MCP account";
     $("avail-label").textContent = "Buying power";
+    renderGasAvail();
     hideBalanceBreakdown();
     const recv = $("wallet-recv"); if (recv) recv.hidden = true;
     if (lastRhArgs) applyBalanceData(...lastRhArgs);
@@ -1216,6 +1217,7 @@ function showWalletLoading() {
   $("balance-status").classList.remove("err");
   $("avail-label").textContent = "Available BNB";
   $("available").textContent = "—";
+  renderGasAvail();
   $("holdings").hidden = true; $("holdings").replaceChildren();
   setWalletListChrome(false);
   $("balance-updated").textContent = "";
@@ -1776,6 +1778,7 @@ function spendableWalletUsd() {
   return Math.round(parts.reduce((s, n) => s + n, 0) * 100) / 100;
 }
 function paintDisplayedBalance() {
+  renderGasAvail();
   if (acctMode !== "wallet") return;
   const el = $("balance");
   const line = $("balance-breakdown");
@@ -1802,7 +1805,80 @@ function paintDisplayedBalance() {
   }
 }
 
+// Gas-coin dropdown next to the Cash tab (Wallet only): each option shows what's available net of that coin's gas reserve, never below 0.
+// Add a coin later with one line here (TON: { id: "ton", symbol: "TON", chain: "ton", reserve: 0 } once a TON wallet balance is live).
+const GAS_COINS = [
+  { id: "bnb-bsc", symbol: "BNB", chain: "bsc", reserve: 0.002 },
+  { id: "eth-eth", symbol: "ETH", chain: "eth", reserve: 0.002 },
+  { id: "eth-base", symbol: "ETH", chain: "base", reserve: 0.0005 },
+  { id: "sol-solana", symbol: "SOL", chain: "solana", reserve: 0.005 },
+  { id: "xrp-xrpl", symbol: "XRP", chain: "xrpl", reserve: 1 },
+  { id: "doge-doge", symbol: "DOGE", chain: "doge", reserve: 0 },
+];
+const GAS_AVAIL_KEY = "dap-gas-avail";
+let gasAvailPick = null;
+function gasAvailSelected() {
+  if (gasAvailPick == null) { try { gasAvailPick = localStorage.getItem(GAS_AVAIL_KEY); } catch { /* private mode */ } }
+  return GAS_COINS.some((c) => c.id === gasAvailPick) ? gasAvailPick : GAS_COINS[0].id;
+}
+// Balance of a gas coin from the data the dashboard already loaded; null = not loaded (shown as —, never invented).
+function gasCoinBalance(c) {
+  const num = (x) => (x != null && Number.isFinite(Number(x)) ? Number(x) : null);
+  if (c.chain === "xrpl") {   // XRP Hot Wallet (self custody): the Worker already gives spendable = balance − reserve
+    const h = xrpHotView || {};
+    const s = num(h.spendableXrp);
+    if (s != null) return { avail: Math.max(0, s) };
+    const q = num(h.qty);
+    return q == null ? null : { avail: Math.max(0, q - c.reserve) };
+  }
+  if (c.chain === "doge") { const q = num((dogeView || {}).qty); return q == null ? null : { avail: q }; }
+  if (c.chain === "ton") { const d = tonView || {}, q = d.address ? num((d.ton || {}).qty) : null; return q == null ? null : { avail: Math.max(0, q - c.reserve) }; }
+  const n = ((walletView || {}).natives || []).find((x) => x.chain === c.chain && x.symbol === c.symbol);
+  const q = n ? num(n.qty) : null;
+  if (q == null) return null;
+  const caps = (walletView || {}).caps || {};
+  const reserve = c.chain === "solana" ? SOL_RESERVE : (gasReserveFor(caps, c.chain) || c.reserve);   // server-set reserve when known, else the set amount
+  return { avail: Math.max(0, q - reserve) };
+}
+function gasCoinOptionText(c) {
+  const b = gasCoinBalance(c);
+  const amt = b ? coinQty(Math.floor(b.avail * 1e8) / 1e8, true, 6) : "—";
+  return `${c.symbol} · ${sendNetName(c.chain)} — ${amt} available`;
+}
+function renderGasAvail() {
+  const dd = $("gas-dd"); if (!dd) return;
+  const wallet = acctMode === "wallet";
+  dd.hidden = !wallet;
+  $("avail-label").hidden = wallet;
+  if (!wallet) { $("available").hidden = false; return; }
+  const pick = gasAvailSelected(), cur = GAS_COINS.find((c) => c.id === pick);
+  $("gas-dd-name").textContent = `${cur.symbol} · ${sendNetName(cur.chain)}`;
+  const b = gasCoinBalance(cur);
+  $("available").hidden = false;
+  $("available").textContent = b ? `${coinQty(Math.floor(b.avail * 1e8) / 1e8, true, 6)} ${cur.symbol}` : "—";
+  const menu = $("gas-dd-menu");
+  const want = GAS_COINS.map((c) => [c.id, gasCoinOptionText(c)]);
+  const have = [...menu.children].map((o) => [o.dataset.id, o.textContent]);
+  if (JSON.stringify(want) !== JSON.stringify(have)) {
+    menu.replaceChildren();
+    for (const [id, text] of want) {
+      const o = document.createElement("button"); o.type = "button"; o.className = "gas-dd-opt"; o.dataset.id = id; o.setAttribute("role", "option");
+      o.setAttribute("aria-selected", String(id === pick)); o.textContent = text; menu.append(o);
+    }
+  } else for (const o of menu.children) o.setAttribute("aria-selected", String(o.dataset.id === pick));
+}
+// Put the option list right under the button (top layer, so the card's overflow:hidden never clips it).
+function placeGasMenu() {
+  const btn = $("gas-dd-btn"), menu = $("gas-dd-menu"); if (!btn || !menu) return;
+  const r = btn.getBoundingClientRect();
+  const mh = menu.offsetHeight, mw = menu.offsetWidth;
+  const below = r.bottom + 4, above = r.top - 4 - mh;
+  const top = below + mh <= window.innerHeight - 8 || above < 8 ? below : above;   // open upward if it wouldn't fit below
+  menu.style.top = `${Math.round(Math.max(8, top))}px`;
+  menu.style.left = `${Math.round(Math.max(8, Math.min(r.left, window.innerWidth - mw - 8)))}px`;
+}
 function renderWalletBalance(v) {
+  renderGasAvail();
   $("balance-source").textContent = "Wallet account";
   $("avail-label").textContent = "Available BNB";
   const status = $("balance-status");
@@ -1812,7 +1888,6 @@ function renderWalletBalance(v) {
   if (!v || !v.address) {
     paintDisplayedBalance();
     if (!(selfCustodyBtcEntry() || (xrpView && coinConfigured(xrpView)))) status.textContent = WALLET_SETUP_MSG;
-    $("available").textContent = "—";
     list.hidden = true;
     setWalletListChrome(false);
     $("balance-updated").textContent = "";
@@ -1822,8 +1897,6 @@ function renderWalletBalance(v) {
   paintDisplayedBalance();
   renderWalletRecv(v);
   status.textContent = v.setup && v.setup.ready ? "Wallet account" : "Wallet account · " + ((v.setup && v.setup.message) || "trading not set up yet");
-  const bnb = (v.natives || []).find((n) => n.symbol === "BNB");
-  $("available").textContent = bnb && bnb.qty != null ? `${coinQty(bnb.qty, true)} BNB` + (bnb.value != null ? ` (${money(bnb.value)})` : "") : "—";
   setWalletListChrome(true);
   syncWalletListTabs();
   const empty = $("watchlist-empty"); if (empty) empty.hidden = true;
@@ -6459,3 +6532,10 @@ function initChartModal() {
     if (a) openSend(sym, a.native ? a.chain : a.tradeChain);
   });
 }
+$("gas-dd-menu") && $("gas-dd-menu").addEventListener("toggle", (e) => { if (e.newState === "open") placeGasMenu(); });
+$("gas-dd-menu") && $("gas-dd-menu").addEventListener("click", (e) => {
+  const o = e.target.closest(".gas-dd-opt"); if (!o) return;
+  gasAvailPick = o.dataset.id; try { localStorage.setItem(GAS_AVAIL_KEY, gasAvailPick); } catch { /* private mode */ }
+  try { $("gas-dd-menu").hidePopover(); } catch { /* closed */ }
+  renderGasAvail();
+});

@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=79" />
+  <link rel="stylesheet" href="styles.css?v=80" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -84,7 +84,7 @@
             </div>
             <div id="balance-status" class="muted">Loading…</div>
             <div class="avail-row">
-              <div class="avail"><span id="avail-label">Buying power</span><div id="available">—</div></div>
+              <div class="avail"><span id="avail-label">Buying power</span><div class="gas-dd" id="gas-dd" hidden><button type="button" id="gas-dd-btn" class="gas-dd-btn" popovertarget="gas-dd-menu" aria-haspopup="listbox" aria-label="Available gas coin"><span id="gas-dd-name"></span></button><div id="gas-dd-menu" class="gas-dd-menu" popover role="listbox"></div></div><div id="available">—</div></div>
               <section class="cash-card" id="cash-card" aria-label="Cash (TD Bank)" hidden>
                 <div class="cash-head">
                   <b>Cash</b>
@@ -725,6 +725,6 @@
   </div>
   <div class="toast" id="toast" role="status" hidden></div>
   <script src="qrcode-generator.js?v=55"></script>
-  <script type="module" src="dashboard.js?v=90"></script>
+  <script type="module" src="dashboard.js?v=91"></script>
 </body>
 </html>

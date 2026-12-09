@@ -1017,3 +1017,13 @@ body.cm-lock{overflow:hidden}
 .tx-req-meta{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;font-size:.72rem;color:var(--muted)}
 .tx-req-warn{color:#f59e0b;font-weight:600}
 .tx-move{font-size:.72rem;padding:2px 8px;border-radius:6px;border:1px solid var(--line);background:transparent;color:inherit;cursor:pointer}
+/* Wallet: gas-coin dropdown replaces the "Available BNB" label; the amount line under it shows the chosen coin's available amount */
+.balance .avail .gas-dd{position:relative}
+.balance .avail .gas-dd[hidden]{display:none}
+.balance .avail .gas-dd-btn{display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:0;border:0;background:none;color:var(--muted);font:inherit;font-size:.85rem;text-align:left;cursor:pointer}
+.balance .avail .gas-dd-btn::after{content:"";flex:none;width:0;height:0;border-left:4px solid transparent;border-right:4px solid transparent;border-top:5px solid currentColor;opacity:.8}
+.balance .avail .gas-dd-btn:focus-visible{outline:2px solid var(--cyan);outline-offset:2px;border-radius:4px}
+.gas-dd-menu,.gas-dd-menu:popover-open{position:fixed;inset:auto;margin:0;max-width:calc(100vw - 16px);padding:4px;border:1px solid var(--line);border-radius:10px;background:#0a1528;color:var(--text);box-shadow:0 12px 30px -10px rgba(0,0,0,.7)}
+.gas-dd-menu .gas-dd-opt{display:block;width:100%;padding:7px 10px;border:0;border-radius:7px;background:none;color:var(--text);font:inherit;font-size:.9rem;text-align:left;white-space:normal;cursor:pointer}
+.gas-dd-menu .gas-dd-opt:hover,.gas-dd-menu .gas-dd-opt:focus-visible{background:rgba(56,189,248,.12);outline:none}
+.gas-dd-menu .gas-dd-opt[aria-selected="true"]{color:var(--cyan);font-weight:600}
