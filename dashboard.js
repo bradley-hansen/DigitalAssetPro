@@ -1934,7 +1934,7 @@ function renderWalletDetail() {
     if (n.version) {   // XRP versions: real numbers only; a dash (never a made-up figure) when there is none
       if (n.version === "vault") { /* not set up yet: no balance, no numbers */ }
       else if (n.qty == null) r.append(el("span", null, "—"));
-      else r.append(el("span", null, `${coinQty(n.qty, true, 6)} XRP`), el("small", null, n.value == null ? "—" : money(n.value)));
+      else { if (coinQty(n.qty, true, 6) !== posQty) r.append(el("span", null, `${coinQty(n.qty, true, 6)} XRP`)); r.append(el("small", null, n.value == null ? "—" : money(n.value))); }   // the Hot Wallet amount is shown once, in "Your position"
       li.append(l, r); ul.append(li); continue;
     }
     const netQty = coinQty(n.qty, a.native, symDp(a.symbol));
