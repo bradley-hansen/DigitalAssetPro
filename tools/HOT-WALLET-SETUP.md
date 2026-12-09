@@ -77,3 +77,24 @@ This is a **separate** Bitcoin wallet from the 0x EVM one and the Solana one. Th
 6. Send Grok Bot **only** the public Bitcoin address (starts with `bc1q`, under **PUBLIC BITCOIN ADDRESS**).
    Never send the 12 words or the private key.
 7. Don't send ETH, BNB, Solana, or other coins to this Bitcoin address.
+
+## 7. XRP Hot Wallet
+
+This is a **separate** "XRP Hot Wallet" from the 0x EVM one, the Solana one, and the Bitcoin one.
+It is also separate from the XRP Vault and from XRP on Coinbase. XRP sends are disabled, so **do not** put the XRP seed in Cloudflare.
+
+1. In the same folder (`%USERPROFILE%\hot-wallet`), install the pinned package (needs the internet just for this):
+   ```
+   cd %USERPROFILE%\hot-wallet
+   npm install xrpl@5.4.0
+   ```
+2. Save `tools/new-xrp-wallet.js` from the repo into that folder as `new-xrp-wallet.js`.
+3. Turn Wi-Fi off (recommended), then run: `node new-xrp-wallet.js`
+4. The secret (XRP family seed, ed25519) is saved **only** in `xrp-hot-wallet-secret.txt` in that folder. It is not printed on screen.
+   Keep that file private: no email, no chat, no cloud. If you run the script again, it stops and keeps the existing file.
+5. Send Grok Bot **only** the public XRP address (starts with `r`, under **PUBLIC XRP ADDRESS**).
+   Never send the secret file or the seed.
+6. Activate it: the XRP Hot Wallet is not active on the XRP Ledger until it holds at least **1 XRP** (the base reserve).
+   **2 to 3 XRP** is safer. The reserve stays locked and can't be sent out.
+7. No destination tag is needed when you send from Coinbase to your own XRP Hot Wallet.
+   Don't send ETH, BNB, Solana, Bitcoin or other coins to this XRP address.
