@@ -541,7 +541,9 @@ async function readActivity(env, cfg) {
 export const XRP_HOT_ADDRESS = "rhaehY8C4hGXBHyhF2fSYBD35ktB8o5T44";
 // The three XRP versions. Use these labels exactly, everywhere (Bradley, 2026-12-09).
 export const XRP_LABELS = { hot: "XRP Hot Wallet", vault: "XRP Vault", coinbase: "XRP on Coinbase (view-only)" };
-export const XRP_VAULT_NOTE = "Not set up yet";
+// XRP Vault: Bradley's second self-custody XRP account, made offline on his PC (tools/new-xrp-wallet.js --vault). Public address only; no key, no seed, sends off.
+export const XRP_VAULT_ADDRESS = "rwFVD477o9imXNCUyZ6dv1mtHNDKbKddPk";
+const VAULT_LAST_KEY = "wallet:xrp-vault-last";
 export const XRP_SEND_ENABLED = false;
 export const XRP_SEND_OFF = "XRP sends aren't turned on yet";
 export const XRP_RECV_NOTE = "Only send XRP on the XRP Ledger. No memo or destination tag is needed.";
@@ -588,7 +590,11 @@ export function hotNumbers({ balanceDrops, ownerCount, reserve, activated }) {
 export async function readXrpHotView(env) {
   let cached = null;
   try { cached = JSON.parse((await env.OTP_KV.get(HOT_LAST_KEY)) || "null"); } catch { cached = null; }
-  if (cached && cached.address === XRP_HOT_ADDRESS && Date.now() - Date.parse(cached.asOf || 0) < HOT_TTL_MS) return cached;
+  if (cached && cached.address === XRP_HOT_ADDRESS && Date.now() - Date.parse(cached.asOf || 0) < HOT_TTL_MS) {
+    const cv = cached.vault;
+    if (cv && cv.address === XRP_VAULT_ADDRESS && Date.now() - Date.parse(cv.asOf || 0) < HOT_TTL_MS) return cached;
+    return { ...cached, vault: await readXrpVaultPart(env) };
+  }
   const errors = [];
   let info = null, activated = true, reserve = null, price = null;
   await Promise.all([
@@ -614,12 +620,51 @@ export async function readXrpHotView(env) {
     priceUsd: px, valueUsd: n.qty != null && px ? usdOf(n.qty, px) : (n.qty === 0 ? 0 : null),
     spendableUsd: n.spendableXrp != null && px ? usdOf(n.spendableXrp, px) : null,
     sendEnabled: XRP_SEND_ENABLED, sendNote: XRP_SEND_OFF, receiveNote: XRP_RECV_NOTE, destinationTagNeeded: false,
-    vault: { label: XRP_LABELS.vault, setUp: false, note: XRP_VAULT_NOTE },
+    vault: await readXrpVaultPart(env, { reserve, price }),
     labels: XRP_LABELS,
     stale: !okBal && !!prevOk, errors: [...new Set(errors)], asOf: new Date().toISOString(),
   };
   if (okBal) { try { await env.OTP_KV.put(HOT_LAST_KEY, JSON.stringify(view), { expirationTtl: 30 * 86400 }); } catch { /* best effort */ } }
   return view;
+}
+
+/**
+ * XRP Vault numbers from the public XRP Ledger (Ripple's public servers first, same rpc() as the Hot Wallet). Read-only.
+ * activated false = actNotFound (not funded with the 1 XRP reserve yet). qty null = the balance read failed (never shown as 0).
+ */
+export async function readXrpVaultPart(env, shared = {}) {
+  let cached = null;
+  try { cached = JSON.parse((await env.OTP_KV.get(VAULT_LAST_KEY)) || "null"); } catch { cached = null; }
+  if (cached && cached.address !== XRP_VAULT_ADDRESS) cached = null;
+  if (cached && Date.now() - Date.parse(cached.asOf || 0) < HOT_TTL_MS) return cached;
+  const errors = [];
+  let info = null, activated = true, reserve = shared.reserve || null, price = shared.price > 0 ? shared.price : null;
+  const jobs = [
+    rpc("account_info", { account: XRP_VAULT_ADDRESS, ledger_index: "validated", strict: true }).then((r) => { info = r; })
+      .catch((e) => { if (e && e.message === "actNotFound") activated = false; else errors.push("balance"); }),
+  ];
+  if (!reserve) jobs.push(rpc("server_state", {}).then((r) => { reserve = reserveFromServer(r); }).catch(() => { reserve = null; }));
+  if (!price) jobs.push(xrpPrice().then((p) => { price = p; }).catch(() => { price = null; }));
+  await Promise.all(jobs);
+  if (!reserve && cached && cached.reserveBase != null) reserve = { base: cached.reserveBase, inc: cached.reserveInc };
+  const ad = info && info.account_data;
+  const okBal = !!ad || !activated;
+  const prevOk = cached && cached.qty != null;
+  let n;
+  if (okBal) n = hotNumbers({ balanceDrops: ad ? Number(ad.Balance) : 0, ownerCount: ad ? Number(ad.OwnerCount || 0) : 0, reserve, activated });
+  else n = prevOk ? { qty: cached.qty, reserveXrp: cached.reserveXrp, spendableXrp: cached.spendableXrp, ownerCount: cached.ownerCount, activated: cached.activated } : { qty: null, reserveXrp: null, spendableXrp: null, ownerCount: null, activated: null };
+  if (!okBal) errors.push("balance");
+  const px = price > 0 ? price : (prevOk ? cached.priceUsd : null);
+  const part = {
+    label: XRP_LABELS.vault, setUp: true, chain: "xrpl", heldAt: "Self custody",
+    address: XRP_VAULT_ADDRESS, addressUrl: ADDR_URL + XRP_VAULT_ADDRESS,
+    ...n, reserveBase: reserve ? reserve.base : null, reserveInc: reserve ? reserve.inc : null,
+    priceUsd: px, valueUsd: n.qty != null && px ? usdOf(n.qty, px) : (n.qty === 0 && n.activated === false ? 0 : null),
+    sendEnabled: XRP_SEND_ENABLED, sendNote: XRP_SEND_OFF, receiveNote: XRP_RECV_NOTE, destinationTagNeeded: false,
+    balanceFailed: !okBal, stale: !okBal && !!prevOk, errors: [...new Set(errors)], asOf: new Date().toISOString(),
+  };
+  if (okBal) { try { await env.OTP_KV.put(VAULT_LAST_KEY, JSON.stringify(part), { expirationTtl: 30 * 86400 }); } catch { /* best effort */ } }
+  return part;
 }
 
 /** History rows for the XRP Hot Wallet in the /activity format. Dust (incoming < XRP_DUST_DROPS) is flagged for the Requests folder. */

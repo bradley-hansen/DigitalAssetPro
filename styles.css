@@ -1027,3 +1027,8 @@ body.cm-lock{overflow:hidden}
 .gas-dd-menu .gas-dd-opt{display:block;width:100%;padding:7px 10px;border:0;border-radius:7px;background:none;color:var(--text);font:inherit;font-size:.9rem;text-align:left;white-space:normal;cursor:pointer}
 .gas-dd-menu .gas-dd-opt:hover,.gas-dd-menu .gas-dd-opt:focus-visible{background:rgba(56,189,248,.12);outline:none}
 .gas-dd-menu .gas-dd-opt[aria-selected="true"]{color:var(--cyan);font-weight:600}
+
+/* XRP Vault: shortened public address + Copy in the chart-window row above Transaction History (dashboard.js v93) */
+.xv-addr-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:3px}
+.xv-addr-row code{font-size:.8rem;color:var(--muted)}
+.xv-addr-row button{padding:2px 8px;font-size:.72rem;border-radius:6px;border:1px solid var(--line);background:transparent;color:inherit;cursor:pointer}

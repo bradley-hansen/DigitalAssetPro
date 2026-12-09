@@ -3816,8 +3816,45 @@ function renderXrpVersions(sym, walletViewOn) {
   ul.replaceChildren();
   if (!show) return;
   const li = document.createElement("li"); li.dataset.version = "vault"; li.classList.add("xrp-version");
-  const l = el("span"); l.append(el("span", "net", XRP_LABEL.vault), el("div", "na", "Not set up yet"));
-  li.append(l, el("span", "r")); ul.append(li);
+  const st = xrpVaultStatus();
+  const l = el("span"); l.append(el("span", "net", XRP_LABEL.vault), xrpVaultAddrLine("xv-addr"), el("div", "na xv-status", st.status));
+  const r = el("span", "r"); if (st.right) r.append(el("span", null, st.right));
+  li.append(l, r); ul.append(li);
+}
+// XRP Vault (self custody, view-only): public address only, balance from the public XRP Ledger via the Worker (/wallet/xrp/hot -> vault). No key, no seed, sends off.
+const XRP_VAULT_ADDRESS = "rwFVD477o9imXNCUyZ6dv1mtHNDKbKddPk";
+const XRP_VAULT_NOT_ACTIVE = "Not active yet: send at least 1 XRP";
+let xrpVaultLoadFailed = false;   // the /wallet/xrp/hot request itself failed and there is no earlier answer
+function xrpVaultStatus() {
+  const v = xrpHotView && xrpHotView.vault && xrpHotView.vault.address === XRP_VAULT_ADDRESS ? xrpHotView.vault : null;
+  if (!v) return xrpHotView || xrpVaultLoadFailed ? { status: "Balance didn't load" } : { status: "Loading balance…" };
+  if (v.activated === false) return { status: XRP_VAULT_NOT_ACTIVE };
+  if (v.qty == null || v.activated == null) return { status: "Balance didn't load" };
+  let status;
+  if (v.reserveXrp != null && v.spendableXrp != null) status = `${coinQty(v.spendableXrp, true, 6)} XRP spendable · ${coinQty(v.reserveXrp, true, 6)} XRP reserve (locked)`;
+  else status = "Reserve didn't load";
+  if (v.stale || v.balanceFailed) status += " · last good (balance didn't refresh)";
+  return { status, right: `${coinQty(v.qty, true, 6)} XRP`, big: `${coinQty(v.qty, true, 6)} XRP`, usd: v.valueUsd != null ? money(v.valueUsd) : "" };
+}
+function xrpVaultAddrLine(cls) {
+  const row = el("div", "xv-addr-row" + (cls ? " " + cls : ""));
+  const code = document.createElement("code"); code.textContent = shortAddr(XRP_VAULT_ADDRESS); code.title = XRP_VAULT_ADDRESS;
+  const btn = document.createElement("button"); btn.type = "button"; btn.className = "xv-copy"; btn.textContent = "Copy"; btn.setAttribute("aria-label", "Copy the XRP Vault address");
+  btn.addEventListener("click", (e) => { e.stopPropagation(); copyVaultAddress(btn); });
+  row.append(code, btn);
+  return row;
+}
+async function copyVaultAddress(btn) {
+  const ok = await copyText(XRP_VAULT_ADDRESS);
+  btn.textContent = ok ? "Copied" : "Copy failed";
+  setTimeout(() => { btn.textContent = "Copy"; }, 1500);
+}
+function renderXrpVaultCard() {
+  const card = $("xrp-vault-card"); if (!card) return;
+  const st = xrpVaultStatus();
+  const bal = $("xrp-vault-bal"), usd = $("xrp-vault-usd"), note = $("xrp-vault-bal-note");
+  if (st.big) { bal.textContent = st.big; if (usd) usd.textContent = st.usd || ""; if (note) { note.textContent = st.status; note.hidden = false; } }
+  else { bal.textContent = st.status; if (usd) usd.textContent = ""; if (note) { note.textContent = ""; note.hidden = true; } }
 }
 async function loadXrpHot() {
   const seq = ++xrpHotSeq;
@@ -3827,15 +3864,19 @@ async function loadXrpHot() {
     if (seq !== xrpHotSeq) return;
     if (!r.ok) throw new Error(d.error || String(r.status));
     xrpHotView = d;
+    xrpVaultLoadFailed = false;
   } catch {
     if (seq !== xrpHotSeq) return;
-    if (xrpHotView) xrpHotView = { ...xrpHotView, errors: ["balance"], stale: true };   // keep the last good balance, flagged
+    xrpVaultLoadFailed = true;
+    if (xrpHotView) xrpHotView = { ...xrpHotView, errors: ["balance"], stale: true, ...(xrpHotView.vault ? { vault: { ...xrpHotView.vault, stale: true } } : {}) };   // keep the last good balance, flagged
+    if (acctMode === "wallet") renderXrpVaultCard();
     return;
   }
   if (acctMode === "wallet") {
     if (walletView) renderWalletBalance(walletView); else paintDisplayedBalance();
     if (wd.open && wd.sym === "XRP") renderWalletDetail();
     if (cm.open && cm.wallet && cm.sym === "XRP") renderXrpVersions(cm.sym, true);
+    renderXrpVaultCard();
   }
 }
 let tonView = null, tonSeq = 0;   // TON + $MISSION: view-only (public address, balances, prices from the Worker); no TON wallet yet; no key, sends off
@@ -3849,6 +3890,7 @@ function btcFmt(n) {
 function syncCoinCards() {
   const on = acctMode === "wallet";
   for (const id of ["btc-card", "xrp-card", "xrp-vault-card", "cash-card"]) { const c = $(id); if (c) c.hidden = !on; }
+  if (on) renderXrpVaultCard();
 }
 
 function coinEntries(v) {
@@ -4249,6 +4291,8 @@ function initCoinCards() {
   });
   const xr = $("xrp-refresh"); if (xr) xr.addEventListener("click", () => { xr.disabled = true; loadXrp().finally(() => { xr.disabled = false; }); });
   const xrecv = $("xrp-recv"); if (xrecv) xrecv.addEventListener("click", () => { if (xrpView && xrpView.address) openReceive({ sym: "XRP", chain: "xrp", nets: ["xrp"] }); });
+  const vcopy = $("xrp-vault-copy"); if (vcopy) vcopy.addEventListener("click", () => copyVaultAddress(vcopy));
+  const vrecv = $("xrp-vault-recv"); if (vrecv) vrecv.addEventListener("click", () => openReceive({ sym: "XRP", chain: "xrpl", nets: ["xrpl"], xrpVault: true }));   // XRP Vault: its own public address + QR
   const xcopy = $("xrp-copy"); if (xcopy) xcopy.addEventListener("click", async () => {
     const addr = xrpView && xrpView.address; if (!addr) return;
     const ok = await copyText(addr);
@@ -4551,7 +4595,7 @@ function recvAddress(chain) {
   if (chain === "solana") return v.solAddress || "";
   if (chain === "doge") return (dogeView && dogeView.address) || "";
   if (chain === "ton") return (tonView && tonView.address) || "";
-  if (chain === "xrpl") return (xrpHotView && xrpHotView.address) || "";   // XRP Hot Wallet only (never the Coinbase deposit address)
+  if (chain === "xrpl") return rv.xrpVault ? XRP_VAULT_ADDRESS : (xrpHotView && xrpHotView.address) || "";   // XRP Hot Wallet (or the XRP Vault when opened from its card); never the Coinbase deposit address
   return v.address || "";
 }
 const TOKEN_STD = { bsc: "BEP-20", eth: "ERC-20", base: "ERC-20", solana: "SPL" };
@@ -4607,7 +4651,7 @@ function renderRecvSheet() {
   const rvNet = btcLbl || meta.name;
   if (rv.sym) $("rv-title").textContent = rvNet === rv.sym ? `Receive ${rv.sym}` : `Receive ${rv.sym} on ${rvNet}`;   // the network is always in the title ("Receive BABYDOGE on Base")
   $("rv-sub").textContent = rv.sym ? `Network: ${rvNet} · scan or copy this address` : `Receive on ${meta.name}`;
-  if (chain === "xrpl") { $("rv-title").textContent = "Receive XRP · " + XRP_LABEL.hot; $("rv-sub").textContent = "Network: XRP Ledger · " + XRP_LABEL.hot + " (self custody) · scan or copy this address"; }
+  if (chain === "xrpl") { const who = rv.xrpVault ? XRP_LABEL.vault : XRP_LABEL.hot; $("rv-title").textContent = "Receive XRP · " + who; $("rv-sub").textContent = "Network: XRP Ledger · " + who + " (self custody) · scan or copy this address"; }
   if (rv.sym === "BTC") $("rv-net-name").textContent = btcLbl || meta.name;
   // Token on a network where it isn't native (e.g. BABYDOGE on Ethereum, PEPE on BSC): say to send only that token on that network.
   const tokNet = rv.sym && !xrpMemo && !(rvBtcNetChoice() && chain === "base") && !(rv.sym === "BTC" && (chain === "bitcoin" || chain === "btc")) ? recvTokenNetLabel(rv.sym, chain) : "";
@@ -4625,8 +4669,9 @@ function renderRecvSheet() {
   $("rv-net").hidden = !multi; $("rv-net-label").hidden = !multi;
   drawRecvQr(addr);
 }
-function openReceive({ sym, chain, nets, title } = {}) {
+function openReceive({ sym, chain, nets, title, xrpVault } = {}) {
   const v = walletView || {};
+  rv.xrpVault = !!xrpVault;
   rv.sym = sym || null;
   rv.nets = (nets && nets.length ? nets : (chain ? [chain] : ["eth"])).filter((c) => RECV_NET[c]);
   if (!rv.nets.length) rv.nets = v.address ? ["eth"] : (v.solAddress ? ["solana"] : []);

@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=80" />
+  <link rel="stylesheet" href="styles.css?v=81" />
   <link rel="icon" href="/favicon.ico?v=1" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=1" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=1" />
@@ -221,12 +221,19 @@
           <div class="chart-head">
             <h3>XRP Vault</h3>
           </div>
-          <div class="coin-amt" id="xrp-vault-amt"><b>Not set up yet</b></div>
+          <div class="coin-amt" id="xrp-vault-amt"><b id="xrp-vault-bal">Loading balance…</b><span id="xrp-vault-usd" class="muted"></span></div>
+          <p class="coin-bal-note" id="xrp-vault-bal-note" hidden></p>
+          <div class="wallet-recv coin-addr">
+            <div class="wallet-recv-row">
+              <code id="xrp-vault-addr" title="rwFVD477o9imXNCUyZ6dv1mtHNDKbKddPk">rwFVD4…ddPk</code>
+              <button type="button" id="xrp-vault-copy">Copy</button>
+            </div>
+          </div>
           <div class="coin-btns" role="group" aria-label="XRP Vault actions">
-            <button type="button" id="xrp-vault-recv" class="cb-btn" disabled aria-describedby="xrp-vault-note">Receive</button>
+            <button type="button" id="xrp-vault-recv" class="cb-btn">Receive</button>
             <button type="button" id="xrp-vault-send" class="cb-btn" disabled aria-describedby="xrp-vault-note">Send</button>
           </div>
-          <p class="muted small coin-note" id="xrp-vault-note">Make it with node new-xrp-wallet.js --vault</p>
+          <p class="muted small coin-note" id="xrp-vault-note">XRP sends aren't turned on yet</p>
         </section>
 
         <section class="card" id="chart-card" aria-label="Balance growth">
@@ -740,6 +747,6 @@
   </div>
   <div class="toast" id="toast" role="status" hidden></div>
   <script src="qrcode-generator.js?v=55"></script>
-  <script type="module" src="dashboard.js?v=92"></script>
+  <script type="module" src="dashboard.js?v=93"></script>
 </body>
 </html>
