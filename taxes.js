@@ -1,13 +1,13 @@
-// Taxes page: Wallet sales, swaps-out, and reviewed CoinTracker imports only.
+// Taxes page: Wallet receives (receive-time cost basis), sends, sales, swaps, and reviewed CoinTracker imports.
 // Robinhood MCP sales are not included. Nothing here is tax advice or an IRS form.
 import { watchUser, signOutUser } from "./auth.js?v=56";
 import { requireSecondFactor, mfaHeaders, mfaMessage, API } from "./twofa.js?v=56";
 import {
   buildTaxReport, csvFromReport, printSummaryHtml, parseCoinTrackerCsv,
   turboTaxCsvFromReport, turboTaxCsvFromViewOnly, viewOnlyCard, moneyText, splitBtcWallet, etDateLabel,
-  RH_NOTE, WATCH_NOTE, SELF_CUSTODY_NOTE, VIEW_ONLY_MARK, TT_FORM_SUBTITLE, NOT_TAX_ADVICE, METHODS, DEFAULT_METHOD, canonMethod,
+  RH_NOTE, WATCH_NOTE, SELF_CUSTODY_NOTE, RECEIVE_COST_NOTE, VIEW_ONLY_MARK, TT_FORM_SUBTITLE, NOT_TAX_ADVICE, METHODS, DEFAULT_METHOD, canonMethod,
   formsYear,
-} from "./taxes-lib.js?v=62";
+} from "./taxes-lib.js?v=63";
 
 const $ = (id) => document.getElementById(id);
 const LS_SETTINGS = "dap.taxSettings";
@@ -20,6 +20,7 @@ let imports = [];
 let viewWallets = [];
 let viewCards = [];
 let selfBtc = null;
+let receiveCost = null;        // { entries, problems } from /activity costBasis (every wallet coin) and /wallet/xrp/hot (XRP Hot Wallet + XRP Vault)
 let method = DEFAULT_METHOD;
 let paperless = false;
 let period = "ytd";
@@ -61,6 +62,7 @@ watchUser(async (u) => {
   $("tax-rh-note").textContent = RH_NOTE;
   if ($("tax-watch-note")) $("tax-watch-note").textContent = WATCH_NOTE;
   if ($("tax-viewonly-mark")) $("tax-viewonly-mark").textContent = VIEW_ONLY_MARK;
+  if ($("tax-rc-note")) $("tax-rc-note").textContent = RECEIVE_COST_NOTE;
   $("tax-advice").textContent = NOT_TAX_ADVICE;
   $("tax-form-disclaimer").textContent = TT_FORM_SUBTITLE;
   const local = readLocal(LS_SETTINGS, {});
@@ -75,6 +77,7 @@ watchUser(async (u) => {
   updateFormsTitle();
   await Promise.all([loadOrders(), loadViewOnly(), loadRemoteSettings(), loadRemoteImports()]);
   render();
+  await loadReceiveCost();
 });
 
 $("signout").addEventListener("click", async () => {
@@ -255,6 +258,62 @@ async function loadViewOnly() {
   viewWallets.sort((a, b) => (a.chain === "bitcoin" ? 0 : 1) - (b.chain === "bitcoin" ? 0 : 1));
 }
 
+// Receive-time cost basis, the same one the dashboard shows (the Worker prices each receive; see worker/dap-otp/costbasis.js).
+// BTC covers self-custody Bitcoin and cbBTC on Base. TON and $MISSION are on hold. XRP comes from the XRP Hot Wallet and XRP Vault only
+// (Coinbase XRP stays view-only).
+const RC_SYMBOLS = ["BNB", "ETH", "SOL", "USDAILY", "BABYDOGE", "SHIB", "PEPE", "DOGE", "BTC"];
+const RC_NAME = { BTC: "Bitcoin/cbBTC", XRP: "XRP Hot Wallet/XRP Vault" };
+function setRcStatus(msg) { const el = $("tax-rc-status"); if (!el) return; el.textContent = msg || ""; el.hidden = !msg; }
+async function loadReceiveCost() {
+  const got = new Map();   // SYM -> { entries, problem, syncing }
+  const one = async (sym) => {
+    try {
+      const r = await api("/activity?symbol=" + encodeURIComponent(sym) + "&t=" + Date.now());
+      if (!r.ok) { got.set(sym, { entries: (got.get(sym) || {}).entries || [], problem: true }); return; }
+      const cb = r.data && r.data.costBasis;
+      if (!cb || !cb.keys || cb.error) { got.set(sym, { entries: [], problem: true }); return; }
+      got.set(sym, { entries: Object.values(cb.keys), problem: false, syncing: !!r.data.syncing, stale: !!r.data.stale });
+    } catch { got.set(sym, { entries: (got.get(sym) || {}).entries || [], problem: true }); }
+  };
+  const xrp = async () => {
+    try {
+      const r = await api("/wallet/xrp/hot?t=" + Date.now());
+      const d = r.ok ? r.data : null;
+      const list = [];
+      let problem = !d;
+      if (d) {
+        if (d.costBasis) list.push({ ...d.costBasis, symbol: "XRP", chain: "xrpl", wallet: "hot" }); else problem = true;
+        if (d.vault && d.vault.costBasis) list.push({ ...d.vault.costBasis, symbol: "XRP", chain: "xrpl", wallet: "vault" }); else if (d.vault && d.vault.activated !== false) problem = true;
+      }
+      got.set("XRP", { entries: list, problem });
+    } catch { got.set("XRP", { entries: [], problem: true }); }
+  };
+  const apply = () => {
+    const entries = [], problems = [];
+    for (const [sym, v] of got) { entries.push(...v.entries); if (v.problem) problems.push(RC_NAME[sym] || sym); }
+    const unpriced = entries.some((e) => e && e.unpriced > 0);
+    receiveCost = { entries, problems };
+    const msgs = [];
+    if (problems.length) msgs.push("Receive history didn't load for " + problems.join(", ") + ", so those receives and their cost basis may be missing. Reload the page to try again.");
+    if (unpriced) msgs.push("Some receive-time prices didn't load yet, so those cost bases say unknown. Reload in a minute to try again.");
+    setRcStatus(msgs.join(" "));
+    render();
+  };
+  setRcStatus("Loading your wallet receive history and its cost basis…");
+  let i = 0;
+  const worker = async () => { while (i < RC_SYMBOLS.length) await one(RC_SYMBOLS[i++]); };
+  await Promise.all([worker(), worker(), worker(), xrp()]);
+  apply();
+  // A network scan that is still catching up (syncing) answers with part of the history: ask again a few times.
+  for (let n = 0; n < 5; n++) {
+    const syncing = [...got].filter(([, v]) => v.syncing).map(([k]) => k);
+    if (!syncing.length) break;
+    await new Promise((res) => setTimeout(res, 4000));
+    await Promise.all(syncing.map(one));
+    apply();
+  }
+}
+
 async function loadRemoteSettings() {
   try {
     const r = await api("/wallet/taxes/settings");
@@ -336,8 +395,8 @@ function valueClass(text, usd) {
 function render() {
   const now = new Date();
   const btcTxs = selfBtc ? selfBtc.txs : [];
-  report = buildTaxReport({ orders, imports, btcTxs, method, period, now });
-  formsReport = buildTaxReport({ orders, imports, btcTxs, method, period: "ytd", now });
+  report = buildTaxReport({ orders, imports, btcTxs, receiveCost, method, period, now });
+  formsReport = buildTaxReport({ orders, imports, btcTxs, receiveCost, method, period: "ytd", now });
   $("tax-method-line").textContent = "Cost basis method in use: " + report.methodLabel + ".";
   const g = report.gain, inc = report.income;
   $("tax-gain-total").textContent = g.totalText;
@@ -367,7 +426,7 @@ function render() {
     const tr = document.createElement("tr");
     if (r.source === "imported") tr.classList.add("tax-imported");
     if (r.skipped) tr.classList.add("tax-dup");
-    const src = r.source === "imported" ? (r.skipped ? "Imported (already in Wallet)" : "Imported from CoinTracker") : "Wallet";
+    const src = r.source === "imported" ? (r.skipped ? "Imported (already in Wallet)" : "Imported from CoinTracker") : (r.sourceText || "Wallet");
     const cells = [r.dateEt, r.typeLabel, r.amountText, r.proceedsText, r.costBasisText, r.gainText, src];
     cells.forEach((text, i) => {
       const td = document.createElement("td");
@@ -387,7 +446,7 @@ function render() {
   renderViewOnly(now);
 }
 
-const LOT_ORIGIN = { thorchain: "Bought on DigitalAssetPro (THORChain)", deposit: "Received (cost basis unknown)", buy: "Bought on DigitalAssetPro" };
+const LOT_ORIGIN = { thorchain: "Bought on DigitalAssetPro (THORChain)", deposit: "Received (cost basis unknown)", receive: "Received (price at the receive time)", buy: "Bought on DigitalAssetPro" };
 
 function renderSelfCustody() {
   const sec = $("tax-selfbtc"), body = $("tax-selfbtc-body");
@@ -416,7 +475,7 @@ function renderSelfCustody() {
   const bal = document.createElement("p"); bal.className = "tax-vo-meta";
   bal.textContent = selfBtc.balanceBtc != null ? "Balance: " + String(selfBtc.balanceBtc) + " BTC" + (selfBtc.valueUsd != null ? " (" + moneyText(selfBtc.valueUsd) + ")" : "") : "Balance: —";
   box.append(head, held, bal);
-  const lots = ((report && report.lots) || []).filter((l) => l.asset === "BTC");
+  const lots = ((report && report.lots) || []).filter((l) => l.asset === "BTC" && (l.chain === "bitcoin" || !l.chain));
   const lotsTitle = document.createElement("p"); lotsTitle.className = "tax-vo-mark"; lotsTitle.textContent = "Open Bitcoin lots (your cost-basis method uses these when you sell on DigitalAssetPro)";
   box.appendChild(lotsTitle);
   if (!lots.length) {

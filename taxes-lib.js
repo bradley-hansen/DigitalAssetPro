@@ -4,8 +4,19 @@
 
 export const TZ = "America/New_York";
 export const RH_NOTE = "Sales in your Robinhood MCP account (••6892) are reported by Robinhood on your Robinhood tax forms, so they aren't included here.";
-export const WATCH_NOTE = "Read-only addresses (XRP, and Bitcoin held at Coinbase, Robinhood, or another exchange) aren't included. Their taxes are reported by the exchange that holds them, like Coinbase.";
-export const SELF_CUSTODY_NOTE = "Your self-custody Bitcoin wallet counts here. Bitcoin you buy on DigitalAssetPro sets its cost basis, and a sale on the DigitalAssetPro website is a taxable sale.";
+export const WATCH_NOTE = "View-only addresses (XRP and Bitcoin held at Coinbase, Robinhood, or another exchange) aren't included. Their taxes are reported by the exchange that holds them, like Coinbase. Your XRP Hot Wallet and XRP Vault are self custody, so they count.";
+export const SELF_CUSTODY_NOTE = "Your self-custody Bitcoin wallet counts here. Bitcoin received into it gets a cost basis at the price when it arrived, Bitcoin you buy on DigitalAssetPro uses what the buy paid, and a sale on the DigitalAssetPro website is a taxable sale.";
+// Receive-time cost basis (Bradley, 2026-12-09), the same one the dashboard uses (Worker costbasis.js):
+//   "Every asset if the wallet received crypto the cost basis starts when it received the crypto."
+//   "If you send crypto out of the wallet to a new address that wipes out that cost basis."
+export const RECEIVE_COST_NOTE = "Crypto received into your wallet gets a cost basis when it arrives: the amount times the USD price at the receive time. Sending crypto out to another address removes its share of the cost basis (sending everything wipes it out). Requests dust isn't counted. A swap of one crypto for another is a taxable conversion.";
+export const SELF_BTC_ADDRESS = "bc1q9w8s8j48h00ftng0n3s6j0h4w4wpzk6vw3fzpd";
+export const XRP_HOT_ADDRESS = "rhaehY8C4hGXBHyhF2fSYBD35ktB8o5T44";
+export const XRP_VAULT_ADDRESS = "rwFVD477o9imXNCUyZ6dv1mtHNDKbKddPk";
+const CHAIN_LABEL = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana", bitcoin: "Bitcoin", doge: "Dogecoin", xrpl: "XRP Ledger", "xrpl:hot": "XRP Hot Wallet", "xrpl:vault": "XRP Vault" };
+export function chainLabel(c) { return CHAIN_LABEL[c] || (c ? String(c) : ""); }
+// Ticker shown in exports (cbBTC is stored as CBBTC).
+export function assetTicker(a) { const s = String(a || ""); return s.toUpperCase() === "CBBTC" ? "cbBTC" : s; }
 export const VIEW_ONLY_MARK = "Reported by the third party. Not counted in your totals.";
 export const FORM_DISCLAIMER = "Not an IRS form. Robinhood MCP (••6892) sales are on your Robinhood 1099.";
 export const NOT_TAX_ADVICE = "Not tax advice.";
@@ -321,6 +332,15 @@ function walletOrderHash(o) {
   return any && any.hash ? String(any.hash) : null;
 }
 
+// A buy paid with crypto (a DEX swap, or THORChain BNB/ETH -> BTC) gives up the paid coin: that is a taxable conversion
+// ("Converted crypto"). Proceeds = the USD value recorded on the order; its cost basis comes from the paid coin's lots.
+// The buy row already carries the TurboTax Convert line, so this one is left out of the TurboTax file (ttSkip).
+function pushPaidSide(out, base, asset, qty, chain, usd, gotAsset, gotQty, txHash) {
+  if (!asset || isFiat(asset) || qty == null || !(qty > 0)) return;
+  out.push({ ...base, id: base.id + ":paid", chain: chain || null, kind: "converted", asset: String(asset).toUpperCase(), amount: qty, proceedsUsd: usd,
+    receivedAsset: gotAsset || null, receivedQty: gotQty, txHash: txHash || null, paidSide: true, ttSkip: true });
+}
+
 export function eventsFromWalletOrders(orders) {
   const out = [];
   for (const o of (orders || [])) {
@@ -349,10 +369,16 @@ export function eventsFromWalletOrders(orders) {
         paidAsset: quote.nativeSymbol || null, paidQty: FINITE(quote.amountIn), payChain: o.chain || null,
         payTxHash: depTx ? String(depTx.hash) : null, txHash: outTx ? String(outTx.hash) : null, origin: "thorchain",
       });
+      pushPaidSide(out, base, quote.nativeSymbol, FINITE(quote.amountIn), o.chain, recordedUsd(o), "BTC", got != null && got > 0 ? got : null, depTx ? String(depTx.hash) : null);
       continue;
     }
     if (o.side === "buy") {
-      out.push({ ...base, kind: "buy", asset: symbolOf(o), amount: buyQty(o), proceedsUsd: null, costUsd: recordedUsd(o), receivedAsset: symbolOf(o), receivedQty: buyQty(o), txHash: hash });
+      const paidAsset = quote.amountInSymbol || quote.nativeSymbol || null;
+      const paidQty = FINITE(quote.amountIn);
+      const paid = paidAsset && !isFiat(paidAsset) && paidQty != null && paidQty > 0;
+      out.push({ ...base, kind: "buy", asset: symbolOf(o), amount: buyQty(o), proceedsUsd: null, costUsd: recordedUsd(o), receivedAsset: symbolOf(o), receivedQty: buyQty(o), txHash: hash,
+        ...(paid ? { paidAsset, paidQty, payChain: o.chain || null } : {}) });
+      if (paid) pushPaidSide(out, base, paidAsset, paidQty, o.chain, recordedUsd(o), symbolOf(o), buyQty(o), hash);
       continue;
     }
     if (o.side === "sell") {
@@ -432,10 +458,43 @@ function sortLots(lots, method) {
   return idx.map((x) => x.lot);
 }
 
-function consumeLots(ledger, asset, qty, method) {
+// Lots on the event's network (or wallet, for XRP) when it has any there; otherwise every lot of the asset.
+function chainLots(ledger, asset, chain) {
+  const all = ledger[asset] || [];
+  if (chain) { const own = all.filter((l) => l.chain === chain); if (own.length) return own; }
+  return all;
+}
+// A send out to another address: removes the cost of the amount sent in proportion (average cost) from that network's lots.
+// Sending everything leaves nothing (cost basis wiped out); the next receive starts fresh.
+function removeProRata(ledger, asset, qty, chain) {
+  if (qty == null || qty <= 0 || !ledger[asset] || !ledger[asset].length) return;
+  const lots = chainLots(ledger, asset, chain);
+  const total = lots.reduce((s, l) => s + l.qty, 0);
+  if (!(total > 0)) return;
+  const frac = Math.min(1, qty / total);
+  for (const l of lots) {
+    if (frac >= 1 - 1e-12) { l.qty = 0; l.costUsd = l.costUsd == null ? null : 0; continue; }
+    l.qty = l.qty * (1 - frac);
+    if (l.costUsd != null && !l.unknown) l.costUsd = Math.round(l.costUsd * (1 - frac) * 1e8) / 1e8;
+  }
+  ledger[asset] = ledger[asset].filter((l) => l.qty > 1e-12);
+}
+
+function consumeProRata(ledger, asset, qty, chain) {
+  if (qty == null || qty <= 0 || !ledger[asset] || !ledger[asset].length) return { costUsd: null, unknown: true };
+  const lots = chainLots(ledger, asset, chain);
+  const total = lots.reduce((s, l) => s + l.qty, 0);
+  const frac = total > 0 ? Math.min(1, qty / total) : 0;
+  let cost = 0, unknown = qty > total + 1e-12;
+  for (const l of lots) { if (l.unknown || l.costUsd == null) unknown = true; else cost += l.costUsd * frac; }
+  removeProRata(ledger, asset, qty, chain);
+  return unknown ? { costUsd: null, unknown: true } : { costUsd: roundUsd(cost), unknown: false };
+}
+
+function consumeLots(ledger, asset, qty, method, chain) {
   if (qty == null || qty <= 0) return { costUsd: null, unknown: true };
   if (!ledger[asset] || !ledger[asset].length) return { costUsd: null, unknown: true };
-  const ordered = sortLots(ledger[asset], method);
+  const ordered = sortLots(chainLots(ledger, asset, chain), method);
   let left = qty;
   let cost = 0;
   let unknown = false;
@@ -492,7 +551,14 @@ function bucket(complete, usd, count) {
 // Its activity counts in your totals. Bitcoin held at Coinbase, Robinhood, or any other label stays view-only.
 export function isSelfCustodyLabel(heldAt) {
   const t = String(heldAt == null ? "" : heldAt);
-  return /self-custody/i.test(t) && !/coinbase|robinhood/i.test(t);
+  return /self[- ]?custody|personal wallet/i.test(t) && !/coinbase|robinhood/i.test(t);
+}
+// A saved Bitcoin address row is self custody when it is the wallet DigitalAssetPro made (bc1q9w8s…) or its label says so.
+// Coinbase/Robinhood-held rows never are.
+export function isSelfCustodyBtcRow(r) {
+  if (!r) return false;
+  if (/coinbase|robinhood/i.test(String(r.heldAt || ""))) return false;
+  return r.address === SELF_BTC_ADDRESS || isSelfCustodyLabel(r.heldAt);
 }
 
 function orderTxHashes(orders) {
@@ -513,13 +579,14 @@ function orderTxHashes(orders) {
 //  - Money out that no DigitalAssetPro order made (for example you moved coins elsewhere yourself) is a Transfer: not a sale
 //    here, no gain. Its coins leave the wallet, so lots are used up the same way, but no gain is recorded.
 //  Moves between the wallet's own addresses ("self") and pending transactions are skipped.
-export function eventsFromSelfCustodyBtc(txs, { orders } = {}) {
+export function eventsFromSelfCustodyBtc(txs, { orders, covered } = {}) {
   const out = [];
   const known = orderTxHashes(orders);
   for (const t of (txs || [])) {
     if (!t || !t.confirmed || !t.at || !t.txid) continue;
-    if (t.heldAt != null && !isSelfCustodyLabel(t.heldAt)) continue;
+    if (t.heldAt != null && !isSelfCustodyBtcRow({ heldAt: t.heldAt, address: t.address || null })) continue;
     if (known.has(String(t.txid).toLowerCase())) continue;
+    if (covered && covered.has(String(t.txid).toLowerCase())) continue;   // already in the receive-time cost basis events
     const amount = FINITE(t.btc);
     if (amount == null || amount <= 0) continue;
     const usd = t.usd != null ? roundUsd(t.usd) : null;
@@ -530,17 +597,69 @@ export function eventsFromSelfCustodyBtc(txs, { orders } = {}) {
   return out;
 }
 
+// ---- Receive-time cost basis -> tax events (same numbers as the dashboard; the Worker prices every receive, see costbasis.js)
+// entries: [{ symbol, chain, wallet?, receipts: [{at, qty, price, source, exact, costUsd, txHash}], sends: [{at, qty, to, txHash}] }]
+//   from GET /activity?symbol=SYM -> costBasis.keys (one per coin per network) and GET /wallet/xrp/hot -> costBasis (XRP Hot Wallet)
+//   and vault.costBasis (XRP Vault; wallet "vault"). Requests dust is never in receipts (the Worker leaves it out).
+// Each receipt = a Deposit whose lot costs amount x USD price at the receive time (null = unknown, never guessed).
+// Each send out to another address = a Transfer that removes its share of that network's cost basis (no gain).
+// A receipt/send that a DigitalAssetPro wallet order made is left to the order (the order is the buy, swap, or send), except the
+// coin received from a swap (a sell order): that receive is a new lot at its receive-time price.
+// Bitcoin on the Bitcoin network counts only for the self-custody wallet's transactions (selfBtcTxids); Coinbase/Robinhood BTC never.
+export function eventsFromReceiveCost(entries, { orders, selfBtcTxids } = {}) {
+  const out = [];
+  const byHash = new Map();
+  for (const o of (orders || [])) {
+    if (!o || isRobinhood(o) || !isDone(o)) continue;
+    const hs = new Set([...(o.txs || []).map((x) => x && x.hash), o.txHash].filter(Boolean).map((h) => String(h).toLowerCase()));
+    for (const h of hs) byHash.set(h, o);
+  }
+  const selfSet = selfBtcTxids ? new Set([...selfBtcTxids].map((h) => String(h).toLowerCase())) : new Set();
+  for (const e of (entries || [])) {
+    if (!e || !e.symbol) continue;
+    const asset = String(e.symbol).toUpperCase();
+    const isXrp = asset === "XRP";
+    const chain = isXrp ? (e.wallet === "vault" ? "xrpl:vault" : "xrpl:hot") : (e.chain || null);
+    if (isXrp && e.chain && e.chain !== "xrpl") continue;
+    const walletLabel = chainLabel(chain);
+    const keep = (h) => !(asset === "BTC" && chain === "bitcoin") || selfSet.has(String(h || "").toLowerCase());
+    for (const r of (e.receipts || [])) {
+      const q = FINITE(r && r.qty);
+      if (!r || !r.at || q == null || !(q > 0) || !keep(r.txHash)) continue;
+      const o = r.txHash ? byHash.get(String(r.txHash).toLowerCase()) : null;
+      if (o && !(o.side === "sell" && symbolOf(o) !== asset)) continue;
+      const cost = r.costUsd != null && Number.isFinite(Number(r.costUsd)) ? Number(r.costUsd) : null;
+      out.push({
+        id: "rc:" + chain + ":" + (r.txHash || r.at) + ":in:" + asset, at: r.at, source: "wallet", chain, orderId: null, asset, amount: q,
+        kind: "deposit", proceedsUsd: null, receiveCost: true, costUsd: cost, priceUsd: r.price != null ? Number(r.price) : null,
+        priceSource: r.source || null, priceExact: r.exact == null ? null : !!r.exact, txHash: r.txHash || null, walletLabel,
+        origin: "receive", ...(o ? { swapReceive: true } : {}),
+      });
+    }
+    for (const sd of (e.sends || [])) {
+      const q = FINITE(sd && sd.qty);
+      if (!sd || !sd.at || q == null || !(q > 0) || !keep(sd.txHash)) continue;
+      if (sd.txHash && byHash.has(String(sd.txHash).toLowerCase())) continue;
+      out.push({
+        id: "rc:" + chain + ":" + (sd.txHash || sd.at) + ":out:" + asset, at: sd.at, source: "wallet", chain, orderId: null, asset, amount: q,
+        kind: "transfer", sendOut: true, proceedsUsd: null, to: sd.to || null, txHash: sd.txHash || null, walletLabel,
+      });
+    }
+  }
+  return out;
+}
+
 // Split the Bitcoin wallet reads into the self-custody wallet (counts in taxes) and the view-only rest (third party).
 // btc = GET /wallet/btc, act = GET /wallet/btc/activity. Self-custody never appears in the view-only card.
 export function splitBtcWallet(btc, act) {
   const data = btc || {};
   let rows = Array.isArray(data.addresses) ? data.addresses.filter((r) => r && r.address) : [];
   if (!rows.length && data.address) rows = [{ address: data.address, heldAt: data.heldAt || "", balance: data.balance || null, valueUsd: data.valueUsd != null ? data.valueUsd : null }];
-  const selfRows = rows.filter((r) => isSelfCustodyLabel(r.heldAt));
-  const otherRows = rows.filter((r) => !isSelfCustodyLabel(r.heldAt));
+  const selfRows = rows.filter(isSelfCustodyBtcRow);
+  const otherRows = rows.filter((r) => !isSelfCustodyBtcRow(r));
   const selfAddrs = new Set(selfRows.map((r) => r.address));
   const txs = Array.isArray(act && act.txs) ? act.txs : [];
-  const isSelfTx = (t) => !!t && (isSelfCustodyLabel(t.heldAt) || (t.address && selfAddrs.has(t.address)));
+  const isSelfTx = (t) => !!t && ((t.address && selfAddrs.has(t.address)) || (!t.address && isSelfCustodyBtcRow({ heldAt: t.heldAt })));
   const selfTxs = txs.filter(isSelfTx);
   const viewTxs = txs.filter((t) => !isSelfTx(t));
   const sumQty = (list) => {
@@ -679,13 +798,17 @@ export function turboTaxCsvFromViewOnly(cards) {
   return lines.join("\n") + "\n";
 }
 
-export function buildTaxReport({ orders = [], imports = [], btcTxs = [], method = DEFAULT_METHOD, period = "ytd", now } = {}) {
+export function buildTaxReport({ orders = [], imports = [], btcTxs = [], receiveCost = null, method = DEFAULT_METHOD, period = "ytd", now } = {}) {
   const when = now instanceof Date ? now : (now ? new Date(now) : new Date());
   const meth = canonMethod(method);
   const bounds = periodBounds(period, when);
   // View-only / watch-only chains (Bitcoin, XRP, and any future ones) are never merged in.
   // Self-custody Bitcoin (btcTxs, only entries labeled self-custody) counts; Coinbase/Robinhood-held BTC and XRP never do.
-  const walletEvents = [...eventsFromWalletOrders(orders), ...eventsFromSelfCustodyBtc(btcTxs, { orders })];
+  // Wallet receives/sends with their receive-time cost basis (every wallet coin, XRP Hot Wallet and XRP Vault) when loaded.
+  const selfBtcTxids = (btcTxs || []).filter((t) => t && t.txid).map((t) => t.txid);
+  const rcEvents = receiveCost ? eventsFromReceiveCost(receiveCost.entries || receiveCost, { orders, selfBtcTxids }) : [];
+  const covered = new Set(rcEvents.filter((e) => e.chain === "bitcoin" && e.txHash).map((e) => String(e.txHash).toLowerCase()));
+  const walletEvents = [...eventsFromWalletOrders(orders), ...eventsFromSelfCustodyBtc(btcTxs, { orders, covered }), ...rcEvents];
   const importedEvents = eventsFromCoinTracker(imports);
   const all = mergeEvents(walletEvents, importedEvents);
   const ledger = {};
@@ -705,19 +828,23 @@ export function buildTaxReport({ orders = [], imports = [], btcTxs = [], method 
     if (ev.kind === "buy") {
       addLot(ledger, ev.asset, ev.amount, ev.costUsd, ev.at, ev.costUsd == null, { origin: ev.origin || "buy", txHash: ev.txHash, orderId: ev.orderId, chain: ev.chain });
     } else if (ev.kind === "deposit") {
-      addLot(ledger, ev.asset, ev.amount, null, ev.at, true, { origin: ev.origin || "deposit", txHash: ev.txHash, orderId: ev.orderId, chain: ev.chain });
+      const c = ev.receiveCost ? ev.costUsd : null;
+      addLot(ledger, ev.asset, ev.amount, c, ev.at, c == null, { origin: ev.origin || "deposit", txHash: ev.txHash, orderId: ev.orderId, chain: ev.chain });
+      costBasisUsd = c;
     } else if (INCOME.has(ev.kind)) {
       // Income lots take a basis of the recorded FMV when we have it; otherwise unknown.
       addLot(ledger, ev.asset, ev.amount, incomeUsd, ev.at, incomeUsd == null);
     } else if (DISPOSAL.has(ev.kind)) {
-      const used = consumeLots(ledger, ev.asset, ev.amount, meth);
+      // A send (spent) removes cost in proportion, like a send out; swaps and sales use your cost-basis method. Same network first.
+      const used = ev.kind === "spent" ? consumeProRata(ledger, ev.asset, ev.amount, ev.chain) : consumeLots(ledger, ev.asset, ev.amount, meth, ev.chain);
       costBasisUsd = used.unknown ? null : used.costUsd;
       const proceeds = ev.proceedsUsd;
       gainUsd = (proceeds != null && costBasisUsd != null) ? roundUsd(proceeds - costBasisUsd) : null;
     } else if (ev.kind === "transfer" || ev.kind === "derivatives") {
       // Non-taxable movement, or unsupported: do not invent a gain.
       // Bitcoin leaving the self-custody wallet without a DigitalAssetPro sale: the coins are gone, so lots are used up, but no gain.
-      if (ev.kind === "transfer" && ev.btcOut) consumeLots(ledger, ev.asset, ev.amount, meth);
+      // Crypto sent out of the wallet (on-chain send, Bitcoin out, withdrawal to Robinhood): its share of the cost basis is removed.
+      if (ev.kind === "transfer" && ev.asset) removeProRata(ledger, ev.asset, ev.amount, ev.chain);
     }
 
     if (inPeriod(ev.at, bounds)) {
@@ -802,6 +929,7 @@ function displayProceeds(ev, incomeUsd) {
 }
 function displayCost(ev, costBasisUsd) {
   if (ev.kind === "buy") return moneyText(ev.costUsd);
+  if (ev.kind === "deposit" && ev.receiveCost) return moneyText(costBasisUsd);   // receive-time cost basis (unknown if the price didn't load)
   if (ev.kind === "deposit" || ev.kind === "transfer" || ev.kind === "airdrop" || ev.kind === "reward" || ev.kind === "fork" || ev.kind === "derivatives") return "—";
   return moneyText(costBasisUsd);
 }
@@ -809,6 +937,15 @@ function displayGain(ev, gainUsd, incomeUsd) {
   if (ev.kind === "airdrop" || ev.kind === "reward" || ev.kind === "fork") return moneyText(incomeUsd);
   if (ev.kind === "buy" || ev.kind === "deposit" || ev.kind === "transfer" || ev.kind === "derivatives") return "—";
   return moneyText(gainUsd);
+}
+
+export function sourceText(ev) {
+  if (!ev) return "";
+  if (ev.source === "imported") return ev.duplicate || ev.skipped ? "Imported (already in Wallet)" : "Imported from CoinTracker";
+  if (ev.source === "view_only") return "View-only";
+  const where = ev.walletLabel || (ev.chain ? chainLabel(ev.chain) : "");
+  if (ev.chain === "xrpl:hot" || ev.chain === "xrpl:vault") return where;
+  return where ? "Wallet · " + where : "Wallet";
 }
 
 function decorate(ev, extra) {
@@ -821,7 +958,8 @@ function decorate(ev, extra) {
     incomeUsd,
     typeLabel: typeLabel(ev.kind),
     dateEt: ev.at ? etDateLabel(ev.at) : "unknown",
-    amountText: qtyText(ev.amount, ev.asset),
+    amountText: qtyText(ev.amount, assetTicker(ev.asset)),
+    sourceText: sourceText(ev),
     proceedsText: displayProceeds(ev, incomeUsd),
     costBasisText: displayCost(ev, costBasisUsd),
     gainText: displayGain(ev, gainUsd, incomeUsd),
@@ -838,6 +976,7 @@ export function csvFromReport(report) {
     "# DigitalAssetPro Wallet tax summary — " + (report && report.periodLabel || "") + " — " + (report && report.methodLabel || ""),
     "# " + FORM_DISCLAIMER,
     "# " + WATCH_NOTE,
+    "# " + RECEIVE_COST_NOTE,
     "# " + NOT_TAX_ADVICE,
     "Date (ET),Type,Asset,Amount,Proceeds or income USD,Cost basis USD,Realized gain or loss,Source",
   ];
@@ -847,25 +986,26 @@ export function csvFromReport(report) {
     lines.push([
       esc(r.dateEt),
       esc(r.typeLabel),
-      esc(r.asset || ""),
+      esc(assetTicker(r.asset || "")),
       esc(r.amount == null ? "unknown" : r.amount),
       esc(proceeds == null ? "unknown" : Number(proceeds).toFixed(2)),
-      esc(r.costBasisUsd == null && DISPOSAL.has(r.kind) ? "unknown" : (r.costBasisUsd == null ? "" : Number(r.costBasisUsd).toFixed(2))),
+      esc(r.costBasisUsd == null && (DISPOSAL.has(r.kind) || r.receiveCost) ? "unknown" : (r.costBasisUsd == null ? "" : Number(r.costBasisUsd).toFixed(2))),
       esc((r.kind === "airdrop" || r.kind === "reward" || r.kind === "fork")
         ? (r.incomeUsd == null ? "unknown" : Number(r.incomeUsd).toFixed(2))
         : (DISPOSAL.has(r.kind) ? (r.gainUsd == null ? "unknown" : Number(r.gainUsd).toFixed(2)) : "")),
-      esc(r.source === "imported" ? "Imported from CoinTracker" : "Wallet"),
+      esc(r.sourceText || (r.source === "imported" ? "Imported from CoinTracker" : "Wallet")),
     ].join(","));
   }
   return lines.join("\n") + "\n";
 }
 
+const esc2 = (v) => String(v == null ? "" : v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 export function printSummaryHtml(report) {
   const r = report || buildTaxReport({});
   const row = (label, val) => "<tr><td>" + label + "</td><td>" + val + "</td></tr>";
   const g = r.gain || {}, inc = r.income || {};
   const trs = (r.rows || []).filter((x) => !x.skipped).map((x) =>
-    "<tr><td>" + x.dateEt + "</td><td>" + x.typeLabel + "</td><td>" + x.amountText + "</td><td>" + x.proceedsText + "</td><td>" + x.costBasisText + "</td><td>" + x.gainText + "</td><td>" + (x.source === "imported" ? "Imported" : "Wallet") + "</td></tr>"
+    "<tr><td>" + x.dateEt + "</td><td>" + x.typeLabel + "</td><td>" + x.amountText + "</td><td>" + x.proceedsText + "</td><td>" + x.costBasisText + "</td><td>" + x.gainText + "</td><td>" + esc2(x.sourceText || (x.source === "imported" ? "Imported" : "Wallet")) + "</td></tr>"
   ).join("");
   return "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Wallet tax summary " + r.periodLabel + "</title>"
     + "<style>body{font:14px/1.45 system-ui,sans-serif;color:#111;margin:24px;max-width:900px}h1{font-size:20px}h2{font-size:16px;margin-top:28px}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #ddd;padding:6px 8px;text-align:left}td:nth-child(n+3),th:nth-child(n+3){text-align:right}.note{color:#444;font-size:12px;margin-top:24px}</style></head><body>"
@@ -889,7 +1029,7 @@ export function printSummaryHtml(report) {
     + "<h2>Transactions</h2><table><thead><tr><th>Date (ET)</th><th>Type</th><th>Amount</th><th>Proceeds or income</th><th>Cost basis</th><th>Gain or income</th><th>Source</th></tr></thead><tbody>"
     + (trs || "<tr><td colspan='7'>No Wallet sales, swaps-out, or imported activity in this period.</td></tr>")
     + "</tbody></table>"
-    + "<p class='note'>" + RH_NOTE + "<br>" + WATCH_NOTE + "<br>" + NOT_TAX_ADVICE + "</p>"
+    + "<p class='note'>" + RECEIVE_COST_NOTE + "<br>" + RH_NOTE + "<br>" + WATCH_NOTE + "<br>" + NOT_TAX_ADVICE + "</p>"
     + "</body></html>";
 }
 
@@ -944,6 +1084,7 @@ function ttMarketValue(ev) {
   if (ev.kind === "sold" || ev.kind === "converted" || ev.kind === "spent") return ev.proceedsUsd;
   if (ev.kind === "airdrop" || ev.kind === "reward" || ev.kind === "fork") return ev.incomeUsd;
   if (ev.source === "view_only" && ev.kind === "deposit") return ev.marketUsd != null ? ev.marketUsd : null;
+  if (ev.kind === "deposit" && ev.receiveCost) return ev.costUsd != null ? roundUsd(ev.costUsd) : null;   // value at the receive time = its cost basis
   return null;
 }
 
@@ -975,10 +1116,13 @@ function ttDescription(ev, mv) {
   else if (ev.source === "imported") parts.push("Imported from CoinTracker.");
   else parts.push("DigitalAssetPro Wallet.");
   if (ev.source === "view_only") parts.push("View-only, held at " + heldAtLabel(ev.heldAt) + ".");
-  if (ev.kind === "buy" && ev.paidAsset) parts.push("Bought BTC with " + ev.paidAsset + " through THORChain; the BTC was paid to your self-custody Bitcoin wallet. THORChain's swap fees are already out of the BTC received. " + ev.paidAsset + " network gas isn't recorded on the order, so it isn't included." + (ev.payTxHash ? " " + ev.paidAsset + " payment tx " + ev.payTxHash + "." : ""));
+  if (ev.kind === "buy" && ev.paidAsset && ev.origin !== "thorchain") parts.push("Bought " + assetTicker(ev.asset) + " with " + ev.paidAsset + " (a swap, so the " + ev.paidAsset + " given up is a taxable conversion).");
+  if (ev.kind === "buy" && ev.paidAsset && ev.origin === "thorchain") parts.push("Bought BTC with " + ev.paidAsset + " through THORChain; the BTC was paid to your self-custody Bitcoin wallet. THORChain's swap fees are already out of the BTC received. " + ev.paidAsset + " network gas isn't recorded on the order, so it isn't included." + (ev.payTxHash ? " " + ev.paidAsset + " payment tx " + ev.payTxHash + "." : ""));
   if (ev.kind === "deposit" && ev.selfCustody) parts.push("Bitcoin received in your self-custody wallet; cost basis not recorded.");
+  if (ev.kind === "deposit" && ev.receiveCost) parts.push("Received in your " + (ev.walletLabel && /XRP/.test(ev.walletLabel) ? ev.walletLabel : "wallet" + (ev.walletLabel ? " on " + ev.walletLabel : "")) + "." + (ev.costUsd != null ? " Cost basis = amount x USD price at the receive time (" + (ev.priceSource || "receive-time price") + ")." : " The price at the receive time didn't load, so the cost basis is unknown."));
+  if (ev.kind === "transfer" && ev.sendOut) parts.push("Sent out of your " + (ev.walletLabel && /XRP/.test(ev.walletLabel) ? ev.walletLabel : "wallet" + (ev.walletLabel ? " on " + ev.walletLabel : "")) + " to another address" + (ev.to ? " (" + ev.to + ")" : "") + "; its share of the cost basis is removed. Not a sale, so no gain is calculated here.");
   if (ev.kind === "transfer" && ev.btcOut) parts.push("Bitcoin sent out of your self-custody wallet (includes the network fee). Not a DigitalAssetPro sale, so no gain is calculated here.");
-  else if (ev.kind === "transfer") parts.push("Withdrawal to your own Robinhood MCP account (••6892). Entered as Withdrawal (not Transfer) so TurboTax can link a deposit and withdrawal; the matching deposit is on Robinhood, not in this Wallet file.");
+  else if (ev.kind === "transfer" && !ev.sendOut) parts.push("Withdrawal to your own Robinhood MCP account (••6892). Entered as Withdrawal (not Transfer) so TurboTax can link a deposit and withdrawal; the matching deposit is on Robinhood, not in this Wallet file.");
   if (ev.kind === "converted" && ev.receivedQty == null) parts.push("Received quantity was not recorded on this Wallet swap.");
   if (mv == null && (ev.kind !== "deposit" || ev.chain === "bitcoin") && ev.kind !== "transfer") parts.push(TT_UNKNOWN_MARKET);
   return parts.join(" ");
@@ -992,7 +1136,7 @@ function csvEsc(v) {
 
 export function turboTaxRowsFromReport(report) {
   const rows = [];
-  const list = ((report && report.rows) || []).filter((r) => r && !r.skipped && r.kind !== "derivatives" && r.source !== "view_only").slice();
+  const list = ((report && report.rows) || []).filter((r) => r && !r.skipped && !r.ttSkip && r.kind !== "derivatives" && r.source !== "view_only").slice();
   list.sort((a, b) => String(a.at || "") < String(b.at || "") ? -1 : 1);
   for (const ev of list) {
     const type = ttType(ev);
@@ -1009,9 +1153,9 @@ export function turboTaxRowsFromReport(report) {
     rows.push({
       Date: date,
       Type: type,
-      "Sent Asset": sentAmt ? (legs.sentAsset || "") : "",
+      "Sent Asset": sentAmt ? assetTicker(legs.sentAsset || "") : "",
       "Sent Amount": sentAmt,
-      "Received Asset": recvAmt ? (legs.recvAsset || "") : "",
+      "Received Asset": recvAmt ? assetTicker(legs.recvAsset || "") : "",
       "Received Amount": recvAmt,
       "Fee Asset": feeAsset,
       "Fee Amount": feeAsset ? feeAmt : "",

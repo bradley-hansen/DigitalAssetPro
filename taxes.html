@@ -31,7 +31,7 @@
 
     <main class="sec-wrap tax-wrap">
       <h1>Taxes</h1>
-      <p class="sub">Wallet activity only (BNB Smart Chain, Ethereum, Base, Solana, and your self-custody Bitcoin). Robinhood MCP sales are not included.</p>
+      <p class="sub">Wallet activity only (BNB Smart Chain, Ethereum, Base, Solana, Dogecoin, your self-custody Bitcoin, your XRP Hot Wallet and your XRP Vault). Robinhood MCP sales are not included.</p>
       <p class="muted-s" id="tax-advice"></p>
 
       <div id="tax-error" class="alert error" role="alert" hidden></div>
@@ -61,6 +61,8 @@
           <div id="tax-years" aria-label="Tax period"></div>
         </div>
         <p class="muted-s" id="tax-method-line"></p>
+        <p class="muted-s" id="tax-rc-note"></p>
+        <p class="muted-s" id="tax-rc-status" hidden></p>
 
         <div class="tax-summary-block">
           <div class="tax-summary-head">
@@ -135,7 +137,7 @@
         <div class="tax-setting">
           <label class="tax-year-label" for="tax-method">Cost basis method</label>
           <select id="tax-method" aria-label="Cost basis method"></select>
-          <p class="muted-s">FIFO is the default. Changing the method recalculates Wallet and imported disposals from recorded buys; it does not invent a basis.</p>
+          <p class="muted-s">FIFO is the default. Changing the method recalculates Wallet and imported disposals from recorded buys and receive-time cost basis; it does not invent a basis. Sends out always remove cost in proportion.</p>
         </div>
         <div class="tax-setting tax-paperless">
           <label class="tgl">
@@ -155,6 +157,6 @@
     </main>
   </div>
 
-  <script type="module" src="taxes.js?v=65"></script>
+  <script type="module" src="taxes.js?v=66"></script>
 </body>
 </html>
