@@ -10,7 +10,8 @@ import { readBtcXrpBalances, normalizeManualAmount, isCoinbaseHeld, usesLedgerBa
 const CFG_KEY = "wallet:xrp-config";
 const LAST_KEY = "wallet:xrp-last";
 const UA = "DigitalAssetPro/1.0 (+https://digitalassetpro.io)";
-const RPCS = ["https://xrplcluster.com", "https://xrpl.ws"];
+// Ripple's public servers first: xrplcluster.com / xrpl.ws answer Cloudflare Worker IPs with 418 "usage exceeded" (tested Dec 9 2026).
+const RPCS = ["https://s1.ripple.com:51234/", "https://s2.ripple.com:51234/", "https://xrplcluster.com", "https://xrpl.ws"];
 const TX_URL = "https://xrpscan.com/tx/";
 const ADDR_URL = "https://xrpscan.com/account/";
 const DROPS = 1e6;
