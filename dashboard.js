@@ -1656,10 +1656,26 @@ async function loadWalletQuotes() {
   walletQuotesInflight = run.finally(() => { walletQuotesInflight = null; });
   return walletQuotesInflight;
 }
+// XRP list rows (Watchlist + Holdings, Wallet view): the whole XRP position = XRP Hot Wallet + XRP Vault, live from the same /wallet/xrp/hot read
+// (Coinbase XRP excluded). Vault balance not loaded = qty and value null (shown as a dash / hidden), never the Hot Wallet alone as if it were the total.
+function xrpListTotals(a, qtyN, valN) {
+  if (!a || a.symbol !== "XRP" || a.chain !== "xrpl" || qtyN == null) return { qty: qtyN, value: valN };
+  if (walletChain !== "all" && walletChain !== "xrpl") return { qty: qtyN, value: valN };
+  const num = (x) => (x != null && Number.isFinite(Number(x)) ? Number(x) : null);
+  const h = xrpHotView || {};
+  const v = h.vault && h.vault.address === XRP_VAULT_ADDRESS ? h.vault : null;
+  const hq = num(h.qty);
+  const vq = v ? (v.activated === false ? 0 : num(v.qty)) : null;
+  if (hq == null || vq == null) return { qty: null, value: null };
+  const qty = Math.round((hq + vq) * 1e6) / 1e6;
+  const px = num(h.priceUsd) > 0 ? num(h.priceUsd) : (v && num(v.priceUsd) > 0 ? num(v.priceUsd) : (num(a.priceUsd) > 0 ? num(a.priceUsd) : null));
+  return { qty, value: px ? Math.round(qty * px * 100) / 100 : null };
+}
 function walletWatchRow(a) {
   const single = walletChain !== "all" && !!a.symbol && (a.networks || a.native || a.btcMerge);
-  const qtyN = single ? assetQtyOnChain(a, walletChain) : a.qty;   // single-network view: that network's amount only
-  const valN = single ? assetValueOnChain(a, walletChain, qtyN) : (a.value != null ? a.value : (qtyN != null && a.priceUsd != null ? Math.round(Number(qtyN) * Number(a.priceUsd) * 100) / 100 : null));
+  let qtyN = single ? assetQtyOnChain(a, walletChain) : a.qty;   // single-network view: that network's amount only
+  let valN = single ? assetValueOnChain(a, walletChain, qtyN) : (a.value != null ? a.value : (qtyN != null && a.priceUsd != null ? Math.round(Number(qtyN) * Number(a.priceUsd) * 100) / 100 : null));
+  ({ qty: qtyN, value: valN } = xrpListTotals(a, qtyN, valN));
   const held = qtyN != null && Number(qtyN) > 0;
   const qte = walletQuotes[a.symbol];
   const priceN = (a.priceUsd != null && Number.isFinite(Number(a.priceUsd))) ? Number(a.priceUsd) : (qte && Number.isFinite(qte.price) ? qte.price : null);
@@ -1917,8 +1933,9 @@ function renderWalletBalance(v) {
     list.appendChild(li);
   }
   for (const a of shown) {
-    const qtyN = assetQtyOnChain(a, walletChain);
-    const valN = assetValueOnChain(a, walletChain, qtyN);
+    let qtyN = assetQtyOnChain(a, walletChain);
+    let valN = assetValueOnChain(a, walletChain, qtyN);
+    ({ qty: qtyN, value: valN } = xrpListTotals(a, qtyN, valN));
     const li = document.createElement("li");
     li.className = "has-chart"; li.tabIndex = 0; li.setAttribute("role", "button"); li.setAttribute("aria-label", `${a.symbol} wallet detail`);
     li.dataset.wallet = a.symbol;
