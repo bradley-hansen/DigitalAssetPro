@@ -31,6 +31,7 @@ export function lookalike(a, known) {
 export function classifyRow(r, { known = [], sym = "" } = {}) {
   const dir = rowDir(r);
   if (r.unknownToken) return { bucket: "requests", reason: "Unknown token (likely spam)" };
+  if (r.dust || r.folder === "requests") return { bucket: "requests", reason: "Dust amount (possible address poisoning)" };
   if (dir !== "in") return { bucket: "history", reason: "" };
   if (r.counterparty && lookalike(r.counterparty, known)) return { bucket: "requests", reason: "Sender looks like one of your addresses (possible address poisoning)" };
   const q = rowQty(r), v = r.value != null ? Number(r.value) : null;
@@ -54,6 +55,7 @@ export async function applyRequests(env, rows, { chain = "", sym = "", own = [] 
   const choices = await readChoices(env);
   const known = [...own, ...rows.filter((r) => rowDir(r) === "out" && r.counterparty && !r.unknownToken).map((r) => r.counterparty)].filter(Boolean);
   const out = rows.map((r) => {
+    if (r.source && r.source !== "onchain") return r;   // only on-chain transfers are sorted; Robinhood/order rows are left as they are
     const key = reqKey(r, chain, sym);
     const auto = classifyRow(r, { known, sym });
     const pick = choices[key];
