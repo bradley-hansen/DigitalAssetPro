@@ -83,7 +83,7 @@ export const EXT_TTL_MS = 45000;
 export async function loadExt(symbol, nowMs = Date.now()) {
   const hit = memExt.get(symbol);
   if (hit && nowMs - hit.at < EXT_TTL_MS) return hit.value;
-  const enc = encodeURIComponent(symbol);
+  const enc = encodeURIComponent(symbol.replace(".", "-"));   // Yahoo writes BRK.B as BRK-B
   const chart = await yget(`${YH}/${enc}?range=2d&interval=1m&includePrePost=true`);
   if (!chart || !Array.isArray(chart.timestamp)) { const e = new Error("no_stock"); e.unsupported = true; throw e; }
   const nowSec = Math.floor(nowMs / 1000);
