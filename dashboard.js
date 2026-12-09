@@ -1297,11 +1297,12 @@ async function loadWallet() {
     if (acctMode === "wallet") renderWalletBalance(walletView);
     if (wd.open) renderWalletDetail();
     if (cm.open && cm.wallet) cmRenderPosition();
+    prefetchWalletCost();
     // A new deposit shows up in the balance first; refetch history for any coin whose qty changed.
     if (walletView) {
       for (const a of walletAssets(walletView)) {
         if (prevQty[a.symbol] === a.qty) continue;
-        txCache.delete(a.symbol);
+        txCache.delete(a.symbol); costPayloads.delete(a.btcMerge ? "BTC" : a.symbol);
         if (wd.open && wd.sym === a.symbol) loadTxHistory("wd", a.symbol);
         if (cm.open && cm.wallet && cm.sym === a.symbol) loadTxHistory("cm", a.symbol);
       }
@@ -1932,8 +1933,10 @@ function renderWalletBalance(v) {
     left.append(sym, qty, badges);
     const right = document.createElement("span");
     const val = document.createElement("span"); val.textContent = valN != null ? moneySmall(valN) : "—"; // holding value only (qty × price); never the per-coin price
-    const g = a.native ? { text: " —", cls: "na" } : formatHoldingGain({ value: valN, costBasis: a.costBasis, qty: qtyN });
+    const rcv = walletReceiveCost(a);   // receive-time cost basis for the network picked above (All networks = the whole coin)
+    const g = rcv.cost != null && rcv.cost > 0 ? formatHoldingGain({ value: valN, costBasis: rcv.cost, qty: qtyN }) : a.native ? { text: " —", cls: "na" } : formatHoldingGain({ value: valN, costBasis: a.costBasis, qty: qtyN });
     const c2 = document.createElement("small"); c2.className = g.cls; c2.textContent = g.text;
+    if (g.cls === "na" && rcv.why) c2.title = "No cost basis: " + rcv.why;
     right.append(val, c2);
     li.append(left, right);
     list.appendChild(li);
@@ -2002,6 +2005,7 @@ function renderWalletDetail() {
   $("wd-total").textContent = a.value == null ? "—" : money(a.value);
   const g = a.native ? { text: "", cls: "na" } : formatHoldingGain({ value: a.value, costBasis: a.costBasis, qty: a.qty });
   const ge = $("wd-gain"); ge.className = g.cls; ge.textContent = a.noWallet ? TON_NO_WALLET : a.native ? "" : g.text.trim();   // the coin amount lives only in "Your position"
+  if (!a.noWallet && a.symbol !== "XRP") paintWdGain(a);   // receive-time cost basis for the network view, when there is one
   const posBox = $("wd-pos"); if (posBox) posBox.hidden = !!a.noWallet;   // TON / $MISSION with no wallet: no position to show ("No TON wallet yet" is in the header and network row)
   if (a.noWallet) $("wd-pos-list").replaceChildren(); else renderPositionRows($("wd-pos-list"), walletPositionArgs(a));
   // Network chips + per-network rows
@@ -3764,7 +3768,9 @@ async function loadTxHistory(prefix, symbol, tries = 0, keepSeq = 0) {
     if (!r.ok) throw new Error(d.error || String(r.status));
     const merged = { ...d, txs: mergeTxLists(cached && cached.txs, d.txs), error: false };
     txCache.set(symbol, merged);
+    noteCostPayload(symbol, d);
     renderTxList(prefix, merged);
+    if (d.costBasis) refreshWalletCostViews();
     if (d.syncing && tries < 8) setTimeout(() => { if (seq === txSeq) loadTxHistory(prefix, symbol, tries + 1, seq); }, 1500);   // the chain history is read in slices: keep going until it's complete
   } catch {
     if (seq !== txSeq) return;
@@ -6316,6 +6322,91 @@ function renderPositionRows(list, p) {
   })();
 }
 
+
+/* ------------------------------ Receive-time cost basis (every wallet coin) ------------------------------ */
+// Bradley, 2026-12-09: "Every asset if the wallet received crypto the cost basis starts when it received the crypto." and
+// "if you send crypto out of the wallet to a new address that wipes out that cost basis."
+// The Worker (/activity -> costBasis) prices each receive at the USD price of the 1-minute candle containing it and keeps an average cost per network:
+// a send out removes its share of the cost (sending everything wipes it; a later receive starts a new cost). Requests dust is never counted.
+const costPayloads = new Map();   // SYM -> { cb, at, syncing }
+const COST_CHAIN_LABEL = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana", bitcoin: "Bitcoin", doge: "Dogecoin", xrpl: "XRP Ledger" };
+function noteCostPayload(sym, d) {
+  if (!d) return;
+  const prev = costPayloads.get(sym);
+  costPayloads.set(sym, { cb: d.costBasis && d.costBasis.keys ? d.costBasis : null, at: Date.now(), syncing: !!d.syncing, n: d.syncing ? ((prev && prev.n) || 0) + 1 : 0 });
+}
+/** Cost of what is left in `entries` (one network) for `bal` coins on it: average cost x balance. {cost} or {why}. */
+function costForChain(entries, bal, native, label) {
+  const list = (entries || []).filter(Boolean);
+  if (!list.length) return { why: `no receive on record on ${label}` };
+  if (list.some((e) => e.unpriced > 0 || (e.usd == null && e.remainingQty == null))) return { why: "the price at the receive time didn't load" };
+  const rem = list.reduce((x, e) => x + (e.remainingQty != null ? Number(e.remainingQty) : 0), 0);
+  const cost = list.reduce((x, e) => x + (e.remainingCostUsd != null ? Number(e.remainingCostUsd) : Number(e.usd) || 0), 0);
+  if (!(bal > 0)) return { cost: 0 };
+  if (!(rem > 0)) return { why: `everything received on ${label} was sent out; a new cost basis starts with the next receive` };
+  const hi = rem * 1.02 + 1e-9, lo = rem * 0.98 - 1e-9;
+  if (bal > hi || (!native && bal < lo)) return { why: `the history on ${label} doesn't add up to the balance` };
+  return { cost: cost * (bal / rem) };   // average cost; a native balance below the receipts is gas paid, which takes its share of the cost
+}
+/** Receive-time cost for the coin as shown in the selected network view. { cost, why, pending } (cost null = dash). */
+function walletReceiveCost(a) {
+  if (!a || a.noWallet || isTonAsset(a) || a.symbol === "XRP") return { cost: null, why: null };
+  const pl = costPayloads.get(a.btcMerge ? "BTC" : a.symbol);
+  if (!pl) { setTimeout(() => prefetchWalletCost(), 0); return { cost: null, why: "receive history is loading", pending: true }; }
+  if (!pl.cb) return { cost: null, why: "the receive history didn't load" };
+  const view = walletChain;
+  let total = 0, any = false, why = null;
+  for (const c of supportedChainsFor(a)) {
+    if (view !== "all" && view !== "evm" && c !== normChain(view)) continue;
+    if (view === "evm" && (c === "solana" || c === "bitcoin")) continue;
+    const q = a.btcMerge ? (c === "bitcoin" ? a.btcMerge.btc.qty : c === "base" ? a.btcMerge.cb.qty : null) : assetQtyOnChain(a, c);
+    const bal = q == null ? 0 : Number(q);
+    if (!(bal > 0)) continue;
+    const ents = Object.values(pl.cb.keys || {}).filter((e) => normChain(e.chain) === c);
+    const r = costForChain(ents, bal, !!a.native || a.btcMerge && c === "bitcoin", COST_CHAIN_LABEL[c] || c);
+    if (r.cost == null) { why = why || r.why; continue; }
+    total += r.cost; any = true;
+    if (r.why) why = why || r.why;
+  }
+  if (why) return { cost: null, why };
+  return any ? { cost: total } : { cost: null, why: "no receive on record" };
+}
+let costPrefetchBusy = false, costPrefetchAgain = false;
+async function prefetchWalletCost(force) {
+  if (!walletView || !walletView.address || acctMode !== "wallet") return;
+  if (costPrefetchBusy) { costPrefetchAgain = true; return; }
+  costPrefetchBusy = true; costPrefetchAgain = false;
+  try {
+    const syms = [...new Set(walletAssets(walletView).filter((a) => a.symbol !== "XRP" && !a.noWallet && !isTonAsset(a) && Number(a.qty) > 0).map((a) => (a.btcMerge ? "BTC" : a.symbol)))];
+    const todo = syms.filter((x) => { const p = costPayloads.get(x); return force || !p || Date.now() - p.at > 180000 || (p.syncing && p.n < 8 && Date.now() - p.at > 4000); });
+    let i = 0;
+    const worker = async () => {
+      while (i < todo.length) {
+        const sym = todo[i++];
+        try {
+          const r = await fetch(API + "/activity?symbol=" + encodeURIComponent(sym) + "&t=" + Date.now(), { headers: await authHeaders(), cache: "no-store" });
+          const d = await r.json().catch(() => ({}));
+          if (r.ok) noteCostPayload(sym, d); else if (!costPayloads.has(sym)) costPayloads.set(sym, { cb: null, at: Date.now(), syncing: false });
+        } catch { if (!costPayloads.has(sym)) costPayloads.set(sym, { cb: null, at: Date.now(), syncing: false }); }
+        refreshWalletCostViews();
+      }
+    };
+    await Promise.all([worker(), worker()]);
+  } finally { costPrefetchBusy = false; if (costPrefetchAgain) setTimeout(() => prefetchWalletCost(), 0); }
+}
+function refreshWalletCostViews() {
+  if (acctMode !== "wallet" || !walletView) return;
+  if (walletListTab !== "watchlist") { try { renderWalletBalance(walletView); } catch { /* keep going */ } }
+  if (wd.open) { const a = walletAsset(wd.sym); if (a) { renderPositionRows($("wd-pos-list"), walletPositionArgs(a)); paintWdGain(a); } }
+  if (cm.open && cm.wallet) cmRenderPosition();
+}
+function paintWdGain(a) {
+  const ge = $("wd-gain"); if (!ge || a.noWallet || a.symbol === "XRP") return;
+  const p = walletPositionArgs(a);
+  const g = p.cost != null && p.cost > 0 ? formatHoldingGain({ value: p.value, costBasis: p.cost }) : (a.native ? { text: "", cls: "na" } : formatHoldingGain({ value: a.value, costBasis: a.costBasis, qty: a.qty }));
+  ge.className = g.cls; ge.textContent = g.text.trim();
+}
+
 function walletPositionArgs(a) {
   const dp = symDp(a.symbol) || (a.symbol === "BTC" ? 8 : 0);
   // Same amount/value the coin's row shows for the network picked in the Wallet dropdown (All networks = the whole coin).
@@ -6325,10 +6416,11 @@ function walletPositionArgs(a) {
   // The recorded cost basis belongs to the coin's trade network; never apply it to another network's amount.
   const costOk = !single || !a.tradeChain || a.tradeChain === walletChain || walletChain === "evm" || ((a.networks || []).filter((n) => n.supported && Number(n.qty) > 0).length <= 1);
   if (a.symbol === "XRP" && acctMode === "wallet") return xrpCombinedPositionArgs(a, dp);
-  return {
-    sym: a.symbol, asset: "crypto", qty: qty == null ? NaN : Number(qty), qtyText: qty == null ? "—" : coinQty(qty, a.native, dp), value: value == null ? null : Number(value),
-    cost: costOk ? a.costBasis : null, noCostWhy: costOk ? "no purchase history on record" : `cost basis is recorded on ${a.tradeChain === "bsc" ? "BSC" : a.tradeChain === "base" ? "Base" : "Ethereum"} only`,
-  };
+  const rc = walletReceiveCost(a);   // receive-time cost basis (average cost, sends reduce it); a recorded wallet-buy cost is already inside it
+  const base = { sym: a.symbol, asset: "crypto", qty: qty == null ? NaN : Number(qty), qtyText: qty == null ? "—" : coinQty(qty, a.native, dp), value: value == null ? null : Number(value) };
+  if (rc.cost != null) return { ...base, cost: rc.cost, noCostWhy: "" };
+  const legacy = costOk ? a.costBasis : null;   // a cost recorded from a wallet buy, used only when no receive-based cost can be formed
+  return { ...base, cost: legacy, noCostWhy: legacy != null ? "" : (rc.why || (costOk ? "no purchase history on record" : `cost basis is recorded on ${a.tradeChain === "bsc" ? "BSC" : a.tradeChain === "base" ? "Base" : "Ethereum"} only`)) };
 }
 // XRP "Your position" (XRP chart window + XRP detail sheet, Wallet view): XRP Hot Wallet + XRP Vault (Bradley, 2026-12-09).
 // XRP on Coinbase (view-only) is not included. Cost basis = receive-time cost of both (Worker: Coinbase 1-minute candle at each receive).
@@ -6346,9 +6438,22 @@ function xrpCombinedPositionArgs(a, dp) {
     qty = hq; value = a.value == null ? null : Number(a.value);
   }
   let cost = null;
-  const hc = h.costBasis && num(h.costBasis.usd), vc = v && v.costBasis && num(v.costBasis.usd);
+  // Each side: average cost of what is left x its balance (a send out already took its share; sending everything left nothing).
+  const part = (cb, bal) => {
+    if (!(bal > 0)) return 0;
+    if (!cb) return null;
+    if (cb.remainingQty == null) return num(cb.usd);   // older cached shape: receive cost only
+    if (cb.unpriced > 0) return null;
+    const rem = Number(cb.remainingQty), c = Number(cb.remainingCostUsd);
+    if (!(rem > 0)) { sentOut = true; return null; }
+    if (bal > rem * 1.02 + 1e-6 || bal < rem * 0.98 - 1e-6) return null;
+    return c * (bal / rem);
+  };
+  let sentOut = false;
+  const hc = hq != null ? part(h.costBasis, hq) : null, vc = vq != null ? part(v && v.costBasis, vq) : null;
   if (hq != null && vq != null && hc != null && vc != null) cost = Math.round((hc + vc) * 100) / 100;
   else if (hq != null && vq == null) why = "XRP Vault balance didn't load";
+  else if (sentOut) why = "everything received was sent out; a new cost basis starts with the next receive";
   else why = "receive-time price didn't load";
   return { sym: "XRP", asset: "crypto", qty: qty == null ? NaN : qty, qtyText: qty == null ? "—" : coinQty(qty, true, dp || 6), value, cost, noCostWhy: why };
 }

@@ -10,6 +10,7 @@
 //      Solana: getSignaturesForAddress on the owner and its token accounts (ATAs + getTokenAccountsByOwner), then getTransaction; last-good in KV.
 // Nothing here places, previews, or cancels an order, and nothing calls get_accounts.
 
+import { computeCostBasis, loadPriceStore, savePriceStore } from "./costbasis.js";
 import { applyRequests, readRequestSenders, setChoice } from "./requests.js";
 import { fetchBinplorerBsc, fetchBitcoinRows, advanceScan, fetchNodeRealRows } from "./chainhist.js";
 import { btcSelfAddresses } from "./btc.js";
@@ -216,6 +217,17 @@ function walletTxHash(o) {
   const swap = (o.txs || []).find((x) => x && x.kind === "swap" && x.hash);
   const any = (o.txs || []).find((x) => x && x.hash);
   return (swap || any || {}).hash || null;
+}
+
+/** Recorded wallet-buy costs by tx hash: what a filled DAP wallet buy paid (usdEstimate), used instead of a candle price for that receive. */
+export function recordedBuyCosts(orders) {
+  const out = {};
+  for (const o of Array.isArray(orders) ? orders : []) {
+    if (!o || o.side !== "buy" || /fail|cancel|reject|expire|pending|submit/i.test(String(o.status || ""))) continue;
+    const h = walletTxHash(o), usd = Number(o.usdEstimate);
+    if (h && Number.isFinite(usd) && usd > 0) out[String(h).toLowerCase()] = usd;
+  }
+  return out;
 }
 
 export function walletOrderType(o) {
@@ -737,6 +749,9 @@ export async function buildActivity(env, symbol) {
   return { symbol: sym, asOf: new Date().toISOString(), txs, stale, errors, address: addr || null, syncing };
 }
 
+// Self-custody wallet coins that get a receive-time cost basis (TON and $MISSION are skipped on purpose; XRP has its own in xrp.js).
+const COST_SYMBOLS = new Set(["BNB", "ETH", "SOL", "BTC", "CBBTC", "DOGE", "SHIB", "PEPE", "BABYDOGE", "USDAILY"]);
+
 export function createActivity({ json }) {
   async function handle(request, url, env, cors) {
     const ns = { ...cors, "Cache-Control": "private, no-store, no-cache" };
@@ -753,7 +768,16 @@ export function createActivity({ json }) {
     if (!/^[A-Z0-9.-]{1,16}$/.test(symbol)) return json({ error: "invalid_symbol" }, 400, cors);
     const body = await buildActivity(env, symbol);
     const tagged = await applyRequests(env, body.txs, { sym: symbol, own: [body.address].filter(Boolean) });
-    return json({ ...body, txs: tagged.rows, requestSenders: tagged.requestSenders }, 200, ns);
+    let costBasis;
+    if (COST_SYMBOLS.has(symbol) || symbol === "BTC") {
+      try {
+        const store = await loadPriceStore(env, symbol);
+        const recorded = recordedBuyCosts(await loadJsonList(env, WALLET_LIST_KEY));
+        costBasis = await computeCostBasis(tagged.rows, { recorded, store });
+        await savePriceStore(env, symbol, store);
+      } catch (e) { costBasis = { error: String((e && e.message) || e).slice(0, 80), keys: {} }; }
+    }
+    return json({ ...body, txs: tagged.rows, requestSenders: tagged.requestSenders, ...(costBasis ? { costBasis } : {}) }, 200, ns);
   }
   return { handle };
 }
