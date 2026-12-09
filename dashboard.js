@@ -3806,6 +3806,19 @@ function xrpVersionRows() {
     { chain: "xrp-coinbase", version: "coinbase", label: XRP_LABEL.coinbase, qty: cb.qty, value: cb.qty != null ? (cb.value != null ? cb.value : null) : null, supported: true, note: cb.note },
   ];
 }
+// XRP chart window (Wallet view only): a single "XRP Vault" row reading "Not set up yet", directly above "Transaction History"
+// (Bradley, 2026-12-09 final spec). No Hot Wallet or Coinbase rows here; no numbers.
+function renderXrpVersions(sym, walletViewOn) {
+  const box = $("cm-xrp-versions"), ul = $("cm-xrp-versions-list");
+  if (!box || !ul) return;
+  const show = !!walletViewOn && String(sym || "").toUpperCase() === "XRP";
+  box.hidden = !show;
+  ul.replaceChildren();
+  if (!show) return;
+  const li = document.createElement("li"); li.dataset.version = "vault"; li.classList.add("xrp-version");
+  const l = el("span"); l.append(el("span", "net", XRP_LABEL.vault), el("div", "na", "Not set up yet"));
+  li.append(l, el("span", "r")); ul.append(li);
+}
 async function loadXrpHot() {
   const seq = ++xrpHotSeq;
   try {
@@ -3822,6 +3835,7 @@ async function loadXrpHot() {
   if (acctMode === "wallet") {
     if (walletView) renderWalletBalance(walletView); else paintDisplayedBalance();
     if (wd.open && wd.sym === "XRP") renderWalletDetail();
+    if (cm.open && cm.wallet && cm.sym === "XRP") renderXrpVersions(cm.sym, true);
   }
 }
 let tonView = null, tonSeq = 0;   // TON + $MISSION: view-only (public address, balances, prices from the Worker); no TON wallet yet; no key, sends off
@@ -3834,7 +3848,7 @@ function btcFmt(n) {
 }
 function syncCoinCards() {
   const on = acctMode === "wallet";
-  for (const id of ["btc-card", "xrp-card", "cash-card"]) { const c = $(id); if (c) c.hidden = !on; }
+  for (const id of ["btc-card", "xrp-card", "xrp-vault-card", "cash-card"]) { const c = $(id); if (c) c.hidden = !on; }
 }
 
 function coinEntries(v) {
@@ -4133,6 +4147,7 @@ async function loadXrp() {
   if (acctMode === "wallet") {
     if (walletView) renderWalletBalance(walletView);
     else paintDisplayedBalance();
+    if (cm.open && cm.wallet && cm.sym === "XRP") renderXrpVersions("XRP", true);
   }
 }
 function saPreferredMethod(st) {
@@ -6222,6 +6237,7 @@ function walletPositionArgs(a) {
 function cmRenderPosition() {
   const box = $("cm-pos");
   const list = $("cm-pos-list");
+  renderXrpVersions(cm.sym, cm.wallet);
   if (cm.wallet) {
     const a = walletAsset(cm.sym);
     if (!a || a.qty == null) { box.hidden = true; return; }

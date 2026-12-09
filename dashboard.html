@@ -217,6 +217,18 @@
           </div>
         </section>
 
+        <section class="card coin-card" id="xrp-vault-card" aria-label="XRP Vault" hidden>
+          <div class="chart-head">
+            <h3>XRP Vault</h3>
+          </div>
+          <div class="coin-amt" id="xrp-vault-amt"><b>Not set up yet</b></div>
+          <div class="coin-btns" role="group" aria-label="XRP Vault actions">
+            <button type="button" id="xrp-vault-recv" class="cb-btn" disabled aria-describedby="xrp-vault-note">Receive</button>
+            <button type="button" id="xrp-vault-send" class="cb-btn" disabled aria-describedby="xrp-vault-note">Send</button>
+          </div>
+          <p class="muted small coin-note" id="xrp-vault-note">Make it with node new-xrp-wallet.js --vault</p>
+        </section>
+
         <section class="card" id="chart-card" aria-label="Balance growth">
           <div class="chart-head">
             <h3>Balance Growth</h3>
@@ -394,6 +406,9 @@
         <button type="button" class="recv" id="cm-recv">Receive</button>
       </div>
       <p class="muted small cm-act-note" id="cm-act-note" hidden></p>
+      <div class="cm-pos xrp-versions" id="cm-xrp-versions" hidden>
+        <ul class="holdings wd-nets" id="cm-xrp-versions-list"></ul>
+      </div>
       <div class="cm-pos cm-tx" id="cm-tx">
         <h4>Transaction History</h4>
         <p class="muted small cm-tx-empty" id="cm-tx-empty">Loading transactions…</p>
@@ -725,6 +740,6 @@
   </div>
   <div class="toast" id="toast" role="status" hidden></div>
   <script src="qrcode-generator.js?v=55"></script>
-  <script type="module" src="dashboard.js?v=91"></script>
+  <script type="module" src="dashboard.js?v=92"></script>
 </body>
 </html>
