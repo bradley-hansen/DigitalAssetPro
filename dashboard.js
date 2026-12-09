@@ -1294,6 +1294,7 @@ async function loadWallet() {
     { const bb = $("btc-buy"); if (bb && !bb.hidden) { const rt = thorBuyRoute(); bb.disabled = !rt.ok; bb.title = rt.ok ? "" : rt.reason; } }
     if (acctMode === "wallet") renderWalletBalance(walletView);
     if (wd.open) renderWalletDetail();
+    if (cm.open && cm.wallet) cmRenderPosition();
     // A new deposit shows up in the balance first; refetch history for any coin whose qty changed.
     if (walletView) {
       for (const a of walletAssets(walletView)) {
@@ -1900,7 +1901,8 @@ function renderWalletDetail() {
   else $("wd-sub").textContent = `${a.symbol} · Hot wallet ${shortAddr(v.address)}`;
   $("wd-total").textContent = a.value == null ? "—" : money(a.value);
   const g = a.native ? { text: "", cls: "na" } : formatHoldingGain({ value: a.value, costBasis: a.costBasis, qty: a.qty });
-  const ge = $("wd-gain"); ge.className = g.cls; ge.textContent = a.native ? `${coinQty(a.qty, true, symDp(a.symbol))} ${a.symbol}` : `${coinQty(a.qty, false, symDp(a.symbol))} ${a.symbol === "CBBTC" ? "cbBTC" : "coins"} ·${g.text}`;
+  const ge = $("wd-gain"); ge.className = g.cls; ge.textContent = a.native ? "" : g.text.trim();   // the coin amount lives only in "Your position"
+  renderPositionRows($("wd-pos-list"), walletPositionArgs(a));
   // Network chips + per-network rows
   const NATIVE_NET_LABEL = { eth: "Ethereum", base: "Base" };
   const nets = a.btcMerge ? [
@@ -1920,6 +1922,7 @@ function renderWalletDetail() {
     chips.append(b);
   }
   const ul = $("wd-nets"); ul.replaceChildren();
+  const posArgs = walletPositionArgs(a), posQty = posArgs.qtyText;
   for (const n of nets) {
     const li = document.createElement("li"); li.dataset.net = n.chain; li.classList.toggle("on", n.chain === wd.chain);
     if (n.version) { li.dataset.version = n.version; li.classList.add("xrp-version"); }
@@ -1934,7 +1937,9 @@ function renderWalletDetail() {
       else r.append(el("span", null, `${coinQty(n.qty, true, 6)} XRP`), el("small", null, n.value == null ? "—" : money(n.value)));
       li.append(l, r); ul.append(li); continue;
     }
-    r.append(el("span", null, `${coinQty(n.qty, a.native, symDp(a.symbol))} ${a.native || a.symbol === "CBBTC" ? symLabel(a.symbol) : "coins"}`), el("small", null, n.value == null ? "—" : money(n.value)));
+    const netQty = coinQty(n.qty, a.native, symDp(a.symbol));
+    if (netQty !== posQty) r.append(el("span", null, `${netQty} ${a.native || a.symbol === "CBBTC" ? symLabel(a.symbol) : "coins"}`));   // an amount equal to "Your position" is shown only there
+    r.append(el("small", null, n.value == null ? "—" : money(n.value)));
     li.append(l, r); ul.append(li);
   }
   // Contract addresses (native coins have none)
@@ -5933,19 +5938,102 @@ function cmRenderHead() {
   chEl.append(el("small", null, CM_RANGES[cm.range]));
 }
 
-function cmRenderPosition() {
-  const h = lastHoldings.get(cm.sym);
-  const box = $("cm-pos");
-  if (!h) { box.hidden = true; return; }
-  const list = $("cm-pos-list"); list.replaceChildren();
-  const crypto = String(h.assetClass || "").toLowerCase() === "crypto" || cm.asset === "crypto";
-  const cost = holdingCostBasis(h);
-  const g = formatHoldingGain(h);
-  const row = (k, v, cls) => { const d = el("div"); d.append(el("dt", null, k), el("dd", cls || null, v)); list.append(d); };
-  row(crypto ? "Coins" : "Shares", qtyLabel(h.qty));
-  row("Value", money(Number(h.value) || 0));
-  row("Cost basis", cost != null && Number.isFinite(cost) ? money(cost) : "—", cost == null ? "na" : null);
+/** "$24k" / "$1.2M"; under $1,000 the exact dollars and cents. */
+function compactUsd(n) {
+  const x = Number(n);
+  if (n == null || !Number.isFinite(x)) return "—";
+  const abs = Math.abs(x);
+  if (abs < 1000) return (x < 0 ? "-" : "") + moneySmall(abs);
+  const units = [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "k"]];
+  for (const [div, suf] of units) {
+    if (abs >= div) {
+      const v = abs / div;
+      const t = v.toFixed(v >= 10 ? 0 : 1).replace(/\.0$/, "");
+      if (Number(t) >= 1000 && suf !== "T") continue;   // 999.6k rolls up to $1M
+      return (x < 0 ? "-$" : "$") + t + suf;
+    }
+  }
+  return money(x);
+}
+function fmtReturn(abs, pct) {
+  const up = abs >= 0, sign = up ? "+" : "−";
+  const a = Math.abs(abs);
+  return { text: `${sign}${a > 0 && a < 0.005 ? "$0.01" : money(a)} (${sign}${formatPct(pct)}%)`, cls: up ? "up" : "down" };
+}
+function chartProductFor(sym) {
+  const rec = recFor(sym);
+  return (rec && rec.coinbaseProduct) || (sym === "CBBTC" ? "BTC" : sym);
+}
+let posSeq = 0;
+/** One "Your position" block (Robinhood MCP and both Wallet pages):
+ *  Balance -> compact $ -> coin amount (the only place the amount appears), then Today's return,
+ *  Unrealized return, Cost basis, Gain / loss. p = { sym, asset, qty, qtyText, value, cost, noCostWhy } */
+function renderPositionRows(list, p) {
+  const my = ++posSeq; list.dataset.pos = String(my);
+  list.replaceChildren();
+  const row = (k, v, cls, why) => {
+    const d = el("div");
+    const dd = el("dd", cls || null, v);
+    if (why) dd.append(" ", el("small", "na", why));
+    d.append(el("dt", null, k), dd); list.append(d); return dd;
+  };
+  const bal = el("div", "pos-bal");
+  const bdd = el("dd", null, compactUsd(p.value));
+  bdd.append(" ", el("span", "pos-amt", `${p.qtyText} ${symLabel(p.sym)}`));
+  bal.append(el("dt", null, "Balance"), bdd); list.append(bal);
+  const today = row("Today's return", "…", "na");
+  const cost = Number(p.cost);
+  const hasCost = p.cost != null && Number.isFinite(cost) && cost > 0;
+  const g = formatHoldingGain({ value: p.value, costBasis: hasCost ? cost : null, qty: p.qty });
+  const why = hasCost ? "" : p.noCostWhy;
+  row("Unrealized return", g.text.trim(), g.cls);
+  row("Cost basis", hasCost ? money(cost) : "—", hasCost ? null : "na", why);
   row("Gain / loss", g.text.trim(), g.cls);
+  // Today's return = quantity x the real 1-day price move (1D chart series); never a made-up number.
+  const qty = Number(p.qty);
+  (async () => {
+    let out = null;
+    try {
+      const d = await cmLoadSeries(p.sym, p.asset, "1d", p.asset === "crypto" ? chartProductFor(p.sym) : p.sym);
+      const pts = d.points, first = Number(pts[0][1]), last = Number(pts[pts.length - 1][1]);
+      if (first > 0 && Number.isFinite(last) && Number.isFinite(qty)) out = fmtReturn((last - first) * qty, ((last - first) / first) * 100);
+    } catch { /* keep the dash */ }
+    if (list.dataset.pos !== String(my)) return;
+    today.className = out ? out.cls : "na";
+    today.textContent = out ? out.text : "—";
+    if (!out) today.append(" ", el("small", "na", "no 1-day price data"));
+  })();
+}
+
+function walletPositionArgs(a) {
+  const dp = symDp(a.symbol) || (a.symbol === "BTC" ? 8 : 0);
+  // Same amount/value the coin's row shows for the network picked in the Wallet dropdown (All networks = the whole coin).
+  const single = walletChain !== "all" && !!a.symbol && (a.networks || a.native || a.btcMerge);
+  const qty = single ? assetQtyOnChain(a, walletChain) : a.qty;
+  const value = single ? assetValueOnChain(a, walletChain, qty) : (a.value == null ? null : Number(a.value));
+  // The recorded cost basis belongs to the coin's trade network; never apply it to another network's amount.
+  const costOk = !single || !a.tradeChain || a.tradeChain === walletChain || walletChain === "evm" || ((a.networks || []).filter((n) => n.supported && Number(n.qty) > 0).length <= 1);
+  return {
+    sym: a.symbol, asset: "crypto", qty: qty == null ? NaN : Number(qty), qtyText: qty == null ? "—" : coinQty(qty, a.native, dp), value: value == null ? null : Number(value),
+    cost: costOk ? a.costBasis : null, noCostWhy: costOk ? "no purchase history on record" : `cost basis is recorded on ${a.tradeChain === "bsc" ? "BSC" : a.tradeChain === "base" ? "Base" : "Ethereum"} only`,
+  };
+}
+function cmRenderPosition() {
+  const box = $("cm-pos");
+  const list = $("cm-pos-list");
+  if (cm.wallet) {
+    const a = walletAsset(cm.sym);
+    if (!a || a.qty == null) { box.hidden = true; return; }
+    renderPositionRows(list, walletPositionArgs(a));
+    box.hidden = false;
+    return;
+  }
+  const h = lastHoldings.get(cm.sym);
+  if (!h) { box.hidden = true; return; }
+  renderPositionRows(list, {
+    sym: cm.sym, asset: cm.asset, qty: Number(h.qty), qtyText: qtyLabel(h.qty), value: Number(h.value) || 0,
+    cost: holdingCostBasis(h), noCostWhy: "Robinhood sent no cost basis",
+  });
   box.hidden = false;
 }
 
@@ -6167,7 +6255,6 @@ function openChart(sym, asset, opts = {}) {
   cmRenderPosition();
   cmRenderContracts();
   if (asset === "stock") { fillExt($("cm-ext"), sym, false); if (!extInfo(sym)) loadExt(); } else $("cm-ext").hidden = true;
-  if (cm.wallet) $("cm-pos").hidden = true;
   cmRenderActions();
   $("cm").hidden = false;
   document.body.classList.add("cm-lock");

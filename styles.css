@@ -549,6 +549,7 @@ body.cm-lock{overflow:hidden}
 .cm-pos dl div{min-width:0}
 .cm-pos dt{color:var(--muted);font-size:.72rem}
 .cm-pos dd{margin:0;font-weight:600;font-size:.9rem}
+.cm-pos dl .pos-bal{grid-column:1/-1}.cm-pos .pos-amt{color:var(--muted);font-weight:400;font-size:.8rem}.cm-pos dd small{font-weight:400;font-size:.72rem}
 .cm-pos .up{color:var(--green)}.cm-pos .down{color:var(--red)}.cm-pos .na{color:var(--muted);font-weight:400}
 .cm-actions{display:flex;gap:8px;margin-top:14px}
 .cm-actions button{flex:1;width:auto;padding:11px 6px;border-radius:10px;font-weight:700}
