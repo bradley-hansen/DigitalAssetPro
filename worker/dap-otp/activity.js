@@ -557,9 +557,14 @@ async function loadSolActivity(env, solAddr, prices) {
       return { rows: [...rows, ...prev.filter((r) => !have.has(r.id)).map((r) => ({ ...r, stale: true }))], stale: true, error: "sol_partial" };
     }
     const ownerPack = packs[0];
-    const ownerTip = (Array.isArray(ownerPack) && ownerPack[0] && ownerPack[0].signature) || "";
-    try { await env.OTP_KV.put(key, JSON.stringify({ at: new Date().toISOString(), rows, tip: ownerTip }), { expirationTtl: 7 * 86400 }); } catch { /* best effort */ }
-    return { rows, stale: false, error: null };
+    // Finalized transfers never disappear: keep earlier rows a flaky signature read missed (one token account's
+    // getSignaturesForAddress can fail while the others succeed). On such a partial read keep the old tip so the next call retries.
+    const prevRows = cached && Array.isArray(cached.rows) ? cached.rows : [];
+    const haveIds = new Set(rows.map((r) => r.id));
+    const merged = [...rows, ...prevRows.filter((r) => !haveIds.has(r.id)).map((r) => ({ ...r, stale: undefined }))];
+    const ownerTip = sigErr ? ((cached && cached.tip) || "") : ((Array.isArray(ownerPack) && ownerPack[0] && ownerPack[0].signature) || "");
+    try { await env.OTP_KV.put(key, JSON.stringify({ at: sigErr ? ((cached && cached.at) || new Date(0).toISOString()) : new Date().toISOString(), rows: merged, tip: ownerTip }), { expirationTtl: 7 * 86400 }); } catch { /* best effort */ }
+    return { rows: merged, stale: false, error: null };
   } catch (e) {
     if (cached && Array.isArray(cached.rows) && cached.rows.length) {
       return { rows: cached.rows.map((r) => ({ ...r, stale: true })), stale: true, error: String(e && e.message || e).slice(0, 80) };
