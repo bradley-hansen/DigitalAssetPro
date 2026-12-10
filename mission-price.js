@@ -72,3 +72,23 @@ export async function fillMissionEntry(entry, fetchImpl = fetch) {
   const remainingCostUsd = Math.round(cost * 1e6) / 1e6;
   return { ...entry, receipts, unpriced, remainingQty: Math.round(qty * 1e10) / 1e10, remainingCostUsd, avgCost: qty > 0 ? cost / qty : null, usd: unpriced ? null : remainingCostUsd };
 }
+
+/** Bad-print filter for a THIN pool's candles ([t,o,h,l,c], oldest first). Rule: a price is a bad print when it is more than 10x above or below the median
+ *  close of the (up to) 5 candles on each side. A candle whose CLOSE is a bad print is removed. In a kept candle a bad open becomes the previous kept close
+ *  (the first candle: its own close), and a bad high / low is clamped to the candle's own open-close range. Only real prices are ever used. */
+export function cleanThinCandles(c) {
+  if (!Array.isArray(c) || c.length < 4) return c;
+  const med = (a) => { const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+  const bad = (v, ref) => !(v > ref / 10 && v < ref * 10);
+  const out = [];
+  for (let i = 0; i < c.length; i++) {
+    const nb = []; for (let j = Math.max(0, i - 5); j <= Math.min(c.length - 1, i + 5); j++) if (j !== i) nb.push(c[j][4]);
+    const ref = med(nb);
+    const [t, o, h, l, cl] = c[i];
+    if (bad(cl, ref)) continue;
+    const op = bad(o, ref) ? (out.length ? out[out.length - 1][4] : cl) : o;
+    const hi = Math.max(op, cl), lo = Math.min(op, cl);
+    out.push([t, op, bad(h, ref) ? hi : Math.max(h, hi), bad(l, ref) ? lo : Math.min(l, lo), cl]);
+  }
+  return out;
+}

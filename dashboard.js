@@ -7,7 +7,7 @@ import { watchUser, signOutUser } from "./auth.js?v=55";
 import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi, passkeySupported, passkeySecondFactor } from "./twofa.js?v=55";
 import { initCoinbase } from "./coinbase-pay.js?v=55";
 import { loadAvatar } from "./account.js?v=55";
-import { missionLastTrade, fillMissionEntry } from "./mission-price.js?v=1";
+import { missionLastTrade, fillMissionEntry, cleanThinCandles } from "./mission-price.js?v=1";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -6251,7 +6251,7 @@ const CM_DEX = {
   SHIB: { network: "eth", address: "0x95ad61b0a150d79219dcf64e1e6cc01f0b64c4ce" },
   PEPE: { network: "eth", address: "0x6982508145454ce325ddbe47a25d4ec3d2311933" },
   USDAILY: { network: "solana", address: "CvbjdTr2JncrzyQG9i6wcFmwWRQZmjkZX6Tap6Mpmoon", pool: "en1WUCiM7UMmvuqEKdBybUGyNHAt4u8DkSuJ3RYK3zC" },
-  MISSION: { network: "ton", address: "EQDDhgqmuh16lpAaTvAqzQ-zo7_HqjrUNJxmIhFeXwVUSUAe", pool: "EQBiHr4_yylDbQKB4LwhJ4Y5VL8hosIMZcBF_FqAFDYq03_6" },   // tiny MISSION/TON pool: the only live venue
+  MISSION: { network: "ton", address: "EQDDhgqmuh16lpAaTvAqzQ-zo7_HqjrUNJxmIhFeXwVUSUAe", pool: "EQBiHr4_yylDbQKB4LwhJ4Y5VL8hosIMZcBF_FqAFDYq03_6", thin: true },   // tiny MISSION/TON pool: the only live venue
 };
 const CM_GT_PLAN = { "1d": { tf: "minute", agg: 15, span: 86400 }, "7d": { tf: "hour", agg: 1, span: 7 * 86400 }, "1m": { tf: "hour", agg: 4, span: 30 * 86400 }, "1y": { tf: "day", agg: 1, span: 365 * 86400 }, all: { tf: "day", agg: 1, span: null } };
 
@@ -6332,6 +6332,7 @@ async function cmGtDirect(sym, range) {
     if (i + 1 < maxPages) await new Promise((ok) => setTimeout(ok, 120));
   }
   let candles = cmCleanCandles(all.sort((a, b) => a[0] - b[0]));
+  if (tok.thin) candles = cleanThinCandles(candles);   // bad prints in a pool with cents of liquidity (rule in mission-price.js)
   if (plan.span) {
     const cut = nowSec - plan.span - 3600;
     const inRange = candles.filter((c) => c[0] >= cut);
@@ -6859,7 +6860,7 @@ function openChart(sym, asset, opts = {}) {
   Object.assign(cm, { open: true, sym, asset, name: opts.name || (rec && rec.name) || (COINS.find((c) => c.sym === sym) || {}).name || "", product: (rec && rec.coinbaseProduct) || (sym === "CBBTC" ? "BTC" : sym), range: cm.range || "7d" });
   if (!CM_RANGES[cm.range]) cm.range = "7d";
   $("cm-ico").textContent = sym === "CBBTC" ? "CB" : sym.slice(0, 2);   // cbBTC, not "CB" from CBBTC
-  $("cm-title").textContent = cm.name ? `${cm.name} (${symLabel(sym)})` : symLabel(sym);
+  $("cm-title").textContent = cm.name ? (/\(\$?[A-Za-z0-9]+\)$/.test(cm.name) ? cm.name : `${cm.name} (${symLabel(sym)})`) : symLabel(sym);
   $("cm-sub").textContent = asset === "crypto" ? "Crypto · USD" : "Stock · USD";
   $("cm-buy").dataset.sym = sym; $("cm-buy").dataset.asset = asset;
   $("cm-sell").dataset.sym = sym; $("cm-sell").dataset.asset = asset;

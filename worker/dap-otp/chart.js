@@ -35,7 +35,7 @@ const DEX_TOKENS = {
   PEPE: { network: "eth", address: "0x6982508145454ce325ddbe47a25d4ec3d2311933" },
   USDAILY: { network: "solana", address: "CvbjdTr2JncrzyQG9i6wcFmwWRQZmjkZX6Tap6Mpmoon", pool: "en1WUCiM7UMmvuqEKdBybUGyNHAt4u8DkSuJ3RYK3zC" },
   // $MISSION on TON: its only live venue is the (tiny) MISSION/TON pool; exchanges don't list it and CoinGecko's quote is months old.
-  MISSION: { network: "ton", address: "EQDDhgqmuh16lpAaTvAqzQ-zo7_HqjrUNJxmIhFeXwVUSUAe", pool: "EQBiHr4_yylDbQKB4LwhJ4Y5VL8hosIMZcBF_FqAFDYq03_6" },
+  MISSION: { network: "ton", address: "EQDDhgqmuh16lpAaTvAqzQ-zo7_HqjrUNJxmIhFeXwVUSUAe", pool: "EQBiHr4_yylDbQKB4LwhJ4Y5VL8hosIMZcBF_FqAFDYq03_6", thin: true },
 };
 const YH_PLAN = { "1d": ["1d", "5m"], "7d": ["5d", "30m"], "1m": ["1mo", "1h"], "1y": ["1y", "1d"], all: ["max", "1wk"] };
 const TTL_SEC = { "1d": 60, "7d": 300, "1m": 900, "1y": 3600, all: 3600 };
@@ -91,6 +91,26 @@ function cleanPoints(pts) {
 }
 
 // Real OHLC only: [t, open, high, low, close]. High/low are sanitized to include the body, never invented.
+/** Bad-print filter for a THIN pool's candles ([t,o,h,l,c], oldest first). Rule: a price is a bad print when it is more than 10x above or below the median
+ *  close of the (up to) 5 candles on each side. A candle whose CLOSE is a bad print is removed. In a kept candle a bad open becomes the previous kept close
+ *  (the first candle: its own close), and a bad high / low is clamped to the candle's own open-close range. Only real prices are ever used. */
+function cleanThinCandles(c) {
+  if (!Array.isArray(c) || c.length < 4) return c;
+  const med = (a) => { const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+  const bad = (v, ref) => !(v > ref / 10 && v < ref * 10);
+  const out = [];
+  for (let i = 0; i < c.length; i++) {
+    const nb = []; for (let j = Math.max(0, i - 5); j <= Math.min(c.length - 1, i + 5); j++) if (j !== i) nb.push(c[j][4]);
+    const ref = med(nb);
+    const [t, o, h, l, cl] = c[i];
+    if (bad(cl, ref)) continue;
+    const op = bad(o, ref) ? (out.length ? out[out.length - 1][4] : cl) : o;
+    const hi = Math.max(op, cl), lo = Math.min(op, cl);
+    out.push([t, op, bad(h, ref) ? hi : Math.max(h, hi), bad(l, ref) ? lo : Math.min(l, lo), cl]);
+  }
+  return out;
+}
+
 function cleanCandles(rows) {
   const out = [];
   let lastT = -1;
@@ -350,6 +370,7 @@ async function geckoTerminalSeries(env, symbol, range) {
     if (i + 1 < maxPages) await new Promise((ok) => setTimeout(ok, 120));
   }
   let candles = cleanCandles(all.sort((a, b) => a[0] - b[0]));
+  if (dexToken(symbol).thin) candles = cleanThinCandles(candles);   // MISSION/TON: a pool with cents of liquidity prints bad prices (see cleanThinCandles)
   if (plan.span) {
     const cut = nowSec - plan.span - 3600;
     const inRange = candles.filter((c) => c[0] >= cut);
