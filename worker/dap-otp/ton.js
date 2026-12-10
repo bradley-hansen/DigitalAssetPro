@@ -188,8 +188,10 @@ export async function fetchTonRows(address = TON_ADDRESS, prices = {}, fetchImpl
     if (e && e.status === 404) return [];   // an address TonAPI has never seen has no events yet
     // TonAPI unavailable (rate limited): if toncenter shows the address has no transactions at all, the history is empty; otherwise keep the error (the last good rows are served)
     let none = false;
-    try { const t = await getJsonRetry(`${TONCENTER}/transactions?account=${address}&limit=1`, fetchImpl, 9000); none = !!t && Array.isArray(t.transactions) && t.transactions.length === 0; } catch { /* none stays false */ }
+    let why = "";
+    try { const t = await getJsonRetry(`${TONCENTER}/transactions?account=${address}&limit=1`, fetchImpl, 9000); none = !!t && Array.isArray(t.transactions) && t.transactions.length === 0; } catch (e2) { why = "+tc_" + String((e2 && (e2.status || e2.message)) || "err").slice(0, 12); }
     if (none) return [];
+    if (why) { const e3 = new Error(String((e && e.message) || "tonapi_error") + why); e3.status = e && e.status; throw e3; }
     throw e;
   }
   return rowsFromTonEvents({ address, events: (d && d.events) || [], prices });
