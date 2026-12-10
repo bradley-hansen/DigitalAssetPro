@@ -124,18 +124,18 @@ export async function computeCostBasis(rows, { recorded = {}, store = { prices: 
         let c = null, pr = null, src = null, exact = null, cs = null;
         if (paid > 0) { c = r6(paid); pr = r6(paid / q); src = "recorded wallet buy (what it paid)"; exact = true; }
         else if (px) { c = r6(q * px.price); pr = px.price; src = px.source; exact = px.exact; cs = px.candleStart; }
-        e.receipts.push({ at: r.at, qty: q, price: pr, source: src, exact, candleStart: cs, costUsd: c, txHash: r.txHash });
+        e.receipts.push({ at: r.at, qty: q, price: pr, source: src, exact, candleStart: cs, costUsd: c, txHash: r.txHash, ...(r.status === "pending" ? { pending: true } : {}) });
         if (c == null) { e.unpriced++; continue; }
         qty += q; cost += c;
       } else {
         const take = Math.min(q, qty);
         const removed = qty > 0 ? cost * (take / qty) : 0;
-        e.sends.push({ at: r.at, qty: q, to: r.counterparty || null, txHash: r.txHash, costRemovedUsd: r6(removed), allOfBalance: qty > 0 && take >= qty - 1e-12 });
+        e.sends.push({ at: r.at, qty: q, to: r.counterparty || null, txHash: r.txHash, costRemovedUsd: r6(removed), allOfBalance: qty > 0 && take >= qty - 1e-12, ...(r.status === "pending" ? { pending: true } : {}) });
         qty -= take; cost -= removed;
         if (qty <= 1e-12) { qty = 0; cost = 0; }   // everything sent: the cost basis is wiped out; the next receive starts a new one
       }
     }
-    e.remainingQty = r6(qty); e.remainingCostUsd = r6(cost);
+    e.remainingQty = Math.round(qty * 1e10) / 1e10; e.remainingCostUsd = r6(cost);   // quantity kept to 10 places (BTC has 8; r6 would round 0.00032603 to 0.000326)
     e.avgCost = qty > 0 ? cost / qty : null;
     e.usd = e.unpriced ? null : e.remainingCostUsd;
     keys[k] = e;

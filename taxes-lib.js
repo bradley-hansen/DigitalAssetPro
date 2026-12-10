@@ -625,7 +625,7 @@ export function eventsFromReceiveCost(entries, { orders, selfBtcTxids } = {}) {
     const keep = (h) => !(asset === "BTC" && chain === "bitcoin") || selfSet.has(String(h || "").toLowerCase());
     for (const r of (e.receipts || [])) {
       const q = FINITE(r && r.qty);
-      if (!r || !r.at || q == null || !(q > 0) || !keep(r.txHash)) continue;
+      if (!r || r.pending || !r.at || q == null || !(q > 0) || !keep(r.txHash)) continue;   // an unconfirmed receive counts once it confirms (never twice)
       const o = r.txHash ? byHash.get(String(r.txHash).toLowerCase()) : null;
       if (o && !(o.side === "sell" && symbolOf(o) !== asset)) continue;
       const cost = r.costUsd != null && Number.isFinite(Number(r.costUsd)) ? Number(r.costUsd) : null;
@@ -638,7 +638,7 @@ export function eventsFromReceiveCost(entries, { orders, selfBtcTxids } = {}) {
     }
     for (const sd of (e.sends || [])) {
       const q = FINITE(sd && sd.qty);
-      if (!sd || !sd.at || q == null || !(q > 0) || !keep(sd.txHash)) continue;
+      if (!sd || sd.pending || !sd.at || q == null || !(q > 0) || !keep(sd.txHash)) continue;
       if (sd.txHash && byHash.has(String(sd.txHash).toLowerCase())) continue;
       out.push({
         id: "rc:" + chain + ":" + (sd.txHash || sd.at) + ":out:" + asset, at: sd.at, source: "wallet", chain, orderId: null, asset, amount: q,

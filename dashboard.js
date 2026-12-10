@@ -3632,7 +3632,9 @@ function onchainTxRow(t) {
     li.classList.add("tx-dust"); li.dataset.folder = t.folder || "requests";
     const d = el("span", "tx-dust-flag", " Dust · Requests"); d.title = t.note || "A tiny payment you didn't ask for. It belongs in Requests, not your history."; top.append(d);
   }
-  left.append(top, el("div", "tx-when", formatEtDateTime(t.at)));
+  // An unconfirmed (mempool) transfer has no block time yet: say so, with the stable first-seen time the Worker recorded.
+  const waiting = t.pending === true || String(t.status || "").toLowerCase() === "pending";
+  left.append(top, el("div", "tx-when", waiting ? "Waiting for confirmation" + (t.at ? " · first seen " + formatEtDateTime(t.at) : "") : formatEtDateTime(t.at)));
   const right = document.createElement("div");
   right.append(el("div", "tx-amt " + dir, `${dir === "in" ? "+" : "−"}${txAmount(t.qty, sym)} ${sym === "CBBTC" ? "cbBTC" : sym}`));
   const bits = [];

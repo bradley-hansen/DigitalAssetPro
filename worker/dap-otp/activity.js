@@ -697,7 +697,7 @@ export async function buildActivity(env, symbol) {
   if (sym === "BTC") {
     try {
       const btcAddrs = await btcSelfAddresses(env);
-      for (const a of btcAddrs) chainRows.push(...(await fetchBitcoinRows(a, prices.BTC)));
+      for (const a of btcAddrs) chainRows.push(...(await fetchBitcoinRows(a, prices.BTC, env)));
     } catch (e) { errors.push(String(e && e.message || e).slice(0, 80)); chainStale = true; }
   }
   if (sym === "DOGE") {   // view-only Dogecoin address: Blockcypher, Blockchair as the fallback (see doge.js); last-good rows kept in KV

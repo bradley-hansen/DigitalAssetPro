@@ -137,10 +137,16 @@ export async function fetchNodeRealRows(chain, address, prices, fetchImpl = fetc
 }
 
 /* ------------------------------ Bitcoin (mempool.space) ------------------------------ */
-export function rowsFromEsplora({ address, txs = [], price = null }) {
+/** One row per transaction touching the address. A confirmed tx is dated by its block time (status "confirmed"). An unconfirmed (mempool) tx is
+ *  listed too, as status "pending", dated by its stable first-seen time (firstSeen: { txid: unixSeconds }, recorded once in KV, never "now" on each request);
+ *  the row id is the same either way, so when it confirms it is the same lot/row (no duplicate). A pending tx with no first-seen time is skipped. */
+export function rowsFromEsplora({ address, txs = [], price = null, firstSeen = {} }) {
   const out = [];
   for (const tx of txs) {
-    if (!tx || !tx.txid || !tx.status || !tx.status.confirmed || !tx.status.block_time) continue;
+    if (!tx || !tx.txid || !tx.status) continue;
+    const confirmed = !!(tx.status.confirmed && tx.status.block_time);
+    const ts = confirmed ? tx.status.block_time : Number(firstSeen && firstSeen[tx.txid]);
+    if (!(ts > 0)) continue;
     let rec = 0, spent = 0, counter = null;
     for (const o of tx.vout || []) { if (o.scriptpubkey_address === address) rec += Number(o.value) || 0; }
     for (const i of tx.vin || []) { if (i.prevout && i.prevout.scriptpubkey_address === address) spent += Number(i.prevout.value) || 0; }
@@ -150,19 +156,48 @@ export function rowsFromEsplora({ address, txs = [], price = null }) {
     if (dir === "in") { const i = (tx.vin || []).find((x) => x.prevout && x.prevout.scriptpubkey_address && x.prevout.scriptpubkey_address !== address); counter = i ? i.prevout.scriptpubkey_address : null; }
     else { const o = (tx.vout || []).find((x) => x.scriptpubkey_address && x.scriptpubkey_address !== address); counter = o ? o.scriptpubkey_address : null; }
     const qty = Math.abs(net) / 1e8;
-    const r = mkRow({ chain: "bitcoin", hash: tx.txid, symbol: "BTC", dir, qty, ts: tx.status.block_time, counterparty: counter, prices: price ? { BTC: price } : {} });
+    const r = mkRow({ chain: "bitcoin", hash: tx.txid, symbol: "BTC", dir, qty, ts, counterparty: counter, prices: price ? { BTC: price } : {} });
     r.id = `onchain:bitcoin:${tx.txid}:${dir}:BTC:`;
+    if (!confirmed) { r.status = "pending"; r.pending = true; r.firstSeenAt = r.at; }
     out.push(r);
   }
   return out;
 }
-export async function fetchBitcoinRows(address, price) {
+const FIRSTSEEN_KEY = (txid) => "btc:firstseen:v1:" + txid;
+/** First-seen time (unix seconds) of each unconfirmed tx: KV first (stable), else mempool.space's own first-seen time, else now; recorded in KV the first time. */
+export async function firstSeenFor(txids, env, fetchImpl = fetch, now = () => Math.floor(Date.now() / 1000)) {
+  const out = {};
+  const missing = [];
+  for (const id of txids) {
+    let v = null;
+    try { v = env && env.OTP_KV ? Number(await env.OTP_KV.get(FIRSTSEEN_KEY(id))) : null; } catch { /* none */ }
+    if (v > 0) out[id] = v; else missing.push(id);
+  }
+  if (missing.length) {
+    let times = [];
+    try {
+      const q = missing.slice(0, 25).map((id) => "txId[]=" + encodeURIComponent(id)).join("&");
+      const r = await fetchImpl(`https://mempool.space/api/v1/transaction-times?${q}`, { headers: { Accept: "application/json", "User-Agent": UA }, signal: AbortSignal.timeout(8000) });
+      if (r.ok) times = await r.json();
+    } catch { /* fall back to now */ }
+    for (let i = 0; i < missing.length; i++) {
+      const id = missing[i], t = Array.isArray(times) ? Number(times[i]) : 0;
+      out[id] = t > 1.5e9 && t <= now() + 60 ? t : now();
+      try { if (env && env.OTP_KV) await env.OTP_KV.put(FIRSTSEEN_KEY(id), String(out[id]), { expirationTtl: 400 * 86400 }); } catch { /* best effort */ }
+    }
+  }
+  return out;
+}
+export async function fetchBitcoinRows(address, price, env = null, fetchImpl = fetch) {
   let lastErr;
   for (const base of ["https://mempool.space/api", "https://blockstream.info/api"]) {
     try {
-      const r = await fetch(`${base}/address/${address}/txs`, { headers: { Accept: "application/json", "User-Agent": UA }, signal: AbortSignal.timeout(10000) });
+      const r = await fetchImpl(`${base}/address/${address}/txs`, { headers: { Accept: "application/json", "User-Agent": UA }, signal: AbortSignal.timeout(10000) });
       if (!r.ok) throw new Error("btc_http_" + r.status);
-      return rowsFromEsplora({ address, txs: await r.json(), price });
+      const txs = await r.json();
+      const pend = (Array.isArray(txs) ? txs : []).filter((t) => t && t.txid && t.status && !t.status.confirmed).map((t) => t.txid);
+      const firstSeen = pend.length ? await firstSeenFor(pend, env, fetchImpl) : {};
+      return rowsFromEsplora({ address, txs, price, firstSeen });
     } catch (e) { lastErr = e; }
   }
   throw lastErr;
