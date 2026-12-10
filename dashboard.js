@@ -2107,7 +2107,7 @@ function renderWalletDetail() {
     }
     if (a.noWallet) { r.append(el("span", null, TON_NO_WALLET)); li.append(l, r); ul.append(li); continue; }   // TON / $MISSION: no wallet, so no amount
     const netQty = coinQty(n.qty, a.native, symDp(a.symbol));
-    if (netQty !== posQty) r.append(el("span", null, `${netQty} ${a.native || a.symbol === "CBBTC" ? symLabel(a.symbol) : "coins"}`));   // an amount equal to "Your position" is shown only there
+    if (netQty !== posQty || (a.symbol === "BABYDOGE" && n.chain === "ton" && n.qty != null)) r.append(el("span", null, `${netQty} ${a.native || a.symbol === "CBBTC" ? symLabel(a.symbol) : "coins"}`));   // an amount equal to "Your position" is shown only there
     r.append(el("small", null, n.value == null ? "—" : money(n.value)));
     li.append(l, r); ul.append(li);
   }

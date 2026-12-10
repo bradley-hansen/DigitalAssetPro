@@ -1,6 +1,7 @@
 // Mock-only checks for worker/dap-otp/ton.js (no network, no secrets):  node tools/test-ton.mjs
 import assert from "node:assert";
 import * as t from "../worker/dap-otp/ton.js";
+t._setSleepForTests(async () => {});   // retries back off for real in the Worker; never wait in a test
 
 // addresses: the verified $MISSION master, friendly <-> raw (raw form is what TonAPI shows)
 assert.strictEqual(t.tonRaw(t.MISSION_MASTER), "0:c3860aa6ba1d7a96901a4ef02acd0fb3a3bfc7aa3ad4349c6622115e5f055449");
@@ -66,6 +67,7 @@ await assert.rejects(() => t.fetchTonRows(MY, {}, async () => ({ ok: false, stat
     if (url.includes("toncenter.com") && url.includes("/accountStates")) return ok({ accounts: [], address_book: {} });
     if (url.includes("toncenter.com") && url.includes("/jetton/wallets")) return ok({ jetton_wallets: [] });
     if (url.includes("toncenter.com") && url.includes("/transactions")) return ok({ transactions: [] });
+    if (url.includes("toncenter.com") && url.includes("/jetton/transfers")) return ok({ jetton_transfers: [] });
     throw new Error("unexpected " + url);
   };
   assert.deepStrictEqual(await t.fetchTonBalances(MY, rl), { ton: 0, mission: 0, babydoge: 0 });
@@ -129,11 +131,12 @@ await assert.rejects(() => t.fetchTonRows(MY, {}, async () => ({ ok: false, stat
   const fTx = async (url) => {
     if (url.includes("tonapi.io") || url.includes("/actions")) return { ok: false, status: 429, json: async () => ({}) };
     if (url.includes("/transactions")) return { ok: true, status: 200, json: async () => ({ transactions: [tx(E1, 1796915461, "1000000000")] }) };
+    if (url.includes("/jetton/transfers")) return { ok: true, status: 200, json: async () => ({ jetton_transfers: [] }) };
     throw new Error("unexpected " + url);
   };
   assert.deepStrictEqual((await t.fetchTonRows(MY, pr, fTx)).map((r) => [r.txHash, r.qty]), [[E1, 1]]);
   // all blocked: an error naming every step, never an empty list
-  await assert.rejects(() => t.fetchTonRows(MY, pr, async () => ({ ok: false, status: 429, json: async () => ({}) })), /http_429\+actions_429\+txs_429\+v2_429\+tonapi_bc_429/);
+  await assert.rejects(() => t.fetchTonRows(MY, pr, async () => ({ ok: false, status: 429, json: async () => ({}) })), /http_429\+actions_429\+split_429\+v2_429\+tonapi_bc_429/);
   // balance: toncenter v2 answers when TonAPI and v3 are rate limited
   const fBal = async (url) => {
     if (url.includes("getAddressBalance")) return { ok: true, status: 200, json: async () => ({ ok: true, result: "4029999999" }) };

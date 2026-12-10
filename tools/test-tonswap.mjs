@@ -4,6 +4,8 @@ import assert from "node:assert";
 import * as s from "../worker/dap-otp/tonswap.js";
 import { pTON, DEX, WalletContractV5R1, mnemonicToPrivateKey, Cell, Address } from "../worker/dap-otp/ton-lite.js";
 import { TON_ADDRESS, MISSION_MASTER } from "../worker/dap-otp/ton.js";
+import { _setSleepForTests } from "../worker/dap-otp/ton.js";
+_setSleepForTests(async () => {});   // ton.js backs off on 429/5xx for real in the Worker; never wait in a test
 
 const TEST = "hospital stove relief fringe tongue always charge angry urge sentence again match nerve inquiry senior coconut label tumble carry category beauty bean road solution";
 const cfg = { maxTradeUsd: 25, maxDailyUsd: 50, slippagePct: 3 };

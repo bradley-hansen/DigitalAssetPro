@@ -392,25 +392,36 @@ export function rowsFromExplorer({ chain, address, ext = [], intern = [], token 
 }
 
 // fetcher(chain, address, prices) -> rows. Default: the etherscan-compatible explorers (+ a balance-scan fallback if they all fail).
-async function loadChainActivity(env, chain, address, prices, fetcher) {
+// opts.failCooldownMs (TON): after a refresh fails, don't hit the sources again for that long (the last good rows are served, marked stale), so a rate-limited shared IP isn't hammered.
+// The cache record also notes which source answered last and when/why the last refresh failed (`sync`), so the dashboard's data can be checked without reading KV.
+export async function loadChainActivity(env, chain, address, prices, fetcher, opts = {}) {
   const key = CHAIN_CACHE_KEY(chain, address);
   let cached = null;
   try { cached = JSON.parse((await env.OTP_KV.get(key)) || "null"); } catch { cached = null; }
+  const syncOf = (c, extra) => ({ at: c && c.at || null, source: c && c.src || null, failAt: c && c.failAt || null, lastError: c && c.lastError || null, ...extra });
   const fresh = cached && Date.now() - Date.parse(cached.at || 0) < CACHE_TTL_MS && Array.isArray(cached.rows);
-  if (fresh) return { rows: cached.rows, stale: false, error: null };
+  if (fresh) return { rows: cached.rows, stale: false, error: null, sync: syncOf(cached, { served: "cache" }) };
+  const cooling = opts.failCooldownMs && cached && cached.failAt && Date.now() - Date.parse(cached.failAt) < opts.failCooldownMs && Array.isArray(cached.rows);
+  if (cooling) return { rows: cached.rows.map((r) => ({ ...r, stale: true })), stale: true, error: String(cached.lastError || "refresh_failed").slice(0, 80), sync: syncOf(cached, { served: "stale_cooldown" }) };
   try {
     const rows = fetcher ? await fetcher(chain, address, prices) : await explorerRows(chain, address, prices);
     // Finalized transfers never change: keep every row ever seen, so a later explorer gap can't drop one.
     const have = new Set(rows.map((r) => r.id));
     const keep = cached && Array.isArray(cached.rows) ? cached.rows.filter((r) => !have.has(r.id)) : [];
-    const rec = { at: new Date().toISOString(), rows: [...rows, ...keep] };
+    const rec = { at: new Date().toISOString(), rows: [...rows, ...keep], src: rows.source || null };
     try { await env.OTP_KV.put(key, JSON.stringify(rec), { expirationTtl: 30 * 86400 }); } catch { /* best effort */ }
-    return { rows: rec.rows, stale: false, error: null };
+    return { rows: rec.rows, stale: false, error: null, sync: syncOf(rec, { served: "refresh" }) };
   } catch (e) {
-    if (cached && Array.isArray(cached.rows) && cached.rows.length) {
-      return { rows: cached.rows.map((r) => ({ ...r, stale: true })), stale: true, error: String(e && e.message || e).slice(0, 80) };
+    const msg = String(e && e.message || e).slice(0, 80);
+    if (opts.failCooldownMs) {   // remember the failure (rows and last good time untouched)
+      const rec = { ...(cached || { at: "1970-01-01T00:00:00.000Z", rows: [] }), failAt: new Date().toISOString(), lastError: msg };
+      try { await env.OTP_KV.put(key, JSON.stringify(rec), { expirationTtl: 30 * 86400 }); } catch { /* best effort */ }
+      cached = rec;
     }
-    return { rows: [], stale: false, error: String(e && e.message || e).slice(0, 80) };
+    if (cached && Array.isArray(cached.rows) && cached.rows.length) {
+      return { rows: cached.rows.map((r) => ({ ...r, stale: true })), stale: true, error: msg, sync: syncOf(cached, { served: "stale_error" }) };
+    }
+    return { rows: [], stale: false, error: msg, sync: syncOf(cached, { served: "error" }) };
   }
 }
 async function explorerRows(chain, address, prices, extra) {
@@ -645,7 +656,7 @@ export async function buildActivity(env, symbol) {
     } catch { /* no key */ }
   }
   const chainRows = [];
-  let chainStale = false, syncing = false;
+  let chainStale = false, syncing = false, tonSync = null;
   const wantSyms = sym === "BTC" ? ["BTC", "CBBTC"] : [sym];   // the Bitcoin coin: self-custody BTC + cbBTC on Base
   const tokOn = (c) => wantSyms.some((x) => TOKENS[x] && TOKENS[x].addrs && TOKENS[x].addrs[c]);
   if (addr) {
@@ -709,7 +720,8 @@ export async function buildActivity(env, symbol) {
   }
   if ((sym === "TON" || sym === "MISSION" || sym === "BABYDOGE") && TON_ADDRESS) {   // view-only TON address (TonAPI events); TonAPI first, toncenter fallbacks. BABYDOGE: its TON network rows (chain "ton")
     const px = { TON: (await fetchTonPrice()).price, MISSION: null };
-    const p = await loadChainActivity(env, "ton", TON_ADDRESS, px, (c, a, pr) => fetchTonRows(a, pr));
+    const p = await loadChainActivity(env, "ton", TON_ADDRESS, px, (c, a, pr) => fetchTonRows(a, pr), { failCooldownMs: 45 * 1000 });
+    tonSync = p.sync;
     if (p.error) errors.push(p.error);
     if (p.stale) chainStale = true;
     for (const row of p.rows) if (row.symbol === sym) chainRows.push(row);
@@ -746,7 +758,7 @@ export async function buildActivity(env, symbol) {
   if (txs.length && !stale) {
     try { await env.OTP_KV.put(LAST_KEY(sym), JSON.stringify({ at: new Date().toISOString(), txs }), { expirationTtl: 30 * 86400 }); } catch { /* best effort */ }
   }
-  return { symbol: sym, asOf: new Date().toISOString(), txs, stale, errors, address: addr || null, syncing };
+  return { symbol: sym, asOf: new Date().toISOString(), txs, stale, errors, address: addr || null, syncing, ...(tonSync ? { tonSync } : {}) };
 }
 
 // Self-custody wallet coins that get a receive-time cost basis (XRP has its own in xrp.js). TON is priced from the Coinbase TON-USD candle at the receive;
