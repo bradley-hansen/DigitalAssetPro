@@ -130,10 +130,20 @@ export async function runTonRetry(env, orderId, kind, runs, deps) {
     if (st.reason !== "expired") return { done: true, reason: st.reason };   // revoked / changed / used: nothing more to do
     if (isResumable(o)) {
       // a signed-but-refused buy: only call it "didn't go through" once the chain shows the seqno unchanged AND the signed message's valid-until has passed
-      const c = await chainCheck(o.execution.unsent, fetchImpl0(deps));
-      if (c.state === "moved") { await markWentOut(env, o, h, o.execution.unsent); return { done: true, reason: "went_out" }; }
-      if (c.state !== "unchanged" || now / 1000 <= o.execution.unsent.validUntil + 10) {
-        if (runs < RETRY_RUNS_CAP) await h.scheduleRetry(o, Math.max(now + 30000, (o.execution.unsent.validUntil + 15) * 1000), "expire");
+      // (plus a margin for indexer lag). While the chain can't be read it is looked at again on a backoff until the check window ends; then it gets a plain final status.
+      const u = o.execution.unsent;
+      const c = await chainCheck(u, fetchImpl0(deps));
+      noteCheck(o, c, now);
+      if (c.state === "moved") { await markWentOut(env, o, h, u); return { done: true, reason: "went_out" }; }
+      if (c.state !== "unchanged" || now / 1000 <= u.validUntil + BCAST.settleMarginSec) {
+        const deadline = Date.parse(o.approval.expiresAt) + BCAST.checkWindowSec * 1000;
+        const n = (o.execution.check && o.execution.check.n) || 1;
+        const at = Math.min(deadline, Math.max(now + BCAST.checkDelaysMs[Math.min(n - 1, BCAST.checkDelaysMs.length - 1)], (u.validUntil + BCAST.settleMarginSec + 5) * 1000));
+        if (now >= deadline || runs >= BCAST.checkRunsCap) { await markUnconfirmed(env, o, h, u, now); return { done: true, reason: "unconfirmed" }; }
+        let ok = false; try { ok = !!(await h.scheduleRetry(o, at, "expire")); } catch { ok = false; }
+        o.execution = { ...o.execution, nextRetryAt: new Date(at).toISOString(), nextKind: "expire", check: { ...o.execution.check, scheduled: ok } };
+        o.updatedAt = new Date(now).toISOString();
+        await h.saveOrder(env, o);
         return { done: false, reason: "expire_unconfirmed" };
       }
       o.execution = { ...(o.execution || {}), final: "expired", nextRetryAt: null, nextKind: null };
@@ -146,7 +156,12 @@ export async function runTonRetry(env, orderId, kind, runs, deps) {
     await h.saveOrder(env, o);
     return { done: true, reason: "expired" };
   }
-  if (runs >= RETRY_RUNS_CAP) return { done: true, reason: "run_cap" };
+  if (runs >= RETRY_RUNS_CAP) {   // no more retries; the expiry check still runs so the order always ends in a plain final status
+    const at = Date.parse(o.approval.expiresAt) + 2000;
+    let ok = false; try { ok = !!(await h.scheduleRetry(o, at, "expire")); } catch { ok = false; }
+    if (ok) { o.execution = { ...(o.execution || {}), nextRetryAt: new Date(at).toISOString(), nextKind: "expire" }; await h.saveOrder(env, o); }
+    return { done: true, reason: "run_cap" };
+  }
   if (kind === "expire") { await h.scheduleRetry(o, Date.parse(o.approval.expiresAt) + 2000, "expire"); return { done: false, reason: "not_expired_yet" }; }   // woke early: look again just after the expiry
   // (nothing is saved before executeTonBuy runs: it saves the order itself on every path, so a stale copy can never overwrite a concurrent execution)
   o.execution = { ...(o.execution || {}), autoRetries: ((o.execution && o.execution.autoRetries) || 0) + 1 };
@@ -309,14 +324,21 @@ async function walletState(fetchImpl) {
 // The signed W5 message carries the wallet seqno and a valid-until time (SIGN_TTL_SEC). The wallet applies at most one message per seqno, so the same signed message
 // can never move TON twice, and once an order has been signed its seqno is PINNED: a later re-signed message for that order reuses the same seqno (never a fresh one),
 // so at most one of its messages can ever be applied, and if the wallet's seqno has moved the order is treated as sent and is never signed again.
-//  - toncenter sendBocReturnHash first. A clear refusal (HTTP 429 / 503, or another 4xx except 408) means the message was not accepted. Before every further try
-//    (TonAPI POST /v2/blockchain/message, then toncenter again, spaced 1.5s / 3s / 5s) the chain is checked: wallet seqno still the signed one and no outgoing
-//    transaction since signing. If that can't be confirmed nothing more is sent and the order becomes "checking".
+//  - toncenter sendBocReturnHash first. A clear refusal (HTTP 429 / 503, another 4xx except 408, or a liteserver "cannot apply external message") means the
+//    message was not accepted. Before every further route (Orbs TON Access, TonAPI, toncenter v3, Orbs, toncenter, TonAPI; see BCAST) the chain is checked
+//    across four read sources: wallet still uninitialized / seqno still the signed one and no outgoing transaction since signing. An unreadable chain is re-read
+//    after 2s / 4s / 6s while the message has time left; if it still can't be confirmed nothing more is sent and the order becomes "checking".
+//  - "checking" is read again on a backoff until 30 min after the message's valid-until; it always ends: submitted (went out), approved/retrying (provably
+//    not sent, approval still valid), failed "didn't go through" (provably not sent), or "unconfirmed" (never readable; says what the last successful read showed).
 //  - An ambiguous answer (timeout, network error, 408, 5xx other than 503) is never resent: the order becomes "checking" and the chain is read again later.
 //  - Every route refused and the chain unchanged: the order goes back to "approved" with execution.unsent (the pinned seqno) and the Durable Object retry runs it
 //    again while the website approval lasts (the approval is already marked used; it counts again ONLY for this signed-but-provably-not-broadcast case).
 export const SIGN_TTL_SEC = 60;
-export const BCAST = { routes: ["toncenter", "tonapi", "toncenter", "tonapi"], waits: [0, 1500, 3000, 5000], timeoutMs: 8000, checkWaits: [600, 1500], checkDelaysMs: [20000, 30000, 60000, 120000, 240000] };
+// Broadcast routes (all public and keyless; each takes the same base64 BOC): toncenter v2 sendBocReturnHash, Orbs TON Access (toncenter-v2-compatible gateway on
+// separate infrastructure, so toncenter's per-IP limit doesn't apply), TonAPI POST /v2/blockchain/message, toncenter v3 POST /api/v3/message.
+export const BCAST = { routes: ["toncenter", "orbs", "tonapi", "toncenter3", "orbs", "toncenter", "tonapi"], waits: [0, 1000, 1500, 2000, 3000, 4000, 5000], timeoutMs: 8000,
+  recheckWaits: [2000, 4000, 6000], checkDelaysMs: [20000, 30000, 60000, 120000, 240000], checkWindowSec: 30 * 60, settleMarginSec: 30, checkRunsCap: 60, budgetMs: 30000 };
+export const ROUTE_URL = { toncenter: `${TONCENTER2}/sendBocReturnHash`, orbs: "https://ton.access.orbs.network/1/mainnet/toncenter-api-v2/sendBocReturnHash", tonapi: "https://tonapi.io/v2/blockchain/message", toncenter3: "https://toncenter.com/api/v3/message" };
 const TONAPI2 = "https://tonapi.io/v2";
 const TONCENTER3 = "https://toncenter.com/api/v3";
 const WALLET_URL = "https://tonviewer.com/" + TON_ADDRESS;
@@ -331,74 +353,144 @@ function unsentMessage(code, auto) {
 }
 
 /** One broadcast call. -> {route, ok, hash} | {route, refused, code} | {route, ambiguous, code}. Never retries by itself. */
+// A liteserver that answers "cannot apply external message" has rejected the message outright (it was not taken), so that counts as a refusal; the chain is
+// still checked before any further route, so a message that already landed is never offered again.
+const LS_REJECT = /cannot apply external message/i;
 async function postBoc(route, boc, fetchImpl) {
-  const url = route === "tonapi" ? `${TONAPI2}/blockchain/message` : `${TONCENTER2}/sendBocReturnHash`;
+  const url = ROUTE_URL[route];
   const init = { method: "POST", headers: { "content-type": "application/json", accept: "application/json" }, body: JSON.stringify({ boc }) };
   if (typeof AbortSignal !== "undefined" && AbortSignal.timeout) init.signal = AbortSignal.timeout(BCAST.timeoutMs);
   let r;
-  try { r = await fetchImpl(url, init); }
+  try { await spaced(url); r = await fetchImpl(url, init); }
   catch (e) { return { route, ambiguous: true, code: e && (e.name === "TimeoutError" || e.name === "AbortError") ? "timeout" : "network" }; }
+  let d = null; try { d = await r.json(); } catch { d = null; }   // TonAPI answers 200 with an empty body
   if (r.ok) {
-    let d = null; try { d = await r.json(); } catch { d = null; }   // TonAPI answers 200 with an empty body
-    if (route === "toncenter" && d && d.ok === false) return { route, ambiguous: true, code: "toncenter_not_ok" };
-    return { route, ok: true, hash: (route === "toncenter" && d && d.result && d.result.hash) || null };
+    if ((route === "toncenter" || route === "orbs") && d && d.ok === false) return { route, ambiguous: true, code: route + "_not_ok" };
+    const hash = (d && d.result && d.result.hash) || (d && d.message_hash) || null;
+    return { route, ok: true, hash };
   }
   if (isRefusal(r.status)) return { route, refused: true, code: "http_" + r.status };
+  if (d && LS_REJECT.test(String(d.error || ""))) return { route, refused: true, code: "rejected_" + r.status };
   return { route, ambiguous: true, code: "http_" + r.status };
 }
 
-// Wallet status + seqno for the chain checks around a broadcast: TonAPI first (toncenter is the host that rate-limits), toncenter v2 as the fallback, short backoff.
-async function walletStateQuick(fetchImpl) {
-  const w = BCAST.checkWaits;
-  try {
-    const a = await getJsonRetry(`${TONAPI2}/accounts/${TON_ADDRESS}`, fetchImpl, undefined, "wallet-state", w);
-    const state = a && (a.status === "uninit" || a.status === "nonexist") ? "uninitialized" : a && a.status;
+// ---- chain reads around a broadcast (reads only) ----
+// The keyless TON APIs rate-limit the Worker's shared IPs, and right after a refused broadcast the same hosts are the busiest. So every chain read goes across
+// FOUR independent public sources, one attempt each per round, in this order: TonAPI, Orbs TON Access (a decentralized toncenter-v2-compatible gateway on separate
+// infrastructure), toncenter v3, toncenter v2. Calls to the same host are spaced CHAIN.hostGapMs apart (toncenter v2 and v3 share one host and one limit), and a
+// round that gets no answer is repeated after CHAIN.roundWaits. A read that every source refused is "unknown", never a guess.
+export const CHAIN = { roundWaits: [1500, 3000], hostGapMs: 1100, timeoutMs: 6000 };
+const ORBS2 = "https://ton.access.orbs.network/1/mainnet/toncenter-api-v2";
+const hostOf = (url) => (url.startsWith("https://tonapi.io/") ? "tonapi" : url.startsWith("https://ton.access.orbs.network/") ? "orbs" : url.startsWith("https://toncenter.com/") ? "toncenter" : "other");
+const lastCall = new Map();
+export function _resetHostSpacing() { lastCall.clear(); }
+async function spaced(url) {
+  const h = hostOf(url), prev = lastCall.get(h) || 0, wait = prev + CHAIN.hostGapMs - Date.now();
+  if (wait > 0) await retry.sleep(wait);
+  lastCall.set(h, Date.now());
+}
+async function getOnce(url, fetchImpl, init) {
+  await spaced(url);
+  const i = { ...(init || {}), headers: { accept: "application/json", ...((init && init.headers) || {}) } };
+  if (typeof AbortSignal !== "undefined" && AbortSignal.timeout) i.signal = AbortSignal.timeout(CHAIN.timeoutMs);
+  const r = await fetchImpl(url, i);
+  if (!r.ok) { const e = new Error("http_" + r.status); e.status = r.status; throw e; }
+  return r.json();
+}
+const normState = (s) => (s === "uninit" || s === "nonexist" || s === "uninitialized" ? "uninitialized" : s || null);
+const runSeqno = (base, fetchImpl) => getOnce(`${base}/runGetMethod`, fetchImpl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ address: TON_ADDRESS, method: "seqno", stack: [] }) })
+  .then((g) => { const v = g && g.ok === true && g.result && (g.result.exit_code == null || g.result.exit_code === 0) && Array.isArray(g.result.stack) && g.result.stack[0]; if (!v) throw new Error("seqno_unreadable"); return Number(BigInt(v[1])); });
+const v2State = (base) => async (fetchImpl) => {
+  const st = await getOnce(`${base}/getAddressState?address=${TON_ADDRESS}`, fetchImpl);
+  if (!st || st.ok !== true) throw new Error("state_unreadable");
+  const state = normState(st.result);
+  if (!state) throw new Error("state_unreadable");
+  return state === "active" ? { state, seqno: await runSeqno(base, fetchImpl) } : { state, seqno: 0 };
+};
+export const STATE_SOURCES = [
+  ["tonapi", async (fetchImpl) => {
+    const a = await getOnce(`${TONAPI2}/accounts/${TON_ADDRESS}`, fetchImpl);
+    const state = normState(a && a.status);
     if (!state) throw new Error("state_unreadable");
     if (state !== "active") return { state, seqno: 0 };
-    const g = await getJsonRetry(`${TONAPI2}/wallet/${TON_ADDRESS}/seqno`, fetchImpl, undefined, "wallet-seqno", w);
+    const g = await getOnce(`${TONAPI2}/wallet/${TON_ADDRESS}/seqno`, fetchImpl);
     if (!g || !Number.isInteger(g.seqno) || g.seqno < 0) throw new Error("seqno_unreadable");
     return { state, seqno: g.seqno };
-  } catch {
-    return walletStateToncenter(fetchImpl, w);
-  }
+  }],
+  ["orbs", v2State(ORBS2)],
+  ["toncenter3", async (fetchImpl) => {
+    const w = await getOnce(`${TONCENTER3}/walletInformation?address=${TON_ADDRESS}&use_v2=false`, fetchImpl);
+    const state = normState(w && w.status);
+    if (!state) throw new Error("state_unreadable");
+    if (state !== "active") return { state, seqno: 0 };
+    if (!Number.isInteger(w.seqno) || w.seqno < 0) throw new Error("seqno_unreadable");
+    return { state, seqno: w.seqno };
+  }],
+  ["toncenter", v2State(TONCENTER2)],
+];
+const TX_LIMIT = 16;
+function scanTxs(txs, time, isOut, sinceSec) {
+  if (!Array.isArray(txs)) throw new Error("txs_unreadable");
+  if (txs.length >= TX_LIMIT && txs.every((t) => Number(time(t)) >= sinceSec)) throw new Error("txs_window_not_covered");
+  return txs.some((t) => Number(time(t)) >= sinceSec && isOut(t));
 }
-// Any transaction of the wallet since `sinceSec` that sent something out (an external in-message or any out-message). Throws when it can't be read in full.
-async function outgoingSince(sinceSec, fetchImpl) {
-  const w = BCAST.checkWaits, LIMIT = 16;
-  const scan = (txs, time, isOut) => {
-    if (!Array.isArray(txs)) throw new Error("txs_unreadable");
-    if (txs.length >= LIMIT && txs.every((t) => Number(time(t)) >= sinceSec)) throw new Error("txs_window_not_covered");
-    return txs.some((t) => Number(time(t)) >= sinceSec && isOut(t));
-  };
-  try {
-    const d = await getJsonRetry(`${TONAPI2}/blockchain/accounts/${TON_ADDRESS}/transactions?limit=${LIMIT}&sort_order=desc`, fetchImpl, undefined, "wallet-txs", w);
-    return scan(d && d.transactions, (t) => t.utime, (t) => (Array.isArray(t.out_msgs) && t.out_msgs.length > 0) || (t.in_msg && t.in_msg.msg_type === "ext_in_msg"));
-  } catch {
-    const d = await getJsonRetry(`${TONCENTER3}/transactions?account=${TON_ADDRESS}&limit=${LIMIT}&sort=desc`, fetchImpl, undefined, "wallet-txs", w);
-    return scan(d && d.transactions, (t) => t.now, (t) => (Array.isArray(t.out_msgs) && t.out_msgs.length > 0) || (t.in_msg && !t.in_msg.source));
+// Any transaction of the wallet since `sinceSec` that sent something out (an external in-message or any out-message).
+export const TX_SOURCES = [
+  ["tonapi", async (since, fetchImpl) => { const d = await getOnce(`${TONAPI2}/blockchain/accounts/${TON_ADDRESS}/transactions?limit=${TX_LIMIT}&sort_order=desc`, fetchImpl);
+    return scanTxs(d && d.transactions, (t) => t.utime, (t) => (Array.isArray(t.out_msgs) && t.out_msgs.length > 0) || (t.in_msg && t.in_msg.msg_type === "ext_in_msg"), since); }],
+  ["orbs", async (since, fetchImpl) => { const d = await getOnce(`${ORBS2}/getTransactions?address=${TON_ADDRESS}&limit=${TX_LIMIT}`, fetchImpl);
+    if (!d || d.ok !== true) throw new Error("txs_unreadable");
+    return scanTxs(d.result, (t) => t.utime, (t) => (Array.isArray(t.out_msgs) && t.out_msgs.length > 0) || (t.in_msg && !t.in_msg.source), since); }],
+  ["toncenter3", async (since, fetchImpl) => { const d = await getOnce(`${TONCENTER3}/transactions?account=${TON_ADDRESS}&limit=${TX_LIMIT}&sort=desc`, fetchImpl);
+    return scanTxs(d && d.transactions, (t) => t.now, (t) => (Array.isArray(t.out_msgs) && t.out_msgs.length > 0) || (t.in_msg && !t.in_msg.source), since); }],
+];
+/** One answer from any source, rounds repeated after CHAIN.roundWaits (or `waits`). -> {value, src} ; throws {fails} when every source failed every round. */
+async function fromAnySource(sources, call, waits = CHAIN.roundWaits) {
+  const fails = [];
+  for (let round = 0; round <= waits.length; round++) {
+    if (round > 0) await retry.sleep(waits[round - 1]);
+    for (const [src, fn] of sources) {
+      try { return { value: await call(fn), src }; }
+      catch (e) { fails.push(src + ":" + (e && e.status ? "http_" + e.status : String((e && e.message) || e).slice(0, 40))); }
+    }
   }
+  const e = new Error("chain_unreadable"); e.fails = fails.slice(-8); throw e;
 }
-/** Did anything go out since `sig` was signed? -> {state: "unchanged" | "moved" | "unknown"}. Reads only. */
-export async function chainCheck(sig, fetchImpl = fetch) {
+/** Did anything go out since `sig` was signed? -> {state: "unchanged" | "moved" | "unknown", src?, fails?}. Reads only. opts.waits: round pauses. */
+export async function chainCheck(sig, fetchImpl = fetch, opts = {}) {
   let ws;
-  try { ws = await walletStateQuick(fetchImpl); } catch { return { state: "unknown", why: "wallet_state" }; }
-  if (ws.seqno !== sig.seqno || (sig.needInit && ws.state === "active")) return { state: "moved", why: "seqno", seqno: ws.seqno, walletState: ws.state };
+  try { ws = await fromAnySource(STATE_SOURCES, (fn) => fn(fetchImpl), opts.waits); } catch (e) { return { state: "unknown", why: "wallet_state", fails: e.fails || null }; }
+  const w = ws.value;
+  if (w.seqno !== sig.seqno || (sig.needInit && w.state === "active")) return { state: "moved", why: "seqno", seqno: w.seqno, walletState: w.state, src: ws.src };
+  // A never-deployed wallet that is STILL uninitialized has provably applied no external message (the first one it applies deploys it), so nothing went out.
+  if (sig.needInit && w.state === "uninitialized") return { state: "unchanged", seqno: w.seqno, walletState: w.state, src: ws.src };
   let out;
-  try { out = await outgoingSince(Math.floor(Date.parse(sig.at) / 1000) - 120, fetchImpl); } catch { return { state: "unknown", why: "transactions" }; }
-  return out ? { state: "moved", why: "outgoing_tx" } : { state: "unchanged", seqno: ws.seqno };
+  try { out = await fromAnySource(TX_SOURCES, (fn) => fn(Math.floor(Date.parse(sig.at) / 1000) - 120, fetchImpl), opts.waits); } catch (e) { return { state: "unknown", why: "transactions", fails: e.fails || null }; }
+  return out.value ? { state: "moved", why: "outgoing_tx", src: out.src } : { state: "unchanged", seqno: w.seqno, walletState: w.state, src: ws.src + "+" + out.src };
+}
+/** chainCheck repeated (BCAST.recheckWaits apart) while it is "unknown" and the signed message has time left. */
+async function chainCheckUntil(sig, fetchImpl, untilSec) {
+  let c = await chainCheck(sig, fetchImpl, { waits: [] });
+  for (const w of BCAST.recheckWaits) {
+    if (c.state !== "unknown" || Date.now() / 1000 + w / 1000 > untilSec) break;
+    await retry.sleep(w);
+    c = await chainCheck(sig, fetchImpl, { waits: [] });
+  }
+  return c;
 }
 
-/** Sends the one signed message: toncenter, then (only after the chain shows nothing went out) TonAPI and toncenter again. -> {outcome, tried, route?, code?}
+/** Sends the one signed message over every public route, checking the chain before each further route. -> {outcome, tried, route?, code?}
  *  outcome: "sent" | "on_chain" (the chain shows it went out) | "refused" (every route refused AND the chain shows nothing went out) | "ambiguous" | "unknown" */
 export async function broadcastSigned(signed, sig, fetchImpl = fetch) {
-  const tried = [];
+  const tried = [], t0 = Date.now();
   let lastCode = null;
   for (let i = 0; i < BCAST.routes.length; i++) {
     if (i > 0) {
       await retry.sleep(BCAST.waits[i]);
       if (Date.now() / 1000 > signed.validUntil - 5) break;   // the signed message is about to expire: stop offering it
-      const c = await chainCheck(sig, fetchImpl);
-      tried.push({ check: c.state });
+      if (Date.now() - t0 > BCAST.budgetMs) break;            // keep one run short; a refused run is retried (same seqno) by the Durable Object alarm
+      const c = await chainCheckUntil(sig, fetchImpl, Math.min(signed.validUntil - 8, (t0 + BCAST.budgetMs) / 1000));
+      tried.push({ check: c.state, src: c.src || null });
       if (c.state === "moved") return { outcome: "on_chain", tried };
       if (c.state !== "unchanged") return { outcome: "unknown", tried, code: lastCode };
     }
@@ -409,7 +501,7 @@ export async function broadcastSigned(signed, sig, fetchImpl = fetch) {
     if (r.ambiguous) return { outcome: "ambiguous", tried, code: r.code };
   }
   const c = await chainCheck(sig, fetchImpl);
-  tried.push({ check: c.state });
+  tried.push({ check: c.state, src: c.src || null });
   if (c.state === "moved") return { outcome: "on_chain", tried };
   if (c.state !== "unchanged") return { outcome: "unknown", tried, code: lastCode };
   return { outcome: "refused", tried, code: lastCode };
@@ -452,29 +544,52 @@ async function parkUnsent(env, o, h, sig, viaWeb, code, now = Date.now()) {
   return auto;
 }
 async function startChecking(env, o, h, sig, code, now = Date.now()) {
-  const n = ((o.execution && o.execution.check && o.execution.check.n) || 0);
-  const at = now + BCAST.checkDelaysMs[Math.min(n, BCAST.checkDelaysMs.length - 1)];
-  o.execution = { ...(o.execution || {}), signed: sig, check: { n, since: new Date(now).toISOString(), code: code || null }, nextRetryAt: null, nextKind: null };
+  const at = now + BCAST.checkDelaysMs[0];
+  o.execution = { ...(o.execution || {}), signed: sig, check: { n: 0, since: new Date(now).toISOString(), code: code || null }, final: null };
   let scheduled = false;
   if (h.scheduleRetry) { try { scheduled = !!(await h.scheduleRetry(o, at, "check")); } catch { scheduled = false; } }
-  if (scheduled) { o.execution.nextRetryAt = new Date(at).toISOString(); o.execution.nextKind = "check"; }
+  // nextRetryAt is always set while checking: if the alarm couldn't be set, the dashboard (and /check) runs the same read-only check when it is due
+  o.execution.nextRetryAt = new Date(at).toISOString(); o.execution.nextKind = "check"; o.execution.check.scheduled = scheduled;
   h.setStatus(o, "checking", CHECKING_MESSAGE);
   await h.saveOrder(env, o);
   return scheduled;
 }
-/** A "checking" order: read the chain (never sign or send). Went out -> submitted. Provably not sent (seqno unchanged, no outgoing tx, the signed message's
- *  valid-until passed) -> "approved" with the pinned seqno (retried while the approval lasts) or "didn't go through". Otherwise look again later. */
+const fmtEt = (ms) => { try { return new Date(ms).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit" }) + " ET"; } catch { return new Date(ms).toISOString().slice(11, 16) + " UTC"; } };
+/** Records a chain read on the order; lastOk = the last read that actually answered. */
+function noteCheck(o, c, now) {
+  const prev = (o.execution && o.execution.check) || {};
+  const n = (prev.n || 0) + 1;
+  const lastOk = c.state === "unknown" ? prev.lastOk || null : { at: new Date(now).toISOString(), state: c.state, src: c.src || null };
+  o.execution = { ...(o.execution || {}), check: { ...prev, n, at: new Date(now).toISOString(), state: c.state, src: c.src || null, fails: c.state === "unknown" ? c.fails || null : null, lastOk } };
+  return n;
+}
+export function unconfirmedMessage(lastOk) {
+  return lastOk
+    ? `Not confirmed: the TON data services stayed rate limited, so the last check couldn't finish. As of the last successful read (${fmtEt(Date.parse(lastOk.at))}) your TON wallet showed no send. It won't be sent or retried. Check your wallet before requesting again.`
+    : "Not confirmed: the TON data services stayed rate limited, so your TON wallet couldn't be read after signing. It won't be sent or retried. Check your wallet before requesting again.";
+}
+// The check window ran out (or the alarm cap was reached) without a read that can settle it: a plain final status. Never sent or retried from here; /check can still
+// settle it later with a read (went out -> submitted, unchanged -> didn't go through). Counted toward today's spend until then, to be safe.
+async function markUnconfirmed(env, o, h, sig, now = Date.now()) {
+  const lastOk = (o.execution && o.execution.check && o.execution.check.lastOk) || null;
+  o.execution = { ...(o.execution || {}), signed: (o.execution && o.execution.signed) || sig, final: "unconfirmed", nextRetryAt: null, nextKind: null };
+  h.setStatus(o, "unconfirmed", unconfirmedMessage(lastOk));
+  await h.saveOrder(env, o);
+}
+/** A "checking" (or "unconfirmed") order: read the chain (never sign or send). Went out -> submitted. Provably not sent (seqno unchanged, no outgoing tx, the
+ *  signed message's valid-until + margin passed) -> "approved" with the pinned seqno (retried while the approval lasts) or "didn't go through". Otherwise look again
+ *  on a backoff until BCAST.checkWindowSec after valid-until, then "unconfirmed" (plain final status). nextRetryAt is never left empty while checking. */
 export async function checkBroadcast(env, o, h, fetchImpl = fetch, now = Date.now(), runs = 0) {
   const sig = o.execution && o.execution.signed;
-  if (o.status !== "checking" || !sig) return { done: true, reason: "not_checking" };
+  if ((o.status !== "checking" && o.status !== "unconfirmed") || !sig) return { done: true, reason: "not_checking" };
   const c = await chainCheck(sig, fetchImpl);
-  const n = ((o.execution.check && o.execution.check.n) || 0) + 1;
-  o.execution = { ...o.execution, check: { ...(o.execution.check || {}), n, at: new Date(now).toISOString(), state: c.state } };
+  const n = noteCheck(o, c, now);
   if (c.state === "moved") { await markWentOut(env, o, h, sig); return { done: true, reason: "went_out" }; }
-  if (c.state === "unchanged" && now / 1000 > sig.validUntil + 10) {
+  const settled = now / 1000 > sig.validUntil + BCAST.settleMarginSec;
+  if (c.state === "unchanged" && settled) {
     const web = viaWebOf(o);
-    const ap = web ? await approvalForRun(h, { ...o, execution: { ...o.execution, unsent: sig } }, now) : { valid: true };
-    if (web && !ap.valid) {
+    const ap = o.status === "unconfirmed" ? { valid: false, reason: "final" } : web ? await approvalForRun(h, { ...o, execution: { ...o.execution, unsent: sig } }, now) : { valid: true };
+    if (!ap.valid && (web || o.status === "unconfirmed")) {
       o.execution = { ...o.execution, unsent: { ...sig }, final: "expired", nextRetryAt: null, nextKind: null };
       h.setStatus(o, "failed", UNSENT_FINAL_MESSAGE);
       await h.saveOrder(env, o);
@@ -483,22 +598,26 @@ export async function checkBroadcast(env, o, h, fetchImpl = fetch, now = Date.no
     const auto = await parkUnsent(env, o, h, sig, web, o.execution.check && o.execution.check.code, now);
     return { done: !auto, reason: "not_sent_retrying" };
   }
-  // still unknown, or the signed message could still be accepted: never resend meanwhile, look again later
+  if (o.status === "unconfirmed") { o.updatedAt = new Date(now).toISOString(); await h.saveOrder(env, o); return { done: true, reason: "still_unconfirmed" }; }
+  // still unknown, or the signed message could still be accepted: never resend meanwhile, look again later (bounded)
+  const deadline = (sig.validUntil + BCAST.checkWindowSec) * 1000;
+  if (now >= deadline || runs >= BCAST.checkRunsCap) { await markUnconfirmed(env, o, h, sig, now); return { done: true, reason: "unconfirmed" }; }
   let at = now + BCAST.checkDelaysMs[Math.min(n, BCAST.checkDelaysMs.length - 1)];
-  if (c.state === "unchanged") at = Math.max(at, (sig.validUntil + 15) * 1000);
+  if (c.state === "unchanged") at = Math.max(at, (sig.validUntil + BCAST.settleMarginSec + 5) * 1000);
+  at = Math.min(at, deadline);
   let scheduled = false;
-  if (h.scheduleRetry && runs < RETRY_RUNS_CAP) { try { scheduled = !!(await h.scheduleRetry(o, at, "check")); } catch { scheduled = false; } }
-  o.execution.nextRetryAt = scheduled ? new Date(at).toISOString() : null; o.execution.nextKind = scheduled ? "check" : null;
+  if (h.scheduleRetry) { try { scheduled = !!(await h.scheduleRetry(o, at, "check")); } catch { scheduled = false; } }
+  o.execution.nextRetryAt = new Date(at).toISOString(); o.execution.nextKind = "check"; o.execution.check.scheduled = scheduled;
   o.message = CHECKING_MESSAGE; o.updatedAt = new Date(now).toISOString();
   await h.saveOrder(env, o);
-  return { done: !scheduled, reason: "still_checking" };
+  return { done: false, reason: "still_checking", scheduled };
 }
 
 /** Execute an approved order. helpers: {saveOrder, setStatus, spentToday, approvalStatus, markApprovalUsed, scheduleRetry?}. -> [body, status] */
 export async function executeTonBuy(env, cfg, o, list, viaWeb, h, fetchImpl = fetch, expectAddress = TON_ADDRESS) {
   if (o.status === "confirmed" || o.status === "failed" || o.status === "submitted") return [{ ok: o.status !== "failed", idempotent: true, order: o }, 200];
   const lockKey = "wallet:exec:" + o.id;
-  if (o.status === "checking") {   // reads the chain only; nothing is signed or sent from here
+  if (o.status === "checking" || o.status === "unconfirmed") {   // reads the chain only; nothing is signed or sent from here
     if (await env.OTP_KV.get(lockKey)) return [{ error: "in_progress" }, 409];
     await env.OTP_KV.put(lockKey, "1", { expirationTtl: 120 });
     try { const r = await checkBroadcast(env, o, h, fetchImpl); return [{ ok: o.status !== "failed", checking: o.status === "checking", reason: r.reason, order: o }, o.status === "checking" ? 202 : 200]; }
@@ -549,7 +668,7 @@ export async function executeTonBuy(env, cfg, o, list, viaWeb, h, fetchImpl = fe
     h.setStatus(o, "executing", viaWeb ? "Approved on the website (2FA)" : "Approved in chat");
     await h.saveOrder(env, o);
     const b = await broadcastSigned(signed, sig, fetchImpl);
-    o.execution = { ...o.execution, broadcast: { at: new Date().toISOString(), outcome: b.outcome, route: b.route || null, tried: b.tried.slice(-12) } };
+    o.execution = { ...o.execution, broadcast: { at: new Date().toISOString(), outcome: b.outcome, route: b.route || null, tried: b.tried.slice(-20) } };
     if (b.outcome === "sent") {
       o.txs = [...(o.txs || []), { chain: "ton", hash: signed.msgHash, status: "sent", at: new Date().toISOString(), url: TON_TX_URL + signed.msgHash, route: b.route }];
       o.execution = { ...o.execution, unsent: null, nextRetryAt: null, nextKind: null };

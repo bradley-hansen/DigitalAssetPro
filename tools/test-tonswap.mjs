@@ -178,7 +178,9 @@ assert.strictEqual(count(walletDown, "sendBoc"), 0); assert.match(o.message, /ra
 kv.clear(); o = awaitingOrder();
 ff = flaky(mockFetch(), [{ match: "sendBocReturnHash", status: 429 }]);
 [res, st] = await s.executeTonBuy(mkEnv(true), cfg, o, [], true, h, ff, testAddr);
-assert.strictEqual(st, 202, JSON.stringify(res)); assert.strictEqual(count(ff, "sendBocReturnHash"), 1); assert.strictEqual(count(ff, "blockchain/message"), 0);
+// (the wallet here is uninitialized, so a state read alone proves nothing went out: Orbs gets the same message (also 429 here), then TonAPI, which has no mock
+//  = network error = ambiguous -> never resent, "checking")
+assert.strictEqual(st, 202, JSON.stringify(res)); assert.strictEqual(count(ff, "toncenter.com/api/v2/sendBocReturnHash"), 1); assert.strictEqual(count(ff, "ton.access.orbs.network/1/mainnet/toncenter-api-v2/sendBocReturnHash"), 1); assert.strictEqual(count(ff, "blockchain/message"), 1);
 assert.ok(o.approvalUsed); assert.strictEqual(o.status, "checking"); assert.match(o.message, /NOT being sent again/);
 // executing twice at once: the lock refuses the second
 kv.set("wallet:exec:abcd1234", "1"); o = awaitingOrder();

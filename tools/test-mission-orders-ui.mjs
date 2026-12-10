@@ -60,3 +60,12 @@ console.log("mission order row wording ok");
   r = await run([[201, ok]]); assert.strictEqual(r.calls, 1);
   console.log("mission buy request retry ok");
 }
+// stuck-checking fix (dashboard.js v115): plain final statuses
+const unc = { status: "unconfirmed", message: "Not confirmed: the TON data services stayed rate limited, so the last check couldn't finish. As of the last successful read (3:45 PM ET) your TON wallet showed no send. It won't be sent or retried. Check your wallet before requesting again.", execution: { final: "unconfirmed" }, txs: [] };
+assert.deepStrictEqual(stonfiStatus(unc), ["Not confirmed, no send seen", "bad"]); assert.strictEqual(stonfiMsg(unc), unc.message);
+const exp2 = { status: "failed", message: "Didn't go through: the TON network stayed busy and never accepted the buy before your approval expired. Nothing was sent and no TON moved. Request the buy again.", execution: { final: "expired" }, txs: [] };
+assert.deepStrictEqual(stonfiStatus(exp2), ["Didn't go through", "bad"]);
+assert.deepStrictEqual(stonfiStatus({ status: "approved", execution: { unsent: { seqno: 0 }, nextRetryAt: "2026-12-10T21:00:00Z", nextKind: "expire" } }), ["Approved with 2FA, not sent yet", "wait"]);
+assert.deepStrictEqual(stonfiStatus({ status: "approved", execution: { unsent: { seqno: 0 }, nextRetryAt: "2026-12-10T21:00:00Z", nextKind: "retry" } }), ["Approved with 2FA, retrying…", "prog"]);
+assert.ok(/unconfirmed: \["Not confirmed", "bad"\]/.test(src), "WALLET_STATUS has the unconfirmed label");
+assert.ok(/o\.status === "checking" && \(!\(o\.execution && o\.execution\.nextRetryAt\)/.test(src), "dashboard asks for the read-only check when a check is overdue");

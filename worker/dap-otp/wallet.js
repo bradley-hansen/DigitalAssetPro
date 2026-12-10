@@ -110,7 +110,7 @@ const HARD = { maxTradeUsd: 100, maxDailyUsd: 250, slippagePct: 15 };   // confi
 const CFG_KEY = "wallet:config", LIST_KEY = "wallet:orders", POS_KEY = "wallet:positions", WATCH_KEY = "wallet:watchlist";
 const WATCH_SYMS = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "BTC", "CBBTC", "DOGE", "XRP", "TON", "MISSION", "USDAILY", "USDC"];
 const ACTIVE = ["executing", "approving", "submitted", "swapping"];          // "swapping": THORChain deposit confirmed, BTC not out yet
-const SPENT = ["executing", "approving", "submitted", "swapping", "confirmed", "refunded", "checking"];   // "checking": a signed $MISSION buy whose broadcast is being confirmed on chain (counted, to be safe)
+const SPENT = ["executing", "approving", "submitted", "swapping", "confirmed", "refunded", "checking", "unconfirmed"];   // "checking": a signed $MISSION buy whose broadcast is being confirmed on chain (counted, to be safe)
 
 export const routerIface = new Interface([
   "function swapExactETHForTokensSupportingFeeOnTransferTokens(uint256 amountOutMin, address[] path, address to, uint256 deadline) payable",
@@ -1651,7 +1651,7 @@ export function createWallet({ json, rateLimit }) {
     const o = list.find((x) => x.id === id);
     if (!o) return json({ error: "not_found" }, 404, cors);
     if (o.side === "send" && o.chain === "solana") return json({ ok: true, order: await checkSolSend(env, o) }, 200, cors);
-    if (o.kind === "stonfi" && o.status === "checking") {   // chain reads only; never signs or sends
+    if (o.kind === "stonfi" && (o.status === "checking" || o.status === "unconfirmed")) {   // chain reads only; never signs or sends
       await checkTonBroadcast(env, o, { saveOrder, setStatus, spentToday, approvalStatus, markApprovalUsed, scheduleRetry: (ord, at, kind) => scheduleTonRetry(env, ord.id, at, kind) });
       return json({ ok: true, order: o }, 200, cors);
     }

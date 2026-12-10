@@ -2536,6 +2536,7 @@ function stonfiMsg(o) {
     if (http) return `Failed: a TON network service returned an error (HTTP ${http[1]}).` + tail;
     return m ? `Failed: ${m.replace(/^Failed:\s*/i, "")}${/[.!?]$/.test(m) ? "" : "."}${tail}` : "Failed." + tail;
   }
+  if (o.status === "unconfirmed") return m || "Not confirmed: the TON wallet couldn't be read. It won't be sent or retried. Check your wallet before requesting again.";
   if (o.status === "confirmed") return o.filledQty != null ? `Received ${fmtCoins(o.filledQty)} MISSION in your TON wallet.` : (m || "Confirmed.");
   if (o.status === "submitted") return m || "Sent to STON.fi; waiting for the MISSION to arrive.";
   return m;
@@ -2544,8 +2545,9 @@ function stonfiStatus(o) {
   if (o.status === "failed" && o.execution && o.execution.final === "expired") return ["Didn't go through", "bad"];
   if (o.status === "failed" && /^http_\d{3}\b/.test(String(o.message || "")) && !(o.txs || []).some((t) => t && (t.status === "sent" || t.hash))) return ["Didn't go through", "bad"];
   const retrying = !!(o.execution && o.execution.nextRetryAt);   // the Worker is retrying it by itself after a busy TON data service
+  if (o.status === "unconfirmed") return ["Not confirmed, no send seen", "bad"];   // final: the check window ran out while the TON services stayed rate limited
   if (o.status === "checking") return ["Checking if it went out…", "wait"];   // signed, the network's answer was unclear: the Worker reads the chain, never resends
-  if (o.status === "approved" && o.execution && o.execution.unsent) return retrying ? ["Approved with 2FA, retrying…", "prog"] : ["Approved with 2FA, not sent yet", "wait"];
+  if (o.status === "approved" && o.execution && o.execution.unsent) return retrying && o.execution.nextKind !== "expire" ? ["Approved with 2FA, retrying…", "prog"] : ["Approved with 2FA, not sent yet", "wait"];
   if (o.status === "awaiting_approval") return apState(o) === "active" ? [retrying ? "Approved with 2FA, retrying…" : "Approved with 2FA, buying…", "prog"] : null;
   if (o.status === "approved" || o.status === "executing") return ["Approved with 2FA, buying…", "prog"];
   if (o.status === "submitted") return ["Sent, waiting for MISSION…", "wait"];
@@ -3666,7 +3668,7 @@ function initSwapSend() {
 
 const WALLET_STATUS = {
   awaiting_approval: ["Waiting for your approval", "wait"], approved: ["Approved", "ok"], executing: ["Sending…", "wait"], approving: ["Approving token…", "wait"],
-  submitted: ["Submitted", "wait"], checking: ["Checking…", "wait"], confirmed: ["Confirmed", "ok"], failed: ["Failed", "bad"], rejected: ["Rejected", "bad"], declined: ["Declined", "off"],
+  submitted: ["Submitted", "wait"], checking: ["Checking…", "wait"], unconfirmed: ["Not confirmed", "bad"], confirmed: ["Confirmed", "ok"], failed: ["Failed", "bad"], rejected: ["Rejected", "bad"], declined: ["Declined", "off"],
   canceled: ["Canceled", "off"], canceled_by_user: ["Canceled", "off"],
   swapping: ["Swapping on THORChain…", "wait"], refunded: ["Refunded", "off"],
 };
@@ -3682,6 +3684,13 @@ async function loadWalletOrders() {
       loadWalletOrders.settling = true;
       Promise.all(pend.map(async (o) => { try { await fetch(API + "/wallet/orders/" + encodeURIComponent(o.id) + "/check", { method: "POST", headers: await authHeaders() }); } catch { /* next load */ } }))
         .finally(() => { setTimeout(() => { loadWalletOrders.settling = false; }, 15000); });
+    }
+    // A $MISSION buy whose chain check is overdue (its alarm didn't run): ask the Worker for the same read-only check (never signs or sends).
+    const mpend = walletOrders.filter((o) => o.kind === "stonfi" && o.status === "checking" && (!(o.execution && o.execution.nextRetryAt) || Date.parse(o.execution.nextRetryAt) < nowMs() - 60000)).slice(0, 2);
+    if (mpend.length && !loadWalletOrders.tonChecking) {
+      loadWalletOrders.tonChecking = true;
+      Promise.all(mpend.map(async (o) => { try { await fetch(API + "/wallet/orders/" + encodeURIComponent(o.id) + "/check", { method: "POST", headers: await authHeaders() }); } catch { /* next load */ } }))
+        .finally(() => { setTimeout(() => { loadWalletOrders.tonChecking = false; }, 60000); });
     }
     // A THORChain BTC buy that's still on its way: ask the Worker to read its status (never signs anything).
     const tpend = walletOrders.filter((o) => o.kind === "thorchain" && (o.status === "submitted" || o.status === "swapping")).slice(0, 2);
