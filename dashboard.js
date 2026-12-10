@@ -2089,13 +2089,14 @@ function renderWalletDetail() {
   // Trade box: Buy / Sell / Swap for every wallet asset. Routes that don't exist are shown disabled with the reason.
   const routes = walletRoutes(a, wd.chain);
   const tb = $("wd-trade"); tb.hidden = false;
-  const direct = !a.native && routes.buy.ok;
+  const isMission = a.symbol === "MISSION";   // $MISSION is on TON and buys through STON.fi in its own Buy sheet
+  const direct = !a.native && routes.buy.ok && !isMission;
   const swapOnly = a.native && routes.swap.ok;
   $("wd-amount").hidden = !direct; $("wd-amt-label").hidden = !direct;
   if (direct) {
     const onChain = a.tradeChain === "bsc" ? "BSC" : a.tradeChain === "base" ? "Base" : "Ethereum";
     $("wd-trade-title").textContent = `Trade on ${onChain} (${a.tradeChain === "bsc" ? "PancakeSwap" : a.tradeChain === "base" ? "Uniswap V3" : "Uniswap"})`;
-  } else $("wd-trade-title").textContent = isBtcAsset(a) ? "Buy BTC with BNB or ETH (THORChain)" : swapOnly ? `Trade ${a.symbol} (${a.chain === "bsc" ? "PancakeSwap on BSC" : wd.chain === "base" && a.perChain ? "Uniswap V3 on Base" : "Uniswap on Ethereum"})` : "Trade";
+  } else $("wd-trade-title").textContent = isMission ? "Buy $MISSION (STON.fi on TON)" : isBtcAsset(a) ? "Buy BTC with BNB or ETH (THORChain)" : swapOnly ? `Trade ${a.symbol} (${a.chain === "bsc" ? "PancakeSwap on BSC" : wd.chain === "base" && a.perChain ? "Uniswap V3 on Base" : "Uniswap on Ethereum"})` : "Trade";
   const caps = v.caps || {};
   if (direct) {
     const gasCoin = a.tradeChain === "bsc" ? "BNB" : "ETH";
@@ -2118,7 +2119,7 @@ function renderWalletDetail() {
   setActBtn($("wd-swap"), routes.swap, wd.busy);
   setActBtn($("wd-send"), routes.send, wd.busy);
   setActBtn($("wd-recv"), routes.receive, wd.busy);
-  const note = $("wd-act-note"), why = actNote(routes);
+  const note = $("wd-act-note"), why = wdNoteFor(a, routes);
   note.textContent = why; note.hidden = !why;
   wd.routes = routes;
   renderWalletOrders();
@@ -2229,6 +2230,11 @@ function actNote(routes) {
   const reasons = [...new Set(["buy", "sell", "swap", "send", "receive"].map((k) => routes[k]).filter((r) => r && !r.ok).map((r) => r.reason))];
   return [routes.info, ...reasons].filter(Boolean).join(" ");
 }
+// $MISSION detail/chart windows: Buy (STON.fi) is on, so the note under the buttons lists only selling and sends.
+function wdNoteFor(a, routes) {
+  if (a && a.symbol === "MISSION") return [...new Set([routes.sell, routes.send].filter((r) => r && !r.ok).map((r) => r.reason))].join(" ");
+  return actNote(routes);
+}
 // The swap sheet tells assets apart by id: ETH on Base is "ETH@base" (same symbol as ETH on Ethereum).
 const swId = (x) => (x.native && x.chain === "base" ? x.symbol + "@base" : x.symbol);
 function swapAssetList() {
@@ -2276,7 +2282,7 @@ function walletRoutes(a, chain) {
   if (isTonAsset(a)) {   // TON and $MISSION: Receive works once there is a TON wallet; $MISSION Buy (STON.fi, pays TON) opens its sheet; nothing else moves or trades
     const m = no(`${a.symbol === "TON" ? "TON" : "MISSION"} trading isn't turned on yet.`);
     const buy = a.symbol === "MISSION" ? missionBuyRoute() : m;
-    return { buy, sell: a.symbol === "MISSION" ? no("Selling MISSION isn't turned on.") : m, swap: m, send: no(`${a.symbol === "TON" ? "TON" : "MISSION"} sends aren't turned on yet.`), receive: recvFor("ton") };
+    return { buy, sell: a.symbol === "MISSION" ? no("Selling MISSION isn't turned on yet.") : m, swap: m, send: no(`${a.symbol === "TON" ? "TON" : "MISSION"} sends aren't turned on yet.`), receive: recvFor("ton") };
   }
   if (a.symbol === "USDC") {   // USDC on Ethereum: held and received only; no trade route and no send route yet
     const m = no("USDC trading isn't turned on yet.");
@@ -6984,7 +6990,7 @@ function cmRenderActions() {
   }
   cm.routes = routes;
   setActBtn($("cm-buy"), routes.buy); setActBtn($("cm-sell"), routes.sell); setActBtn($("cm-swap"), routes.swap); setActBtn($("cm-send"), routes.send); setActBtn($("cm-recv"), routes.receive);
-  const note = $("cm-act-note"), why = actNote(routes); note.textContent = why; note.hidden = !why;
+  const note = $("cm-act-note"), why = wdNoteFor(cm.wallet ? walletAsset(sym) : null, routes); note.textContent = why; note.hidden = !why;   // $MISSION: same note as its detail window
 }
 
 function openChart(sym, asset, opts = {}) {
