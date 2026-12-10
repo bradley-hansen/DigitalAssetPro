@@ -80,10 +80,66 @@ async function getJsonRetry(url, fetchImpl, init, step) {
 }
 // plain words for what was being read when it failed
 export const STEP_TEXT = { "stonfi-simulate": "the STON.fi quote service", "ton-price": "the TON price service", "ton-balance": "the TON balance service", "wallet-state": "the TON wallet-status service (toncenter)", "wallet-seqno": "the TON wallet-status service (toncenter)" };
-export function transientMessage(e) {
+export function transientMessage(e, auto) {
   const code = e && e.status ? ` (HTTP ${e.status})` : "";
   const what = STEP_TEXT[e && e.step] || "a TON data service";
-  return `${what[0].toUpperCase()}${what.slice(1)} was busy or rate limited${code} before anything was signed or sent. Nothing was sent and no TON moved. Your approval stays valid until it expires; the buy will be retried.`;
+  return `${what[0].toUpperCase()}${what.slice(1)} was busy or rate limited${code} before anything was signed or sent. Nothing was sent and no TON moved. Your approval stays valid until it expires; ${auto ? "the buy is retrying automatically." : "the buy will be retried."}`;
+}
+
+// ---- automatic retry of a deferred, website-approved buy (Durable Object alarm; see guard.js) ----
+// After a transient failure BEFORE signing, the Worker retries the same order by itself: up to RETRY_MAX more runs, 20s / 60s / 2min / 4min apart, only while the
+// website approval is still valid and unused. If it never goes through, one last alarm at the approval's expiry marks the order "didn't go through" (nothing was sent).
+// Every guard lives in executeTonBuy and still applies to each run (KV lock, approval marked used right before the single broadcast, no broadcast retry, 2% quote check, caps, address pin).
+export const RETRY_DELAYS_MS = [20000, 60000, 120000, 240000];
+export const RETRY_MAX = RETRY_DELAYS_MS.length;
+export const RETRY_RUNS_CAP = 12;            // hard cap on alarm runs per order (counts the short in_progress waits too)
+export const EXPIRED_MESSAGE = "Didn't go through: the TON data services stayed busy or rate limited until your approval expired. Nothing was sent and no TON moved. Request the buy again.";
+/** Next alarm for a deferred order: a retry while attempts and approval time remain, otherwise the expiry check. -> {at, kind} or null (no valid approval) */
+export function nextRetry(o, now = Date.now()) {
+  const ap = o && o.approval;
+  if (!ap || ap.usedAt || !ap.expiresAt) return null;
+  const expires = Date.parse(ap.expiresAt);
+  const n = (o.execution && o.execution.autoRetries) || 0;
+  if (n < RETRY_MAX && now + RETRY_DELAYS_MS[n] < expires - 15000) return { at: now + RETRY_DELAYS_MS[n], kind: "retry" };
+  return { at: Math.max(now + 1000, expires + 2000), kind: "expire" };
+}
+/** Asks the order's own Durable Object instance to wake at `at` and run runTonRetry. Never throws. -> true when scheduled */
+export async function scheduleTonRetry(env, orderId, at, kind) {
+  try {
+    if (!env || !env.GEMINI_GUARD || !env.GEMINI_GUARD.idFromName) return false;
+    const stub = env.GEMINI_GUARD.get(env.GEMINI_GUARD.idFromName("ton-retry:" + orderId));
+    const r = await stub.fetch("https://guard/ton-retry", { method: "POST", body: JSON.stringify({ op: "ton_retry_schedule", orderId, at, kind }) });
+    return r.ok;
+  } catch { return false; }
+}
+/**
+ * Runs when the alarm fires. deps: {loadConfig, loadList, helpers (executeTonBuy's), fetchImpl?, now?}. -> {done, reason?}
+ * Re-checks everything from the stored order: nothing is trusted from the alarm payload except the order id.
+ */
+export async function runTonRetry(env, orderId, kind, runs, deps) {
+  const now = (deps.now || Date.now)();
+  const h = deps.helpers;
+  const list = await deps.loadList(env);
+  const o = list.find((x) => x.id === orderId);
+  if (!o || o.kind !== "stonfi" || (o.status !== "awaiting_approval" && o.status !== "approved")) return { done: true, reason: "not_pending" };
+  if (!o.approval || o.approval.usedAt) return { done: true, reason: "no_unused_approval" };
+  const st = await h.approvalStatus("wallet", o, now);
+  if (!st.valid) {
+    if (st.reason !== "expired") return { done: true, reason: st.reason };   // revoked / changed / used: nothing more to do
+    o.execution = { ...(o.execution || {}), final: "expired" };
+    h.setStatus(o, "failed", EXPIRED_MESSAGE);
+    await h.saveOrder(env, o);
+    return { done: true, reason: "expired" };
+  }
+  if (runs >= RETRY_RUNS_CAP) return { done: true, reason: "run_cap" };
+  if (kind === "expire") { await h.scheduleRetry(o, Date.parse(o.approval.expiresAt) + 2000, "expire"); return { done: false, reason: "not_expired_yet" }; }   // woke early: look again just after the expiry
+  // (nothing is saved before executeTonBuy runs: it saves the order itself on every path, so a stale copy can never overwrite a concurrent execution)
+  o.execution = { ...(o.execution || {}), autoRetries: ((o.execution && o.execution.autoRetries) || 0) + 1 };
+  const cfg = await deps.loadConfig(env);
+  const [res, status] = await executeTonBuy(env, cfg, o, list, true, h, deps.fetchImpl || fetch, deps.expectAddress);
+  if (status === 409 && res.error === "in_progress") { await h.scheduleRetry(o, now + 15000, "retry"); return { done: false, reason: "in_progress" }; }
+  if (status === 503 && res.error === "temporarily_unavailable") return { done: false, reason: "deferred_again" };   // executeTonBuy already scheduled the next alarm
+  return { done: true, reason: res.error || "executed", status };
 }
 
 // {kind:"stonfi", symbol:"MISSION", side:"buy", amountType:"dollars", amount}
@@ -270,11 +326,19 @@ export async function executeTonBuy(env, cfg, o, list, viaWeb, h, fetchImpl = fe
     // A transient read failure (429 / 5xx / network) BEFORE anything was signed or broadcast never fails the order: it stays awaiting approval with its approval intact
     // (until the 15 minutes run out) and a plain message, so the same execute call can simply be made again.
     if (!committed && isTransient(e)) {
-      const msg = transientMessage(e);
-      o.message = msg; o.updatedAt = new Date().toISOString();
-      o.execution = { attempts: ((o.execution && o.execution.attempts) || 0) + 1, lastError: { at: o.updatedAt, step: e.step || null, code: e.status ? "http_" + e.status : String((e && e.message) || e).slice(0, 60), retryable: true } };
+      o.updatedAt = new Date().toISOString();
+      o.execution = { ...(o.execution || {}), attempts: ((o.execution && o.execution.attempts) || 0) + 1, lastError: { at: o.updatedAt, step: e.step || null, code: e.status ? "http_" + e.status : String((e && e.message) || e).slice(0, 60), retryable: true } };
+      // A website-approved order retries by itself (Durable Object alarm); a chat-approved one has no stored approval, so it waits for the next execute call.
+      let auto = false;
+      if (viaWeb && h.scheduleRetry) {
+        const nx = nextRetry(o);
+        if (nx) { try { auto = !!(await h.scheduleRetry(o, nx.at, nx.kind)); } catch { auto = false; } }
+        if (auto) o.execution.nextRetryAt = new Date(nx.at).toISOString(), o.execution.nextKind = nx.kind;
+      }
+      const msg = transientMessage(e, auto);
+      o.message = msg;
       await h.saveOrder(env, o);
-      return [{ error: "temporarily_unavailable", retryable: true, step: e.step || null, message: msg, order: o }, 503];
+      return [{ error: "temporarily_unavailable", retryable: true, autoRetry: auto, step: e.step || null, message: msg, order: o }, 503];
     }
     const msg = String((e && e.message) || e).slice(0, 160);
     const sent = (o.txs || []).some((x) => x.status === "sent");

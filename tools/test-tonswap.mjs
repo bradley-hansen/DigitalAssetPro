@@ -186,3 +186,124 @@ noBal.calls = fb.calls;
 [res, st] = await s.executeTonBuy(mkEnv(true), cfg, o, [], true, h, noBal, testAddr);
 assert.strictEqual(st, 503); assert.strictEqual(o.status, "awaiting_approval"); assert.match(o.message, /balance service/);
 console.log("rate-limit retry tests ok");
+
+// ---- automatic retry of a deferred, website-approved buy (mocks only) ----
+{
+  const { orderHash } = await import("../worker/dap-otp/approval-core.js");
+  const { GeminiGuard } = await import("../worker/dap-otp/guard.js");
+  const mkOrder = async (minsLeft = 14) => {
+    const o = { id: "wo_auto1234", kind: "stonfi", symbol: "MISSION", side: "buy", chain: "ton", amount: 5, amountType: "dollars", status: "awaiting_approval", source: "dashboard", stonfi: { createdQuote: s.snap(pr.plan) }, txs: [] };
+    o.approval = { approvedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + minsLeft * 60000).toISOString(), method: "2fa", factor: "totp", by: "u", usedAt: null };
+    o.approval.hash = await orderHash("wallet", o);
+    return o;
+  };
+  const sched = []; let store = null;
+  const mkH = (o) => ({ saveOrder: async (_e, x) => { store = JSON.parse(JSON.stringify(x)); }, setStatus: (x, st, m) => { x.status = st; x.message = m; }, spentToday: () => 0,
+    approvalStatus: (await_ => async (v, x, now = Date.now()) => { const a = x.approval; if (!a) return { valid: false, reason: "none" }; if (a.usedAt) return { valid: false, reason: "used" }; if (now >= Date.parse(a.expiresAt)) return { valid: false, reason: "expired" }; return { valid: true }; })(0),
+    markApprovalUsed: (x) => { x.approval.usedAt = new Date().toISOString(); },
+    scheduleRetry: async (_x, at, kind) => { sched.push({ at, kind }); return true; } });
+  const down = () => flaky(mockFetch(), [{ match: "api.ston.fi", status: 429 }]);
+  const listOf = (o) => ({ loadConfig: async () => cfg, loadList: async () => [o] });
+  const envOf = (o) => mkEnv(true);
+
+  // a) first (chat-less, website-approved) execute defers and schedules the first retry ~20s out; a chat-approved one does not schedule
+  kv.clear(); sched.length = 0;
+  let o1 = await mkOrder(); let h1 = mkH(o1);
+  let t0 = Date.now();
+  [res, st] = await s.executeTonBuy(envOf(), cfg, o1, [], true, h1, down(), testAddr);
+  assert.strictEqual(st, 503); assert.ok(res.autoRetry); assert.strictEqual(sched.length, 1); assert.strictEqual(sched[0].kind, "retry");
+  assert.ok(sched[0].at - t0 >= 19000 && sched[0].at - t0 < 40000);
+  assert.match(o1.message, /retrying automatically/); assert.strictEqual(o1.status, "awaiting_approval"); assert.strictEqual(o1.approval.usedAt, null);
+  sched.length = 0; kv.clear();
+  let oc = await mkOrder(); [res, st] = await s.executeTonBuy(envOf(), cfg, oc, [], false, mkH(oc), down(), testAddr);
+  assert.strictEqual(st, 503); assert.ok(!res.autoRetry); assert.strictEqual(sched.length, 0); assert.match(oc.message, /will be retried/);
+
+  // b) alarm runs while the service stays down: 4 retries (60s, 2min, 4min delays after the first), then the expiry alarm; never a send
+  kv.clear(); sched.length = 0; store = null;
+  let o = await mkOrder(); let h2 = mkH(o); let fdown = down();
+  await s.executeTonBuy(envOf(), cfg, o, [], true, h2, fdown, testAddr);
+  const delays = [sched.pop()];
+  for (let run = 1; run <= 6; run++) {
+    const last = delays[delays.length - 1]; if (last.kind === "expire") break;
+    sched.length = 0; o = JSON.parse(JSON.stringify(store));
+    const r = await s.runTonRetry(envOf(), o.id, last.kind, run, { ...listOf(o), helpers: mkH(o), fetchImpl: fdown });
+    assert.strictEqual(r.reason, "deferred_again"); delays.push(sched.pop());
+  }
+  assert.deepStrictEqual(delays.map((d) => d.kind), ["retry", "retry", "retry", "retry", "expire"]);
+  assert.strictEqual(store.execution.autoRetries, 4); assert.ok(delays[4].at >= Date.parse(store.approval.expiresAt) + 1900);
+  assert.ok(delays[4].at > delays[3].at); assert.strictEqual(count(fdown, "sendBoc"), 0); assert.strictEqual(store.approval.usedAt, null); assert.strictEqual(store.status, "awaiting_approval");
+  // the expiry alarm firing early just re-arms; once the approval has really expired the order is marked, nothing sent
+  sched.length = 0; o = JSON.parse(JSON.stringify(store));
+  let r = await s.runTonRetry(envOf(), o.id, "expire", 6, { ...listOf(o), helpers: mkH(o), fetchImpl: fdown });
+  assert.strictEqual(r.reason, "not_expired_yet"); assert.strictEqual(sched[0].kind, "expire");
+  o.approval.expiresAt = new Date(Date.now() - 1000).toISOString();
+  r = await s.runTonRetry(envOf(), o.id, "expire", 7, { ...listOf(o), helpers: mkH(o), fetchImpl: fdown });
+  assert.strictEqual(r.reason, "expired"); assert.strictEqual(store.status, "failed"); assert.strictEqual(store.message, s.EXPIRED_MESSAGE);
+  assert.match(store.message, /Didn't go through.*Nothing was sent.*Request the buy again/); assert.strictEqual(store.execution.final, "expired"); assert.strictEqual(store.approval.usedAt, null); assert.strictEqual(count(fdown, "sendBoc"), 0);
+
+  // c) the service recovers on a retry: sent exactly once, approval used; a later alarm does nothing
+  kv.clear(); sched.length = 0; o = await mkOrder(); await s.executeTonBuy(envOf(), cfg, o, [], true, mkH(o), down(), testAddr);
+  const good = mockFetch();
+  // recovery with the matching test address (signing needs the test seed's own address): a retry that finds the services back sends exactly once
+  o = await mkOrder(); await s.executeTonBuy(envOf(), cfg, o, [], true, mkH(o), down(), testAddr);
+  o = JSON.parse(JSON.stringify(store)); const g2 = mockFetch(); const hh = mkH(o);
+  r = await s.runTonRetry(envOf(), o.id, "retry", 1, { ...listOf(o), helpers: hh, fetchImpl: g2, expectAddress: testAddr });
+  assert.strictEqual(r.status, 200); assert.strictEqual(count(g2, "sendBoc"), 1); assert.ok(o.approval.usedAt); assert.strictEqual(o.status, "submitted");
+  const after = JSON.parse(JSON.stringify(store));
+  r = await s.runTonRetry(envOf(), after.id, "retry", 2, { ...listOf(after), helpers: mkH(after), fetchImpl: g2 });
+  assert.strictEqual(r.reason, "not_pending"); assert.strictEqual(count(g2, "sendBoc"), 1);
+
+  // d) stops quietly when the approval was revoked / used, when it is not a pending MISSION order, and at the run cap
+  o = await mkOrder(); delete o.approval;
+  assert.strictEqual((await s.runTonRetry(envOf(), o.id, "retry", 1, { ...listOf(o), helpers: mkH(o), fetchImpl: down() })).reason, "no_unused_approval");
+  o = await mkOrder(); o.status = "canceled";
+  assert.strictEqual((await s.runTonRetry(envOf(), o.id, "retry", 1, { ...listOf(o), helpers: mkH(o), fetchImpl: down() })).reason, "not_pending");
+  o = await mkOrder();
+  assert.strictEqual((await s.runTonRetry(envOf(), o.id, "retry", s.RETRY_RUNS_CAP, { ...listOf(o), helpers: mkH(o), fetchImpl: down() })).reason, "run_cap");
+  o = await mkOrder(); o.amount = 6;   // order changed after approval -> hash mismatch: never retried
+  o.approval.expiresAt = o.approval.expiresAt;
+  const hchg = mkH(o); hchg.approvalStatus = async (v, x) => (x.approval.hash === (await orderHash(v, x)) ? { valid: true } : { valid: false, reason: "changed" });
+  assert.strictEqual((await s.runTonRetry(envOf(), o.id, "retry", 1, { ...listOf(o), helpers: hchg, fetchImpl: down() })).reason, "changed");
+  // another execution holds the lock: wait 15s, no state written
+  kv.set("wallet:exec:wo_auto1234", "1"); sched.length = 0; store = null; o = await mkOrder();
+  r = await s.runTonRetry(envOf(), o.id, "retry", 1, { ...listOf(o), helpers: mkH(o), fetchImpl: good });
+  assert.strictEqual(r.reason, "in_progress"); assert.strictEqual(sched[0].kind, "retry"); assert.strictEqual(store, null); kv.clear();
+
+  // e) cap arithmetic: late in the approval window there is no retry left, only the expiry alarm
+  assert.strictEqual(s.nextRetry({ approval: { usedAt: null, expiresAt: new Date(Date.now() + 10000).toISOString() } }).kind, "expire");
+  assert.strictEqual(s.nextRetry({ approval: { usedAt: "x", expiresAt: new Date(Date.now() + 600000).toISOString() } }), null);
+  assert.strictEqual(s.nextRetry({ execution: { autoRetries: 4 }, approval: { usedAt: null, expiresAt: new Date(Date.now() + 600000).toISOString() } }).kind, "expire");
+
+  // f) the Durable Object: schedule op sets one alarm (bad jobs refused); alarm() consumes the job, runs the retry on the stored order, re-arms
+  const mem = new Map(); let alarmAt = null;
+  const state = { storage: { get: async (k) => mem.get(k), put: async (k, v) => { mem.set(k, v); }, delete: async (k) => { mem.delete(k); }, setAlarm: async (t) => { alarmAt = t; } } };
+  const kv2 = new Map();
+  const env2 = { OTP_KV: { get: async (k) => kv2.get(k) || null, put: async (k, v) => kv2.set(k, v), delete: async (k) => kv2.delete(k) }, TON_WALLET_MNEMONIC: TEST };
+  const dobj = new GeminiGuard(state, env2);
+  const post = (b) => dobj.fetch(new Request("https://guard/x", { method: "POST", body: JSON.stringify(b) }));
+  assert.strictEqual((await post({ op: "ton_retry_schedule", orderId: "bad id", at: Date.now() + 1000, kind: "retry" })).status, 400);
+  assert.strictEqual((await post({ op: "ton_retry_schedule", orderId: "wo_auto1234", at: Date.now() + 3 * 3600000, kind: "retry" })).status, 400);
+  assert.strictEqual((await post({ op: "ton_retry_schedule", orderId: "wo_auto1234", at: Date.now() + 20000, kind: "sell" })).status, 400);
+  assert.strictEqual(alarmAt, null);
+  assert.strictEqual((await post({ op: "ton_retry_schedule", orderId: "wo_auto1234", at: Date.now() + 20000, kind: "retry" })).status, 200);
+  assert.ok(alarmAt > Date.now() + 15000);
+  const real = globalThis.fetch; const downAll = flaky(mockFetch(), [{ match: "api.ston.fi", status: 429 }]);
+  globalThis.fetch = downAll;
+  try {
+    o = await mkOrder(); o.id = "wo_auto1234"; o.approval.hash = await orderHash("wallet", o);
+    const keyName = "wallet:orders"; kv2.set(keyName, JSON.stringify([o]));
+    alarmAt = null; await dobj.alarm();
+    assert.ok(alarmAt > Date.now() + 40000, "re-armed for the next retry (~60s)");
+    const stored = JSON.parse(kv2.get(keyName))[0];
+    assert.strictEqual(stored.status, "awaiting_approval"); assert.strictEqual(stored.execution.autoRetries, 1); assert.strictEqual(stored.approval.usedAt, null);
+    assert.strictEqual(mem.get("tonRetry").kind, "retry"); assert.strictEqual(mem.get("tonRetryRuns"), 1);
+    // approval expired by the time the alarm fires -> marked, no re-arm
+    stored.approval.expiresAt = new Date(Date.now() - 5000).toISOString(); kv2.set(keyName, JSON.stringify([stored]));
+    mem.set("tonRetry", { orderId: "wo_auto1234", kind: "expire", at: Date.now() }); alarmAt = null; await dobj.alarm();
+    const fin = JSON.parse(kv2.get(keyName))[0];
+    assert.strictEqual(fin.status, "failed"); assert.strictEqual(fin.message, s.EXPIRED_MESSAGE); assert.strictEqual(alarmAt, null); assert.ok(!mem.has("tonRetry"));
+    assert.strictEqual(count(downAll, "sendBoc"), 0);
+    await dobj.alarm();   // no job: nothing happens, never throws
+  } finally { globalThis.fetch = real; }
+  console.log("auto-retry tests ok");
+}

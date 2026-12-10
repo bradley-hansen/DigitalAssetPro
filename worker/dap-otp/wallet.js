@@ -49,7 +49,7 @@
 import { Transaction, Interface, getAddress, computeAddress, SigningKey, secp256k1 } from "./ethers-lite.js";
 import { postSignedWebhook } from "./orders.js";
 import { approvalStatus, markApprovalUsed } from "./approval-core.js";
-import { validateTonBuyOrder, planTonBuy, executeTonBuy, settleTonBuy, tonBuyState, snap as tonSnap, compareTonQuote } from "./tonswap.js";
+import { validateTonBuyOrder, planTonBuy, executeTonBuy, settleTonBuy, tonBuyState, snap as tonSnap, compareTonQuote, scheduleTonRetry, runTonRetry } from "./tonswap.js";
 import { createBtcRoutes } from "./btc.js";
 import { BASE_V3, quoteBest, buildV3Swap, buildV3Approve, assertV3Allowed } from "./baseswap.js";
 import { createXrpRoutes } from "./xrp.js";
@@ -662,6 +662,11 @@ function setupState(env, cfg) {
 }
 
 // Shared with solsend.js (Solana sends).
+/** Alarm entry for a deferred, website-approved $MISSION buy (called by the order's Durable Object; `schedule(at, kind)` sets that object's next alarm). */
+export async function tonRetryAlarm(env, orderId, kind, runs, schedule) {
+  const helpers = { saveOrder, setStatus, spentToday, approvalStatus, markApprovalUsed, scheduleRetry: (_o, at, k) => schedule(at, k) };
+  return runTonRetry(env, orderId, kind, runs, { loadConfig, loadList, helpers });
+}
 export { spentToday, setStatus, saveOrder, loadAllow, fromAmount, etDate, nativeUsd as nativeUsdPx };
 // Shared with thorswap.js (THORChain BTC buys).
 export { nativeBalance as nativeBalancePub, gasPriceWei as gasPriceWeiPub };
@@ -1578,7 +1583,7 @@ export function createWallet({ json, rateLimit }) {
     if (!o) return setupState(env, cfg).ready ? json({ error: "not_found" }, 404, cors) : json({ error: "wallet_not_set_up", setup: setupState(env, cfg) }, 409, cors);
     if (o.kind === "stonfi") {
       // $MISSION buy on STON.fi: approval, caps, TON reserve, pinned router/pool, fresh-quote check, key-address match, KV lock — all in tonswap.js.
-      const [res, st] = await executeTonBuy(env, cfg, o, list, viaWeb, { saveOrder, setStatus, spentToday, approvalStatus, markApprovalUsed });
+      const [res, st] = await executeTonBuy(env, cfg, o, list, viaWeb, { saveOrder, setStatus, spentToday, approvalStatus, markApprovalUsed, scheduleRetry: (ord, at, kind) => scheduleTonRetry(env, ord.id, at, kind) });
       return json(res, st, cors);
     }
     if (o.side === "send" && o.chain === "solana") {

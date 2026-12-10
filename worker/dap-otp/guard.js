@@ -14,6 +14,7 @@
 //   sends      {orderId: {day, usd, state, at}} Solana sends: one claim per order ever (never re-sent), atomic $/day cap
 // Spend counts pending + spent entries; entries are released (spend freed) when the order is
 // declined / rejected / failed / canceled / canceled_by_user.
+import { tonRetryAlarm } from "./wallet.js";
 const DAY_MS = 86400000;
 const PENDING = ["awaiting_approval", "approved"];
 const SPENT = ["awaiting_robinhood_app", "placed", "partially_filled", "filled"];
@@ -21,11 +22,31 @@ const RELEASED = ["declined", "rejected", "failed", "canceled", "canceled_by_use
 const r2 = (n) => Math.round(n * 100) / 100;
 
 export class GeminiGuard {
-  constructor(state) { this.state = state; }
+  constructor(state, env) { this.state = state; this.env = env; }
+
+  // $MISSION buy retries: a SEPARATE instance per order (idFromName("ton-retry:<orderId>")), so none of this touches the Gemini ledger state above.
+  // One alarm at a time; the alarm only calls tonRetryAlarm, which re-reads the order and re-checks the website approval before doing anything.
+  async tonRetrySchedule(b) {
+    const now = Date.now(), at = Number(b.at);
+    if (!/^[A-Za-z0-9_]{4,64}$/.test(String(b.orderId)) || !["retry", "expire"].includes(b.kind) || !Number.isFinite(at) || at > now + 20 * 60000) return Response.json({ ok: false, error: "bad_job" }, { status: 400 });
+    await this.state.storage.put("tonRetry", { orderId: String(b.orderId), kind: b.kind, at });
+    await this.state.storage.setAlarm(Math.max(at, now + 1000));
+    return Response.json({ ok: true, at });
+  }
+  async alarm() {
+    const job = await this.state.storage.get("tonRetry");
+    if (!job) return;
+    await this.state.storage.delete("tonRetry");   // consumed first: a platform alarm retry can never run the same job twice
+    const runs = ((await this.state.storage.get("tonRetryRuns")) || 0) + 1;
+    await this.state.storage.put("tonRetryRuns", runs);
+    const schedule = async (at, kind) => { await this.state.storage.put("tonRetry", { orderId: job.orderId, kind, at }); await this.state.storage.setAlarm(Math.max(at, Date.now() + 1000)); return true; };
+    try { await tonRetryAlarm(this.env, job.orderId, job.kind, runs, schedule); } catch (e) { console.error("ton retry alarm", String((e && e.message) || e).slice(0, 120)); }
+  }
 
   async fetch(request) {
     let b;
     try { b = await request.json(); } catch { return Response.json({ ok: false, error: "bad_body" }, { status: 400 }); }
+    if (b && b.op === "ton_retry_schedule") return this.tonRetrySchedule(b);
     const now = Date.now();
     const s = (await this.state.storage.get("s")) || {};
     s.ledger = s.ledger || []; s.orderIdem = s.orderIdem || {}; s.cool = s.cool || {}; s.idem = s.idem || {}; s.auto = s.auto || {};

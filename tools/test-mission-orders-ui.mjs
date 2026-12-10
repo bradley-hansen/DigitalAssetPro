@@ -20,4 +20,11 @@ active = true; assert.deepStrictEqual(stonfiStatus({ status: "awaiting_approval"
 assert.strictEqual(stonfiStatus({ status: "failed" }), null);
 // a retryable pre-broadcast message from the Worker is shown as is while the order still waits
 assert.match(stonfiMsg({ status: "awaiting_approval", message: "The STON.fi quote service was busy…" }), /^The STON\.fi quote service/);
+// auto-retry states from the Worker
+const exp = { status: "failed", message: "Didn't go through: the TON data services stayed busy or rate limited until your approval expired. Nothing was sent and no TON moved. Request the buy again.", execution: { final: "expired" }, txs: [] };
+assert.strictEqual(stonfiMsg(exp), exp.message);
+assert.deepStrictEqual(stonfiStatus(exp), ["Didn't go through", "bad"]);
+active = true;
+assert.deepStrictEqual(stonfiStatus({ status: "awaiting_approval", execution: { nextRetryAt: "2026-12-10T18:00:00Z" } }), ["Approved with 2FA, retrying…", "prog"]);
+assert.deepStrictEqual(stonfiStatus({ status: "awaiting_approval", execution: { attempts: 1 } }), ["Approved with 2FA, buying…", "prog"]);
 console.log("mission order row wording ok");

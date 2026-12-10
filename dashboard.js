@@ -2513,6 +2513,7 @@ const MB_OPEN_STATES = ["awaiting_approval", "approved", "executing", "submitted
 function stonfiMsg(o) {
   const m = String(o.message || "");
   const sentTx = (o.txs || []).some((t) => t && (t.status === "sent" || t.hash));
+  if (o.status === "failed" && o.execution && o.execution.final === "expired") return m;   // the Worker's own plain sentence: didn't go through, nothing sent, request again
   if (o.status === "failed") {
     const http = /^http_(\d{3})\b/.exec(m);
     const tail = sentTx ? " Check the transaction link before trying again." : " Nothing was sent.";
@@ -2524,7 +2525,9 @@ function stonfiMsg(o) {
   return m;
 }
 function stonfiStatus(o) {
-  if (o.status === "awaiting_approval") return apState(o) === "active" ? ["Approved with 2FA, buying…", "prog"] : null;
+  if (o.status === "failed" && o.execution && o.execution.final === "expired") return ["Didn't go through", "bad"];
+  const retrying = !!(o.execution && o.execution.nextRetryAt);   // the Worker is retrying it by itself after a busy TON data service
+  if (o.status === "awaiting_approval") return apState(o) === "active" ? [retrying ? "Approved with 2FA, retrying…" : "Approved with 2FA, buying…", "prog"] : null;
   if (o.status === "approved" || o.status === "executing") return ["Approved with 2FA, buying…", "prog"];
   if (o.status === "submitted") return ["Sent, waiting for MISSION…", "wait"];
   return null;
