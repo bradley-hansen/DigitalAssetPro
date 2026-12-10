@@ -2,7 +2,7 @@
 // Robinhood MCP sales are not included. Nothing here is tax advice or an IRS form.
 import { watchUser, signOutUser } from "./auth.js?v=56";
 import { requireSecondFactor, mfaHeaders, mfaMessage, API } from "./twofa.js?v=56";
-import { fillMissionEntry } from "./mission-price.js?v=1";
+import { fillMissionEntry } from "./mission-price.js?v=2";
 import {
   buildTaxReport, csvFromReport, printSummaryHtml, parseCoinTrackerCsv,
   turboTaxCsvFromReport, turboTaxCsvFromViewOnly, viewOnlyCard, moneyText, splitBtcWallet, etDateLabel,

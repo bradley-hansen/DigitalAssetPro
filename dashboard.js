@@ -7,7 +7,7 @@ import { watchUser, signOutUser } from "./auth.js?v=55";
 import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi, passkeySupported, passkeySecondFactor } from "./twofa.js?v=55";
 import { initCoinbase } from "./coinbase-pay.js?v=55";
 import { loadAvatar } from "./account.js?v=55";
-import { missionLastTrade, fillMissionEntry, cleanThinCandles } from "./mission-price.js?v=1";
+import { missionLastTrade, fillMissionEntry, cleanThinCandles } from "./mission-price.js?v=2";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
