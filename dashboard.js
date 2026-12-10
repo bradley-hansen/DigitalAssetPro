@@ -1384,6 +1384,15 @@ function assetQtyOnChain(a, chain) {
 }
 function assetValueOnChain(a, chain, qty) {
   if (chain === "ton" && !isTonAsset(a)) { const n = (a.networks || []).find((x) => x.chain === "ton" && x.supported); return n && n.value != null ? n.value : null; }   // BabyDoge on TON: its own pool's price, never the BSC price
+  if (chain === "all" && !isTonAsset(a) && qty != null) {   // All networks: the TON part at its own value, the rest at the coin's price
+    const n = (a.networks || []).find((x) => x.chain === "ton" && x.supported && Number(x.qty) > 0);
+    if (n) {
+      if (n.value == null) return null;
+      const restQ = Math.max(0, Number(qty) - Number(n.qty));
+      const restV = a.priceUsd != null && Number(a.priceUsd) > 0 ? restQ * Number(a.priceUsd) : (a.value != null ? Number(a.value) - Number(n.value) : null);
+      return restV == null ? null : Math.round((restV + Number(n.value)) * 100) / 100;
+    }
+  }
   if ((a.symbol === "BTC" || a.chain === "bitcoin" || a.chain === "btc") && a.value != null && Number.isFinite(Number(a.value))) return a.value;
   if (qty != null && a.priceUsd != null && Number.isFinite(Number(a.priceUsd))) {
     const v = Math.round(Number(qty) * Number(a.priceUsd) * 100) / 100;
@@ -2007,7 +2016,7 @@ function openWalletDetail(sym) {
   if (!walletView || !walletView.address) { toast(WALLET_SETUP_MSG); return; }
   const a = walletAsset(sym);
   if (!a) return;
-  const viewChain = a.native && a.perChain && a.perChain[walletChain] ? walletChain : null;     // open ETH on the network picked in the Wallet dropdown
+  const viewChain = a.native && a.perChain && a.perChain[walletChain] ? walletChain : walletChain === "ton" && !isTonAsset(a) && hasTonNet(a) ? "ton" : null;     // open ETH on the network picked in the Wallet dropdown; BabyDoge on TON in the TON view
   Object.assign(wd, { open: true, sym, chain: viewChain || (a.native ? a.chain : a.tradeChain || (a.networks && a.networks[0] && a.networks[0].chain)) });
   $("wd-amount").value = "";
   $("wd-msg").hidden = true;
