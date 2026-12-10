@@ -10,22 +10,33 @@ assert.strictEqual(t.tonRaw("UQDSLOFVamNZzdy4LulclcCBEFkRReZ7WscBCLAw3Pg53h3h"),
 assert.ok(!t.isValidTonAddress("EQDSLOFVamNZzdy4LulclcCBEFkRReZ7WscBCLAw3Pg53kAj"), "bad checksum");
 assert.ok(!t.isValidTonAddress("0x577793c3771a91422534f7d7568161E80168db83") && !t.isValidTonAddress(""));
 
-// no wallet yet: nothing is fetched, no balance is invented
-assert.strictEqual(t.TON_ADDRESS, null);
+// configured address (Bradley's brand-new, uninitialized wallet): TonAPI says nonexist / balance 0 / no jetton wallet / no events -> 0 and empty history
+const MY = "UQAExTFNcDwWPiWBOQQ5rIokcQfrWfTZ3ctUV-vjYt_NtCDt";
+assert.strictEqual(t.TON_ADDRESS, MY);
+assert.ok(t.isValidTonAddress(MY));
+assert.strictEqual(t.tonRaw(MY), "0:04c5314d703c163e2581390439ac8a247107eb59f4d9ddcb5457ebe362dfcdb4");
 let calls = [];
 const env = { OTP_KV: { get: async () => null, put: async () => {} } };
 const f = async (url) => {
   calls.push(url);
-  const ok = (j) => ({ ok: true, status: 200, json: async () => j });
+  const ok = (j) => ({ ok: true, status: 200, json: async () => ({ ...j }) });
   if (url.includes("coinbase.com")) return ok({ price: "0.77" });
   if (url.includes("token_price")) return ok({ [t.MISSION_MASTER]: { usd: 8.238e-9, last_updated_at: 1778065380 } });
+  if (url.includes("tonapi.io") && url.includes("/jettons/")) return { ok: false, status: 404, json: async () => ({ error: "no jetton wallet" }) };
+  if (url.includes("tonapi.io") && url.includes("/events")) return ok({ events: [], next_from: 0 });
+  if (url.includes("tonapi.io")) return ok({ address: t.tonRaw(MY), balance: 0, last_activity: 0, status: "nonexist", is_wallet: true });
   throw new Error("unexpected " + url);
 };
 const v = await t.readTonView(env, f);
-assert.strictEqual(v.configured, false); assert.strictEqual(v.address, null); assert.strictEqual(v.noWalletMessage, "No TON wallet yet");
-assert.strictEqual(v.ton.qty, null); assert.strictEqual(v.mission.qty, null); assert.strictEqual(v.ton.valueUsd, null); assert.strictEqual(v.mission.valueUsd, null);
-assert.strictEqual(v.ton.priceUsd, 0.77); assert.strictEqual(v.mission.priceUsd, 8.238e-9); assert.strictEqual(v.mission.priceStale, true); assert.strictEqual(v.sendEnabled, false);
-assert.ok(!calls.some((u) => u.includes("tonapi.io")), "no TonAPI read without an address");
+assert.strictEqual(v.configured, true); assert.strictEqual(v.address, MY); assert.strictEqual(v.noWalletMessage, null);
+assert.strictEqual(v.ton.qty, 0); assert.strictEqual(v.mission.qty, 0); assert.strictEqual(v.ton.valueUsd, 0); assert.deepStrictEqual(v.errors, []);
+assert.strictEqual(v.mission.valueUsd, null); assert.strictEqual(v.mission.priceStale, true);   // stale quote: no dollar value is made from it
+assert.strictEqual(v.ton.priceUsd, 0.77); assert.strictEqual(v.mission.priceUsd, 8.238e-9); assert.strictEqual(v.sendEnabled, false); assert.strictEqual(v.stale, false);
+assert.ok(calls.some((u) => u.includes("tonapi.io/v2/accounts/" + MY)), "reads the configured address");
+assert.deepStrictEqual(await t.fetchTonRows(MY, { TON: 0.77 }, f), []);
+// an events 404 (address unknown to TonAPI) also reads as empty history, not an error
+assert.deepStrictEqual(await t.fetchTonRows(MY, {}, async () => ({ ok: false, status: 404, json: async () => ({}) })), []);
+await assert.rejects(() => t.fetchTonRows(MY, {}, async () => ({ ok: false, status: 500, json: async () => ({}) })));
 
 // MISSION price staleness
 const now = Date.parse("2026-12-09T12:00:00Z");

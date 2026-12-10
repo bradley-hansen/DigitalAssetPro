@@ -1,14 +1,14 @@
 // TON network (VIEW ONLY): the TON coin and the $MISSION jetton (MissionPawsible). Balance, price and on-chain history for the owner's TON address.
-// There is NO key, NO signing and NO send path here, and nothing in this module reads or stores a secret. Bradley has no TON wallet yet:
-// TON_ADDRESS stays null until he makes one (tools/new-ton-wallet.js, offline) and sends the public address. While it is null the dashboard shows
-// "No TON wallet yet" and this module never invents a balance.
+// There is NO key, NO signing and NO send path here, and nothing in this module reads or stores a secret. TON_ADDRESS is the public address Bradley
+// made offline (tools/new-ton-wallet.js). A brand-new address TonAPI has never seen ("nonexist") reads as 0 TON / 0 MISSION with empty history.
+// If TON_ADDRESS were ever null the dashboard would show "No TON wallet yet" and this module would not invent a balance.
 //
 // $MISSION jetton master (verified 2026-12-09): EQDDhgqmuh16lpAaTvAqzQ-zo7_HqjrUNJxmIhFeXwVUSUAe  (raw 0:c3860aa6ba1d7a96901a4ef02acd0fb3a3bfc7aa3ad4349c6622115e5f055449)
 //   evidence: TonAPI whitelist-verified jetton_master "MissionPawssible / MISSION", 9 decimals, admin = zero address (renounced), 1,756 holders;
 //   Tonviewer + Tonscan show the same master; KuCoin and Gate listing posts name this contract; CoinDesk, cexorer and tonqco/ton-assets list it.
 // Sources: balance/history TonAPI (public); TON price Coinbase TON-USD -> Kraken -> CoinGecko; MISSION price CoinGecko on-chain token price.
 
-export const TON_ADDRESS = null;   // set to Bradley's public TON address once he has one (friendly form, EQ…/UQ…)
+export const TON_ADDRESS = "UQAExTFNcDwWPiWBOQQ5rIokcQfrWfTZ3ctUV-vjYt_NtCDt";   // Bradley's public TON address (non-bounceable UQ… form; view only, no key)
 export const MISSION_MASTER = "EQDDhgqmuh16lpAaTvAqzQ-zo7_HqjrUNJxmIhFeXwVUSUAe";
 export const MISSION_DECIMALS = 9;
 export const TON_DECIMALS = 9;
@@ -163,7 +163,9 @@ export function rowsFromTonEvents({ address = TON_ADDRESS, events = [], prices =
 }
 export async function fetchTonRows(address = TON_ADDRESS, prices = {}, fetchImpl = fetch) {
   if (!address) return [];
-  const d = await getJson(`https://tonapi.io/v2/accounts/${address}/events?limit=100&subject_only=true`, fetchImpl, 12000);
+  let d;
+  try { d = await getJson(`https://tonapi.io/v2/accounts/${address}/events?limit=100&subject_only=true`, fetchImpl, 12000); }
+  catch (e) { if (e && e.status === 404) return []; throw e; }   // an address TonAPI has never seen has no events yet
   return rowsFromTonEvents({ address, events: (d && d.events) || [], prices });
 }
 
