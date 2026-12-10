@@ -1253,7 +1253,7 @@ function mergeWalletView(prev, next) {
     const qty = mergeNum(p.qty, n.qty);
     const priceUsd = mergeNum(p.priceUsd, n.priceUsd);
     let value = mergeNum(p.value, n.value);
-    if (qty != null && priceUsd != null && (n.qty == null || n.priceUsd == null || n.value == null)) {
+    if (qty != null && priceUsd != null && !(n.symbol === "MISSION" && n.priceStale) && (n.qty == null || n.priceUsd == null || n.value == null)) {
       const v = Math.round(qty * priceUsd * 100) / 100;
       if (Number.isFinite(v)) value = v;
     }
@@ -1378,6 +1378,7 @@ function assetQtyOnChain(a, chain) {
 }
 function assetValueOnChain(a, chain, qty) {
   if ((a.symbol === "BTC" || a.chain === "bitcoin" || a.chain === "btc") && a.value != null && Number.isFinite(Number(a.value))) return a.value;
+  if (a.symbol === "MISSION" && a.priceStale) return null;   // CoinGecko's only MISSION quote is months old (no trades): no dollar value is made from it
   if (qty != null && a.priceUsd != null && Number.isFinite(Number(a.priceUsd))) {
     const v = Math.round(Number(qty) * Number(a.priceUsd) * 100) / 100;
     if (Number.isFinite(v)) return v;
@@ -6482,6 +6483,7 @@ function walletReceiveCost(a) {
     total += r.cost; any = true;
     if (r.why) why = why || r.why;
   }
+  if (why && a.symbol === "MISSION" && /price at the receive time/.test(why)) why = "MISSION has no price at the receive time (no recent trades)";
   if (why) return { cost: null, why };
   return any ? { cost: total } : { cost: null, why: "no receive on record" };
 }
