@@ -129,6 +129,9 @@ export async function fetchTonBalances(address = TON_ADDRESS, fetchImpl = fetch)
     if (out.ton == null) {
       try { const d = await getJsonRetry(`${TONCENTER}/accountStates?address=${address}&include_boc=false`, fetchImpl); const a = d && d.accounts && d.accounts[0]; out.ton = a ? parseTonBalance({ balance: a.balance }) : (d && Array.isArray(d.accounts) ? 0 : null); } catch { /* stays null */ }
     }
+    if (out.ton == null) {
+      try { const d = await getJsonRetry(`https://toncenter.com/api/v2/getAddressBalance?address=${address}`, fetchImpl); if (d && d.ok === true && /^\d+$/.test(String(d.result))) out.ton = Number(BigInt(d.result)) / 10 ** TON_DECIMALS; } catch { /* stays null */ }
+    }
     if (out.mission == null) {
       try { const d = await getJsonRetry(`${TONCENTER}/jetton/wallets?owner_address=${address}&jetton_address=${MISSION_MASTER}&limit=1`, fetchImpl); const w = d && d.jetton_wallets && d.jetton_wallets[0]; out.mission = w ? parseJettonBalance({ balance: w.balance, jetton: { decimals: MISSION_DECIMALS } }) : (d && Array.isArray(d.jetton_wallets) ? 0 : null); } catch { /* stays null */ }
     }
@@ -141,10 +144,31 @@ export async function fetchTonBalances(address = TON_ADDRESS, fetchImpl = fetch)
 // One row per on-chain transfer (same row shape as the DOGE/BTC rows). Only TON and the verified $MISSION master are listed: other jettons are
 // never shown, so a spam jetton can't land in History. Tiny unsolicited TON deposits are flagged dust (the Requests folder takes them).
 export const TON_DUST_MAX = 0.01;
+// One History row for one on-chain transfer (shared by every read path, so the same transfer gets the same row id whichever source answered).
+// eventId = the trace id in hex (TonAPI's event_id is the same value toncenter calls trace_id), so a row first built from toncenter is replaced, never doubled, when TonAPI answers later.
+function tonRow({ mine, eventId, ts, idx, sym, qty, from, to, comment, prices }) {
+  const lc = (x) => String(x || "").toLowerCase();
+  const incoming = lc(to) === mine, outgoing = lc(from) === mine;
+  if (!incoming && !outgoing) return null;
+  if (incoming && outgoing) return null;   // sent to itself: no transfer to list
+  if (qty == null || !(qty > 0)) return null;
+  const dir = incoming ? "in" : "out";
+  const other = incoming ? from : to;
+  const price = prices && prices[sym] != null ? prices[sym] : null;
+  const value = price != null ? (qty * price < 0.01 ? round(qty * price, 6) : round(qty * price, 2)) : null;
+  const row = {
+    id: `onchain:ton:${eventId}:${idx}:${dir}:${sym}:`, symbol: sym, type: incoming ? "deposit" : "withdraw", dir, at: new Date(ts * 1000).toISOString(),
+    qty, price, value, status: "confirmed", venue: "hot_wallet", source: "onchain", chain: "ton", txHash: eventId, explorerUrl: TON_TX_URL + eventId,
+    counterparty: other ? tonFriendly(other, false) || other : null,
+  };
+  if (comment) row.memo = String(comment).slice(0, 120);
+  if (sym === "TON" && incoming && qty < TON_DUST_MAX) { row.dust = true; row.folder = "requests"; row.note = "A tiny TON payment you didn't ask for. It belongs in Requests, not your history."; }
+  return row;
+}
 export function rowsFromTonEvents({ address = TON_ADDRESS, events = [], prices = {} }) {
   const mine = tonRaw(address);
   if (!mine) return [];
-  const same = (a) => !!a && String(a.address || "").toLowerCase() === mine;
+  const addr = (a) => (a && a.address ? String(a.address).toLowerCase() : null);
   const missionRaw = tonRaw(MISSION_MASTER);
   const out = [];
   for (const ev of events) {
@@ -153,48 +177,99 @@ export function rowsFromTonEvents({ address = TON_ADDRESS, events = [], prices =
       if (!act || act.status !== "ok") return;
       let sym, qty, from, to, comment = null;
       if (act.type === "TonTransfer" && act.TonTransfer) {
-        const t = act.TonTransfer; sym = "TON"; qty = FINITE(t.amount); from = t.sender; to = t.recipient; qty = qty == null ? null : qty / 10 ** TON_DECIMALS; comment = t.comment || null;
+        const t = act.TonTransfer; sym = "TON"; qty = FINITE(t.amount); from = addr(t.sender); to = addr(t.recipient); qty = qty == null ? null : qty / 10 ** TON_DECIMALS; comment = t.comment || null;
       } else if (act.type === "JettonTransfer" && act.JettonTransfer) {
         const t = act.JettonTransfer;
         if (String((t.jetton && t.jetton.address) || "").toLowerCase() !== missionRaw) return;
-        sym = "MISSION"; from = t.sender; to = t.recipient;
+        sym = "MISSION"; from = addr(t.sender); to = addr(t.recipient);
         qty = /^\d+$/.test(String(t.amount)) ? Number(BigInt(t.amount)) / 10 ** (FINITE(t.jetton.decimals) ?? MISSION_DECIMALS) : null;
       } else return;
-      if (qty == null || qty <= 0) return;
-      const incoming = same(to), outgoing = same(from);
-      if (!incoming && !outgoing) return;
-      if (incoming && outgoing) return;   // sent to itself: no transfer to list
-      const dir = incoming ? "in" : "out";
-      const other = incoming ? from : to;
-      const price = prices[sym] != null ? prices[sym] : null;
-      const value = price != null ? (qty * price < 0.01 ? round(qty * price, 6) : round(qty * price, 2)) : null;
-      const row = {
-        id: `onchain:ton:${ev.event_id}:${idx}:${dir}:${sym}:`, symbol: sym, type: incoming ? "deposit" : "withdraw", dir, at: new Date(ev.timestamp * 1000).toISOString(),
-        qty, price, value, status: "confirmed", venue: "hot_wallet", source: "onchain", chain: "ton", txHash: ev.event_id, explorerUrl: TON_TX_URL + ev.event_id,
-        counterparty: other && other.address ? tonFriendly(other.address, false) || other.address : null,
-      };
-      if (comment) row.memo = String(comment).slice(0, 120);
-      if (sym === "TON" && incoming && qty < TON_DUST_MAX) { row.dust = true; row.folder = "requests"; row.note = "A tiny TON payment you didn't ask for. It belongs in Requests, not your history."; }
-      out.push(row);
+      const row = tonRow({ mine, eventId: ev.event_id, ts: ev.timestamp, idx, sym, qty, from, to, comment, prices });
+      if (row) out.push(row);
     });
   }
   return out;
 }
+
+/* ---- toncenter v3 (keyless) read paths: used when TonAPI is rate limited (Workers share egress IPs) ---- */
+const b64Hex = (b) => { try { return hex(b64urlDecode(b)); } catch { return null; } };
+// /actions: one item per transfer, grouped by trace_id (= TonAPI event_id). success=true also for a credit that landed on an uninitialized account (the compute phase is skipped/aborted there; the money still arrives).
+export function rowsFromToncenterActions({ address = TON_ADDRESS, actions = [], prices = {} }) {
+  const mine = tonRaw(address);
+  if (!mine) return [];
+  const missionRaw = tonRaw(MISSION_MASTER);
+  const lc = (x) => (x ? String(x).toLowerCase() : null);
+  const seen = new Map(), out = [];
+  for (const a of actions) {
+    if (!a || a.success === false || !a.trace_id || !a.details) continue;
+    const eventId = b64Hex(a.trace_id), ts = FINITE(a.start_utime);
+    if (!eventId || !ts) continue;
+    const idx = seen.get(eventId) || 0; seen.set(eventId, idx + 1);
+    const d = a.details;
+    let sym, qty, from, to, comment = null;
+    if (a.type === "ton_transfer") {
+      sym = "TON"; qty = /^\d+$/.test(String(d.value)) ? Number(BigInt(d.value)) / 10 ** TON_DECIMALS : null; from = lc(d.source); to = lc(d.destination); comment = d.encrypted ? null : d.comment || null;
+    } else if (a.type === "jetton_transfer") {
+      if (lc(d.asset) !== missionRaw) continue;
+      sym = "MISSION"; qty = /^\d+$/.test(String(d.amount)) ? Number(BigInt(d.amount)) / 10 ** MISSION_DECIMALS : null; from = lc(d.sender); to = lc(d.receiver);
+    } else continue;
+    const row = tonRow({ mine, eventId, ts, idx, sym, qty, from, to, comment, prices });
+    if (row) out.push(row);
+  }
+  return out;
+}
+// /transactions: only plain incoming TON transfers (no body opcode, or the 0 text-comment opcode), so a jetton notification or a contract call is never listed as a TON receive.
+// An aborted transaction on an uninitialized account (description.aborted, credit_ph.credit > 0) is KEPT: the credit lands, balance and history both include it.
+export function rowsFromToncenterTxs({ address = TON_ADDRESS, txs = [], prices = {} }) {
+  const mine = tonRaw(address);
+  if (!mine) return [];
+  const out = [];
+  for (const t of txs) {
+    const m = t && t.in_msg;
+    if (!m || !m.source || String(m.destination || "").toLowerCase() !== mine || m.bounced) continue;
+    const op = m.opcode;
+    if (!(op == null || op === 0 || String(op).toLowerCase() === "0x00000000")) continue;
+    if (!/^\d+$/.test(String(m.value))) continue;
+    const eventId = b64Hex(t.trace_id || t.hash), ts = FINITE(t.now);
+    if (!eventId || !ts) continue;
+    const dec = m.message_content && m.message_content.decoded;
+    const comment = dec && dec["@type"] === "text_comment" ? dec.comment : null;
+    const row = tonRow({ mine, eventId, ts, idx: 0, sym: "TON", qty: Number(BigInt(m.value)) / 10 ** TON_DECIMALS, from: String(m.source).toLowerCase(), to: mine, comment, prices });
+    if (row) out.push(row);
+  }
+  return out;
+}
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+// TonAPI first; if it is rate limited / down, try toncenter v3 actions, then toncenter v3 transactions, then two "does this address have any activity at all" checks
+// (toncenter v2, TonAPI blockchain). Every attempt waits for the keyless 1 request/second limit. If nothing answers the error names each step (e.g. "http_429+actions_429+...").
 export async function fetchTonRows(address = TON_ADDRESS, prices = {}, fetchImpl = fetch) {
   if (!address) return [];
-  let d;
-  try { d = await getJsonRetry(`https://tonapi.io/v2/accounts/${address}/events?limit=100&subject_only=true`, fetchImpl, 12000); }
-  catch (e) {
+  let first;
+  try {
+    const d = await getJsonRetry(`https://tonapi.io/v2/accounts/${address}/events?limit=100&subject_only=true`, fetchImpl, 12000);
+    return rowsFromTonEvents({ address, events: (d && d.events) || [], prices });
+  } catch (e) {
     if (e && e.status === 404) return [];   // an address TonAPI has never seen has no events yet
-    // TonAPI unavailable (rate limited): if toncenter shows the address has no transactions at all, the history is empty; otherwise keep the error (the last good rows are served)
-    let none = false;
-    let why = "";
-    try { const t = await getJsonRetry(`${TONCENTER}/transactions?account=${address}&limit=1`, fetchImpl, 9000); none = !!t && Array.isArray(t.transactions) && t.transactions.length === 0; } catch (e2) { why = "+tc_" + String((e2 && (e2.status || e2.message)) || "err").slice(0, 12); }
-    if (none) return [];
-    if (why) { const e3 = new Error(String((e && e.message) || "tonapi_error") + why); e3.status = e && e.status; throw e3; }
-    throw e;
+    first = e;
   }
-  return rowsFromTonEvents({ address, events: (d && d.events) || [], prices });
+  const why = [String((first && first.message) || "tonapi")];
+  const tag = (n, e) => why.push(n + "_" + String((e && (e.status || e.message)) || "err").slice(0, 12));
+  const steps = [
+    ["actions", async () => { const d = await getJson(`${TONCENTER}/actions?account=${address}&limit=100`, fetchImpl, 12000); if (!d || !Array.isArray(d.actions)) throw new Error("shape"); return rowsFromToncenterActions({ address, actions: d.actions, prices }); }],
+    ["txs", async () => { const d = await getJson(`${TONCENTER}/transactions?account=${address}&limit=50`, fetchImpl, 12000); if (!d || !Array.isArray(d.transactions)) throw new Error("shape"); const rows = rowsFromToncenterTxs({ address, txs: d.transactions, prices }); if (d.transactions.length && !rows.length) throw new Error("not_plain"); return rows; }],
+    ["v2", async () => { const d = await getJson(`https://toncenter.com/api/v2/getTransactions?address=${address}&limit=1`, fetchImpl, 12000); if (!d || d.ok !== true || !Array.isArray(d.result)) throw new Error("shape"); if (d.result.length) throw new Error("has_activity"); return []; }],
+    ["tonapi_bc", async () => { const d = await getJson(`https://tonapi.io/v2/blockchain/accounts/${address}/transactions?limit=1`, fetchImpl, 12000); if (!d || !Array.isArray(d.transactions)) throw new Error("shape"); if (d.transactions.length) throw new Error("has_activity"); return []; }],
+  ];
+  for (let i = 0; i < steps.length; i++) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try { return await steps[i][1](); }
+      catch (e) {
+        if (e && e.status === 429 && attempt === 0) { await sleepMs(1100); continue; }
+        tag(steps[i][0], e); break;
+      }
+    }
+  }
+  const err = new Error(why.join("+")); err.status = first && first.status; throw err;
 }
 
 /* ------------------------------ card view for the dashboard ------------------------------ */

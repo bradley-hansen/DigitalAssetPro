@@ -707,7 +707,7 @@ export async function buildActivity(env, symbol) {
     if (p.stale) chainStale = true;
     for (const row of p.rows) if (row.symbol === "DOGE") chainRows.push(row);
   }
-  if ((sym === "TON" || sym === "MISSION") && TON_ADDRESS) {   // view-only TON address (TonAPI events); nothing to read until Bradley has a TON wallet
+  if ((sym === "TON" || sym === "MISSION") && TON_ADDRESS) {   // view-only TON address (TonAPI events); TonAPI first, toncenter fallbacks
     const px = { TON: (await fetchTonPrice()).price, MISSION: null };
     const p = await loadChainActivity(env, "ton", TON_ADDRESS, px, (c, a, pr) => fetchTonRows(a, pr));
     if (p.error) errors.push(p.error);
@@ -749,8 +749,9 @@ export async function buildActivity(env, symbol) {
   return { symbol: sym, asOf: new Date().toISOString(), txs, stale, errors, address: addr || null, syncing };
 }
 
-// Self-custody wallet coins that get a receive-time cost basis (TON and $MISSION are skipped on purpose; XRP has its own in xrp.js).
-const COST_SYMBOLS = new Set(["BNB", "ETH", "SOL", "BTC", "CBBTC", "DOGE", "SHIB", "PEPE", "BABYDOGE", "USDAILY", "USDC"]);
+// Self-custody wallet coins that get a receive-time cost basis (XRP has its own in xrp.js). TON is priced from the Coinbase TON-USD candle at the receive;
+// $MISSION has no quote at the receive time, so its receives are listed with an unknown (never guessed) cost.
+const COST_SYMBOLS = new Set(["BNB", "ETH", "SOL", "BTC", "CBBTC", "DOGE", "SHIB", "PEPE", "BABYDOGE", "USDAILY", "USDC", "TON", "MISSION"]);
 
 export function createActivity({ json }) {
   async function handle(request, url, env, cors) {

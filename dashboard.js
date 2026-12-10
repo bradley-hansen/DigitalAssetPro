@@ -6443,7 +6443,7 @@ function renderPositionRows(list, p) {
 // The Worker (/activity -> costBasis) prices each receive at the USD price of the 1-minute candle containing it and keeps an average cost per network:
 // a send out removes its share of the cost (sending everything wipes it; a later receive starts a new cost). Requests dust is never counted.
 const costPayloads = new Map();   // SYM -> { cb, at, syncing }
-const COST_CHAIN_LABEL = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana", bitcoin: "Bitcoin", doge: "Dogecoin", xrpl: "XRP Ledger" };
+const COST_CHAIN_LABEL = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana", bitcoin: "Bitcoin", doge: "Dogecoin", xrpl: "XRP Ledger", ton: "TON" };
 function noteCostPayload(sym, d) {
   if (!d) return;
   const prev = costPayloads.get(sym);
@@ -6464,7 +6464,7 @@ function costForChain(entries, bal, native, label) {
 }
 /** Receive-time cost for the coin as shown in the selected network view. { cost, why, pending } (cost null = dash). */
 function walletReceiveCost(a) {
-  if (!a || a.noWallet || isTonAsset(a) || a.symbol === "XRP") return { cost: null, why: null };
+  if (!a || a.noWallet || a.symbol === "XRP") return { cost: null, why: null };
   const pl = costPayloads.get(a.btcMerge ? "BTC" : a.symbol);
   if (!pl) { setTimeout(() => prefetchWalletCost(), 0); return { cost: null, why: "receive history is loading", pending: true }; }
   if (!pl.cb) return { cost: null, why: "the receive history didn't load" };
@@ -6491,7 +6491,7 @@ async function prefetchWalletCost(force) {
   if (costPrefetchBusy) { costPrefetchAgain = true; return; }
   costPrefetchBusy = true; costPrefetchAgain = false;
   try {
-    const syms = [...new Set(walletAssets(walletView).filter((a) => a.symbol !== "XRP" && !a.noWallet && !isTonAsset(a) && Number(a.qty) > 0).map((a) => (a.btcMerge ? "BTC" : a.symbol)))];
+    const syms = [...new Set(walletAssets(walletView).filter((a) => a.symbol !== "XRP" && !a.noWallet && Number(a.qty) > 0).map((a) => (a.btcMerge ? "BTC" : a.symbol)))];
     const todo = syms.filter((x) => { const p = costPayloads.get(x); return force || !p || Date.now() - p.at > 180000 || (p.syncing && p.n < 8 && Date.now() - p.at > 4000); });
     let i = 0;
     const worker = async () => {

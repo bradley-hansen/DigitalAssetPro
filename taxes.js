@@ -7,7 +7,7 @@ import {
   turboTaxCsvFromReport, turboTaxCsvFromViewOnly, viewOnlyCard, moneyText, splitBtcWallet, etDateLabel,
   RH_NOTE, WATCH_NOTE, SELF_CUSTODY_NOTE, RECEIVE_COST_NOTE, VIEW_ONLY_MARK, TT_FORM_SUBTITLE, NOT_TAX_ADVICE, METHODS, DEFAULT_METHOD, canonMethod,
   formsYear,
-} from "./taxes-lib.js?v=64";
+} from "./taxes-lib.js?v=65";
 
 const $ = (id) => document.getElementById(id);
 const LS_SETTINGS = "dap.taxSettings";
@@ -259,9 +259,9 @@ async function loadViewOnly() {
 }
 
 // Receive-time cost basis, the same one the dashboard shows (the Worker prices each receive; see worker/dap-otp/costbasis.js).
-// BTC covers self-custody Bitcoin and cbBTC on Base. TON and $MISSION are on hold. XRP comes from the XRP Hot Wallet and XRP Vault only
+// BTC covers self-custody Bitcoin and cbBTC on Base. TON and $MISSION receives are included (TON-USD candle; $MISSION has no receive-time quote, so its cost shows unknown). XRP comes from the XRP Hot Wallet and XRP Vault only
 // (Coinbase XRP stays view-only).
-const RC_SYMBOLS = ["BNB", "ETH", "SOL", "USDAILY", "BABYDOGE", "SHIB", "PEPE", "USDC", "DOGE", "BTC"];
+const RC_SYMBOLS = ["BNB", "ETH", "SOL", "USDAILY", "BABYDOGE", "SHIB", "PEPE", "USDC", "DOGE", "BTC", "TON", "MISSION"];
 const RC_NAME = { BTC: "Bitcoin/cbBTC", XRP: "XRP Hot Wallet/XRP Vault" };
 function setRcStatus(msg) { const el = $("tax-rc-status"); if (!el) return; el.textContent = msg || ""; el.hidden = !msg; }
 async function loadReceiveCost() {

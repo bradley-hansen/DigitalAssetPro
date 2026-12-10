@@ -8,7 +8,7 @@
 const UA = "DigitalAssetPro/1.0 (+https://digitalassetpro.io)";
 const CB = "https://api.exchange.coinbase.com/products/";
 // cbBTC is priced from BTC everywhere in this app (priceAs BTC), so its receive-time price is the BTC-USD candle.
-export const CB_PRODUCT = { BNB: "BNB-USD", ETH: "ETH-USD", SOL: "SOL-USD", BTC: "BTC-USD", DOGE: "DOGE-USD", SHIB: "SHIB-USD", PEPE: "PEPE-USD", XRP: "XRP-USD", CBBTC: "BTC-USD" };
+export const CB_PRODUCT = { BNB: "BNB-USD", ETH: "ETH-USD", SOL: "SOL-USD", BTC: "BTC-USD", DOGE: "DOGE-USD", SHIB: "SHIB-USD", PEPE: "PEPE-USD", XRP: "XRP-USD", CBBTC: "BTC-USD", TON: "TON-USD" };   // $MISSION has no market with a price at the receive time, so its receives stay "unpriced" (never guessed)
 // DEX-only coins: the deepest pool. BABYDOGE is one asset in this app (one price on every network), so the liquid BSC BabyDoge/WBNB pool prices it everywhere;
 // the Base BabyDoge pools are thin ($3k to $14k) and disagree with each other.
 const GT_POOL = {

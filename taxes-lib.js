@@ -13,7 +13,7 @@ export const RECEIVE_COST_NOTE = "Crypto received into your wallet gets a cost b
 export const SELF_BTC_ADDRESS = "bc1q9w8s8j48h00ftng0n3s6j0h4w4wpzk6vw3fzpd";
 export const XRP_HOT_ADDRESS = "rhaehY8C4hGXBHyhF2fSYBD35ktB8o5T44";
 export const XRP_VAULT_ADDRESS = "rwFVD477o9imXNCUyZ6dv1mtHNDKbKddPk";
-const CHAIN_LABEL = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana", bitcoin: "Bitcoin", doge: "Dogecoin", xrpl: "XRP Ledger", "xrpl:hot": "XRP Hot Wallet", "xrpl:vault": "XRP Vault" };
+const CHAIN_LABEL = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana", bitcoin: "Bitcoin", doge: "Dogecoin", ton: "TON", xrpl: "XRP Ledger", "xrpl:hot": "XRP Hot Wallet", "xrpl:vault": "XRP Vault" };
 export function chainLabel(c) { return CHAIN_LABEL[c] || (c ? String(c) : ""); }
 // Ticker shown in exports (cbBTC is stored as CBBTC).
 export function assetTicker(a) { const s = String(a || ""); return s.toUpperCase() === "CBBTC" ? "cbBTC" : s; }

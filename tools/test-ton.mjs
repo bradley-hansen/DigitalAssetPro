@@ -69,6 +69,81 @@ await assert.rejects(() => t.fetchTonRows(MY, {}, async () => ({ ok: false, stat
   await assert.rejects(() => t.fetchTonRows(MY, {}, down));
 }
 
+// toncenter v3 shapes captured from the real deposits (2026-12-10 ET): same row ids as TonAPI events, aborted credit on an uninit account kept, jetton notifications not counted as TON
+{
+  const E1 = "147e55304e84b69cfa56d9846338375696c59c1512534da21ef9a494c85fe595", E2 = "c08fe907a5e633d7f8591091a3992f88d8babe35d0b76269745184e357a77896";
+  const E3 = "2cbbc7ace5b6fbaef8686db0e23d827ac77728256579957650ee859042f3e06d", E4 = "418f3a6b03360230f87980a312dd73d1f35e82299d7f2c432786096da685365d";
+  const b64 = (h) => Buffer.from(h, "hex").toString("base64");
+  const SENDER = "0:2D5E2D86C3FE1E604DB99E4377028DDF8D5E6D020A75A26D147FD6F7C4F58ACB", ME = "0:04C5314D703C163E2581390439AC8A247107EB59F4D9DDCB5457EBE362DFCDB4", JSENDER = "0:AFBF3211C566E546F7AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+  const act = (h, ts, type, details) => ({ trace_id: b64(h), start_utime: ts, success: true, type, details });
+  const actions = [
+    act(E4, 1796915839, "jetton_transfer", { asset: "0:C3860AA6BA1D7A96901A4EF02ACD0FB3A3BFC7AA3AD4349C6622115E5F055449", sender: JSENDER, receiver: ME, amount: "1000000000" }),
+    act(E3, 1796915815, "jetton_transfer", { asset: "0:960E3E3D1C52274B04A4E3D780A38EFA135601CB02E816E499E8E3B7C7B8E63F", sender: JSENDER, receiver: ME, amount: "1000000000" }),   // BabyDoge on TON: not listed
+    act(E2, 1796915742, "ton_transfer", { source: SENDER, destination: ME, value: "3030000000", comment: null, encrypted: false }),
+    act(E1, 1796915461, "ton_transfer", { source: SENDER, destination: ME, value: "1000000000", comment: null, encrypted: false }),
+  ];
+  const pr = { TON: 0.75 };
+  const ra = t.rowsFromToncenterActions({ address: MY, actions, prices: pr });
+  assert.deepStrictEqual(ra.map((r) => [r.txHash, r.symbol, r.dir, r.qty]), [[E4, "MISSION", "in", 1], [E2, "TON", "in", 3.03], [E1, "TON", "in", 1]]);
+  // the same transfers as TonAPI events give identical row ids (no doubles when TonAPI answers later)
+  const mkEv = (id, ts, act) => ({ event_id: id, timestamp: ts, actions: [act] });
+  const re = t.rowsFromTonEvents({ address: MY, prices: pr, events: [
+    mkEv(E4, 1796915839, { type: "JettonTransfer", status: "ok", JettonTransfer: { sender: { address: JSENDER.toLowerCase() }, recipient: { address: ME.toLowerCase() }, amount: "1000000000", jetton: { address: t.tonRaw(t.MISSION_MASTER), decimals: 9 } } }),
+    mkEv(E2, 1796915742, { type: "TonTransfer", status: "ok", TonTransfer: { sender: { address: SENDER.toLowerCase() }, recipient: { address: ME.toLowerCase() }, amount: 3030000000 } }),
+    mkEv(E1, 1796915461, { type: "TonTransfer", status: "ok", TonTransfer: { sender: { address: SENDER.toLowerCase() }, recipient: { address: ME.toLowerCase() }, amount: 1000000000 } })] });
+  assert.deepStrictEqual(ra.map((r) => r.id), re.map((r) => r.id));
+  assert.strictEqual(ra[2].value, 0.75); assert.strictEqual(ra[2].at, new Date(1796915461 * 1000).toISOString()); assert.ok(ra[2].explorerUrl.endsWith(E1)); assert.ok(ra[2].counterparty.startsWith("UQ"));
+  // /transactions: the aborted credit (uninit account, credit_ph) is kept; a jetton notification (opcode) and a 1-nanoton ping with a body are not TON receives
+  const tx = (h, now, value, extra = {}) => ({ account: ME, hash: b64("aa".repeat(32)), trace_id: b64(h), now, description: { aborted: true, credit_ph: { credit: value } }, in_msg: { source: SENDER, destination: ME, value, bounced: false, opcode: null, message_content: { decoded: { "@type": "empty_cell" } }, ...extra } });
+  const rt = t.rowsFromToncenterTxs({ address: MY, prices: pr, txs: [
+    tx(E2, 1796915742, "3030000000"), tx(E1, 1796915461, "1000000000", { message_content: { decoded: { "@type": "text_comment", comment: "hi" } } }),
+    tx(E4, 1796915839, "1", { opcode: "0x7362d09c" }), tx("bb".repeat(32), 1796915900, "5000000000", { bounced: true })] });
+  assert.deepStrictEqual(rt.map((r) => [r.txHash, r.qty]), [[E2, 3.03], [E1, 1]]); assert.strictEqual(rt[1].memo, "hi"); assert.strictEqual(rt[0].id, ra[1].id);
+  // TonAPI rate limited, toncenter actions answers: the receives show
+  const f429 = async (url) => {
+    if (url.includes("tonapi.io")) return { ok: false, status: 429, json: async () => ({}) };
+    if (url.includes("/actions")) return { ok: true, status: 200, json: async () => ({ actions }) };
+    throw new Error("unexpected " + url);
+  };
+  assert.deepStrictEqual((await t.fetchTonRows(MY, pr, f429)).map((r) => r.id), ra.map((r) => r.id));
+  // actions rate limited too: transactions answers
+  const fTx = async (url) => {
+    if (url.includes("tonapi.io") || url.includes("/actions")) return { ok: false, status: 429, json: async () => ({}) };
+    if (url.includes("/transactions")) return { ok: true, status: 200, json: async () => ({ transactions: [tx(E1, 1796915461, "1000000000")] }) };
+    throw new Error("unexpected " + url);
+  };
+  assert.deepStrictEqual((await t.fetchTonRows(MY, pr, fTx)).map((r) => [r.txHash, r.qty]), [[E1, 1]]);
+  // all blocked: an error naming every step, never an empty list
+  await assert.rejects(() => t.fetchTonRows(MY, pr, async () => ({ ok: false, status: 429, json: async () => ({}) })), /http_429\+actions_429\+txs_429\+v2_429\+tonapi_bc_429/);
+  // balance: toncenter v2 answers when TonAPI and v3 are rate limited
+  const fBal = async (url) => {
+    if (url.includes("getAddressBalance")) return { ok: true, status: 200, json: async () => ({ ok: true, result: "4029999999" }) };
+    return { ok: false, status: 429, json: async () => ({}) };
+  };
+  const b = await t.fetchTonBalances(MY, fBal);
+  assert.strictEqual(b.ton, 4.029999999); assert.strictEqual(b.mission, null);
+}
+
+// receive-time cost basis: TON receives are priced from the Coinbase TON-USD candle at the receive; MISSION (no quote at the time) stays unpriced, never guessed
+{
+  const cb = await import("../worker/dap-otp/costbasis.js");
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("api.exchange.coinbase.com/products/TON-USD/candles")) { const S = Math.floor(Date.parse(new URL(u).searchParams.get("start")) / 1000); return { ok: true, status: 200, json: async () => [[S, 0.7, 0.8, 0.7, 0.75, 10]] }; }
+    throw new Error("unexpected fetch " + u);
+  };
+  try {
+    const mk = (id, sym, qty, ts) => ({ id, symbol: sym, dir: "in", type: "deposit", qty, at: new Date(ts * 1000).toISOString(), source: "onchain", chain: "ton", txHash: id, bucket: "history" });
+    const rows = [mk("e1", "TON", 1, 1796915461), mk("e2", "TON", 3.03, 1796915742), mk("e4", "MISSION", 1, 1796915839)];
+    const store = { prices: {}, dirty: false };
+    const r = await cb.computeCostBasis(rows, { store });
+    const ton = r.keys["TON@ton"], mis = r.keys["MISSION@ton"];
+    assert.strictEqual(ton.unpriced, 0); assert.strictEqual(ton.remainingQty, 4.03); assert.strictEqual(ton.remainingCostUsd, 3.0225); assert.strictEqual(ton.receipts[0].price, 0.75);
+    assert.strictEqual(mis.unpriced, 1); assert.strictEqual(mis.usd, null);
+  } finally { globalThis.fetch = realFetch; }
+}
+
 // MISSION price staleness
 const now = Date.parse("2026-12-09T12:00:00Z");
 assert.strictEqual(t.parseMissionPrice({ [t.MISSION_MASTER]: { usd: 1e-8, last_updated_at: Math.floor(now / 1000) - 60 } }, now).stale, false);
