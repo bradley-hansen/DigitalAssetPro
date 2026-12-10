@@ -7,7 +7,7 @@ import { watchUser, signOutUser } from "./auth.js?v=55";
 import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi, passkeySupported, passkeySecondFactor } from "./twofa.js?v=55";
 import { initCoinbase } from "./coinbase-pay.js?v=55";
 import { loadAvatar } from "./account.js?v=55";
-import { missionLastTrade, fillMissionEntry, cleanThinCandles } from "./mission-price.js?v=2";
+import { missionLastTrade, fillMissionEntry, cleanThinCandles, babyDogeTonLastTrade, fillBabyDogeTonEntry } from "./mission-price.js?v=3";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -1340,6 +1340,10 @@ const HOME_CHAINS = { BNB: ["bsc"], ETH: ["eth"], SHIB: ["eth"], PEPE: ["eth"], 
 // TON network: the TON coin and the $MISSION jetton. Bradley has no TON wallet yet, so both are view-only rows that say "No TON wallet yet" until an address is set in the Worker.
 const isTonAsset = (a) => !!a && (a.symbol === "TON" || a.symbol === "MISSION");
 const TON_NO_WALLET = "No TON wallet yet";
+// BabyDoge on TON (2026-12-10): BABYDOGE's TON network (a jetton) is read from the TON wallet (tonView.babydoge) and joins the coin as one more network.
+// View only: no send, sell, swap or buy on TON. hasTonNet = the asset lives on the TON network (TON, $MISSION, or a coin with a supported TON network row).
+const hasTonNet = (a) => isTonAsset(a) || !!(a && (a.networks || []).some((n) => n.chain === "ton" && n.supported));
+const BABYDOGE_TON_MASTER = "EQCWDj49HFInSwSk49eAo476E1YBywLoFuSZ6OO3x7jmP2jn";
 
 function evmChainsOf(a) {
   if (a.native && a.perChain) return Object.keys(a.perChain);        // ETH on Ethereum and on Base
@@ -1351,7 +1355,8 @@ function assetOnWalletChain(a, chain) {
   if (a.symbol === "DOGE" || a.chain === "doge") return chain === "doge" || chain === "all";   // Dogecoin: its own network, never an EVM/Solana/BTC view
   if (isTonAsset(a)) return chain === "ton" || chain === "all";   // TON and $MISSION: their own network, never an EVM/Solana/BTC view
   if (a.symbol === "XRP" || a.chain === "xrpl") return chain === "xrpl" || chain === "all";   // XRP Hot Wallet: its own network (XRP Ledger)
-  if (chain === "bitcoin" || chain === "doge" || chain === "xrpl" || chain === "ton") return false;
+  if (chain === "ton") return hasTonNet(a);   // BabyDoge on TON
+  if (chain === "bitcoin" || chain === "doge" || chain === "xrpl") return false;
   if (chain === "all") return true;                              // every spendable chain: EVM, Base, Solana (+ self-custody BTC above)
   if (chain === "solana") {
     if (a.symbol === "SOL" || a.symbol === "USDAILY") return true;
@@ -1367,7 +1372,7 @@ function assetQtyOnChain(a, chain) {
   if (chain === "evm" || chain === "all") {
     if (chain === "evm" && a.native) return (a.chain !== "solana" && a.chain !== "bitcoin" && a.chain !== "btc" && a.chain !== "doge" && a.chain !== "xrpl") ? a.qty : null;
     if (chain === "all" && a.native) return a.qty;
-    const nets = (a.networks || []).filter((n) => n.supported && (chain === "all" || n.chain !== "solana") && n.chain !== "ton");
+    const nets = (a.networks || []).filter((n) => n.supported && (chain === "all" || (n.chain !== "solana" && n.chain !== "ton")));
     if (!nets.length) return null;
     if (nets.every((n) => n.qty == null)) return null;
     return nets.reduce((s, n) => s + (Number(n.qty) || 0), 0);
@@ -1378,6 +1383,7 @@ function assetQtyOnChain(a, chain) {
   return n ? n.qty : null;
 }
 function assetValueOnChain(a, chain, qty) {
+  if (chain === "ton" && !isTonAsset(a)) { const n = (a.networks || []).find((x) => x.chain === "ton" && x.supported); return n && n.value != null ? n.value : null; }   // BabyDoge on TON: its own pool's price, never the BSC price
   if ((a.symbol === "BTC" || a.chain === "bitcoin" || a.chain === "btc") && a.value != null && Number.isFinite(Number(a.value))) return a.value;
   if (qty != null && a.priceUsd != null && Number.isFinite(Number(a.priceUsd))) {
     const v = Math.round(Number(qty) * Number(a.priceUsd) * 100) / 100;
@@ -1397,7 +1403,7 @@ function badgeChainsFor(a) { return badgeInfoFor(a).chains; }
 function normChain(c) { return c === "btc" ? "bitcoin" : c; }
 function supportedChainsFor(a) {
   const out = [];
-  const add = (c) => { c = normChain(c); if (c && !out.includes(c) && (c !== "ton" || isTonAsset(a))) out.push(c); };
+  const add = (c) => { c = normChain(c); if (c && !out.includes(c) && (c !== "ton" || hasTonNet(a))) out.push(c); };
   if (a.btcMerge) { add("bitcoin"); add("base"); }
   else if (a.native && a.perChain) { for (const c of Object.keys(a.perChain)) add(c); }
   else if (a.native) { add(a.chain); }
@@ -1418,7 +1424,7 @@ function heldChainsFor(a) {
   } else if (a.native) {
     if (has(a.qty) && a.chain) add(a.chain);
   } else {
-    for (const n of a.networks || []) if ((n.chain !== "ton" || isTonAsset(a)) && n.supported && has(n.qty)) add(n.chain);
+    for (const n of a.networks || []) if ((n.chain !== "ton" || hasTonNet(a)) && n.supported && has(n.qty)) add(n.chain);
   }
   return held;
 }
@@ -1504,6 +1510,23 @@ function tonAssets() {
       networks: [{ chain: "ton", supported: true, sendable: false, qty: qn(m.qty), value: noWallet ? null : vn(m.valueUsd), address: master, explorerName: "Tonviewer", explorerUrl: "https://tonviewer.com/" + master, label: "TON" }] },
   ];
 }
+// BABYDOGE: the Worker lists its TON network as "not in this EVM wallet"; with the TON wallet loaded it becomes a real network row: balance of the TON wallet,
+// value at the STON.fi BabyDoge/TON pool's last trade. The coin's amount and value add it in. No balance read yet = the row stays as the Worker sent it.
+function withTonNetwork(a) {
+  if (a.symbol !== "BABYDOGE") return a;
+  const d = tonView, b = d && d.address ? d.babydoge : null;
+  const qty = b && b.qty != null && Number.isFinite(Number(b.qty)) ? Number(b.qty) : null;
+  if (qty == null) return a;
+  const px = b.priceUsd != null && Number(b.priceUsd) > 0 ? Number(b.priceUsd) : null;
+  const value = b.valueUsd != null && Number.isFinite(Number(b.valueUsd)) ? Number(b.valueUsd) : (px != null ? Math.round(qty * px * 100) / 100 : null);
+  const master = b.master || BABYDOGE_TON_MASTER;
+  const old = (a.networks || []).find((n) => n.chain === "ton") || {};
+  const ton = { ...old, chain: "ton", label: old.label || "TON", address: master, explorerName: "Tonviewer", explorerUrl: "https://tonviewer.com/" + master,
+    qty, value, priceUsd: px, priceAsOf: b.priceAsOf || null, supported: true, tradable: false, sendable: false, note: undefined, tonWallet: d.address };
+  const networks = (a.networks || []).some((n) => n.chain === "ton") ? a.networks.map((n) => (n.chain === "ton" ? ton : n)) : [...(a.networks || []), ton];
+  const addN = (x, y) => (x == null && y == null ? null : (Number(x) || 0) + (Number(y) || 0));
+  return { ...a, networks, qty: addN(a.qty, qty), value: a.value == null && value == null ? null : Math.round(addN(a.value, value) * 100) / 100 };
+}
 function walletAssets(v) {
   const out = [];
   const addN = (x, y) => (x == null && y == null ? null : (Number(x) || 0) + (Number(y) || 0));
@@ -1517,7 +1540,7 @@ function walletAssets(v) {
     }
     out.push({ symbol: n.symbol, native: true, qty: n.qty, value: n.value, costBasis: null, chain: n.chain, note: n.note, name: n.name, priceUsd: n.priceUsd });
   }
-  for (const t of v.tokens || []) out.push({ symbol: t.symbol, native: false, qty: t.qty, value: t.value, costBasis: t.costBasis, name: t.name, title: t.title, networks: t.networks, tradeChain: t.tradeChain, priceUsd: t.priceUsd });
+  for (const t of v.tokens || []) out.push(withTonNetwork({ symbol: t.symbol, native: false, qty: t.qty, value: t.value, costBasis: t.costBasis, name: t.name, title: t.title, networks: t.networks, tradeChain: t.tradeChain, priceUsd: t.priceUsd }));
   const btc = selfCustodyBtcAsset();
   if (btc && !out.some((a) => a.symbol === "BTC")) out.push(btc);
   const doge = selfCustodyDogeAsset();
@@ -2047,10 +2070,10 @@ function renderWalletDetail() {
     : a.native && a.perChain ? Object.entries(a.perChain).map(([c, x]) => ({ chain: c, label: NATIVE_NET_LABEL[c] || c, qty: x.qty, value: x.value, supported: true }))
     : a.symbol === "XRP" ? xrpVersionRows()
     : a.native ? [{ chain: a.chain, label: a.chain === "bsc" ? "BSC (BEP-20)" : a.chain === "solana" ? "Solana" : a.chain === "bitcoin" || a.chain === "btc" ? btcNetLabel("bitcoin", "long") : a.chain === "doge" ? "Dogecoin" : a.chain === "ton" ? "TON" : "ETH (ERC-20)", qty: a.qty, value: a.value, supported: true }] : a.networks || [];
-  const CHIP = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana", bitcoin: "BTC", btc: "BTC", doge: "DOGE", xrpl: "XRP" };   // detail-sheet network chips = tiny tag labels
+  const CHIP = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana", bitcoin: "BTC", btc: "BTC", doge: "DOGE", xrpl: "XRP", ton: "TON" };   // detail-sheet network chips = tiny tag labels
   const chips = $("wd-chips"); chips.replaceChildren();
   chips.hidden = !!a.btcMerge;
-  const chipNets = isTonAsset(a) ? ["ton"] : a.symbol === "BABYDOGE" ? ["bsc", "eth", "base", "solana"] : a.symbol === "XRP" ? ["xrpl"] : nets.map((n) => n.chain);
+  const chipNets = isTonAsset(a) ? ["ton"] : a.symbol === "BABYDOGE" ? ["bsc", "eth", "base", "solana", ...(hasTonNet(a) ? ["ton"] : [])] : a.symbol === "XRP" ? ["xrpl"] : nets.map((n) => n.chain);
   for (const c of chipNets) {
     const b = document.createElement("button"); b.type = "button"; b.dataset.net = c; b.textContent = CHIP[c] || c.toUpperCase();
     b.classList.toggle("on", c === wd.chain); b.setAttribute("aria-pressed", String(c === wd.chain));
@@ -2283,6 +2306,10 @@ function walletRoutes(a, chain) {
     const m = no(`${a.symbol === "TON" ? "TON" : "MISSION"} trading isn't turned on yet.`);
     const buy = a.symbol === "MISSION" ? missionBuyRoute() : m;
     return { buy, sell: a.symbol === "MISSION" ? no("Selling MISSION isn't turned on yet.") : m, swap: m, send: no(`${a.symbol === "TON" ? "TON" : "MISSION"} sends aren't turned on yet.`), receive: recvFor("ton") };
+  }
+  if (a.symbol === "BABYDOGE" && chain === "ton") {   // BabyDoge on TON: view only (balance, value, cost basis, history); Receive to the TON wallet; nothing moves or trades it
+    const m = no("BabyDoge trading on TON isn't turned on yet.");
+    return { buy: m, sell: m, swap: m, send: no("BabyDoge sends on TON aren't turned on yet."), receive: recvFor("ton") };
   }
   if (a.symbol === "USDC") {   // USDC on Ethereum: held and received only; no trade route and no send route yet
     const m = no("USDC trading isn't turned on yet.");
@@ -4389,9 +4416,29 @@ async function loadTon() {
   }
   if (acctMode === "wallet") {
     if (walletView) renderWalletBalance(walletView); else paintDisplayedBalance();
-    if (wd.open && isTonAsset({ symbol: wd.sym })) renderWalletDetail();
+    if (wd.open && (isTonAsset({ symbol: wd.sym }) || wd.sym === "BABYDOGE")) renderWalletDetail();
+    if (cm.open && cm.wallet && cm.sym === "BABYDOGE") cmRenderPosition();
   }
   refreshMissionPriceFromPool(seq);
+  refreshBabyDogeTonPriceFromPool(seq);
+}
+// BabyDoge on TON: when the Worker's BabyDoge/TON pool read failed (no price or its last-good copy), read the pool's last trade from the browser.
+async function refreshBabyDogeTonPriceFromPool(seq) {
+  const b0 = tonView && tonView.babydoge;
+  if (!b0 || !tonView.address || (b0.priceUsd != null && !b0.priceCached)) return;
+  let t = null;
+  try { t = await babyDogeTonLastTrade(); } catch { /* keep what the Worker sent */ }
+  if (!t || seq !== tonSeq || !tonView || !tonView.babydoge) return;
+  const b = tonView.babydoge;
+  if (b.priceUsd != null && b.priceAsOf && Date.parse(b.priceAsOf) > Date.parse(t.asOf)) return;
+  const qty = Number(b.qty);
+  tonView = { ...tonView, babydoge: { ...b, priceUsd: t.price, priceAsOf: t.asOf, priceSource: "geckoterminal", priceKind: t.kind, priceCached: false, priceError: null,
+    valueUsd: b.qty != null && Number.isFinite(qty) ? Math.round(qty * t.price * 100) / 100 : null } };
+  if (acctMode === "wallet") {
+    if (walletView) renderWalletBalance(walletView); else paintDisplayedBalance();
+    if (wd.open && wd.sym === "BABYDOGE") renderWalletDetail();
+    if (cm.open && cm.wallet && cm.sym === "BABYDOGE") cmRenderPosition();
+  }
 }
 // GeckoTerminal limits requests per source IP and the Worker's IPs are shared, so the Worker's $MISSION price read can come back empty or from its last-good copy
 // (priceCached). Then the browser reads the pool's last trade itself (public data, mission-price.js) and shows that, with its own trade time.
@@ -4873,7 +4920,7 @@ function initCashCard() {
 
 
 /* ------------------------------ receive (local QR, no third-party API) ------------------------------ */
-const TON_RECV_WARN = "Only send TON or the MISSION jetton on the TON network. Don't send other coins or tokens here.";
+const TON_RECV_WARN = "Only send TON, the MISSION jetton or the BabyDoge jetton on the TON network. Don't send other coins or tokens here.";
 const DOGE_RECV_WARN = "Only send DOGE on the Dogecoin network. No memo or tag is needed.";
 const RECV_NET = {
   bsc: { name: "BNB Smart Chain (BSC)", warn: "Send only BNB Smart Chain (BEP-20) assets here. Don't send Ethereum, Base, Solana, or Bitcoin to this QR." },
@@ -4920,6 +4967,7 @@ function recvAddress(chain) {
 const TOKEN_STD = { bsc: "BEP-20", eth: "ERC-20", base: "ERC-20", solana: "SPL" };
 // Returns the token standard if sym is a token (not the native coin) on chain, else "".
 function recvTokenNetLabel(sym, chain) {
+  if (chain === "ton") return sym === "BABYDOGE" ? "jetton" : "";   // BabyDoge on TON is a jetton; TON and $MISSION keep the TON warning
   const nativeHere = (sym === "BNB" && chain === "bsc") || (sym === "ETH" && (chain === "eth" || chain === "base")) || (sym === "SOL" && chain === "solana");
   return nativeHere ? "" : (TOKEN_STD[chain] || "");
 }
@@ -6666,6 +6714,23 @@ function noteCostPayload(sym, d) {
   const prev = costPayloads.get(sym);
   costPayloads.set(sym, { cb: d.costBasis && d.costBasis.keys ? d.costBasis : null, at: Date.now(), syncing: !!d.syncing, n: d.syncing ? ((prev && prev.n) || 0) + 1 : 0 });
   if (sym === "MISSION") fillMissionCostFromPool();
+  if (sym === "BABYDOGE") fillBabyDogeTonCostFromPool();
+}
+// BabyDoge on TON: same browser fallback, from its STON.fi BabyDoge/TON pool, when the Worker's GeckoTerminal read was throttled (key "BABYDOGE@ton").
+let babyTonCostBusy = false;
+async function fillBabyDogeTonCostFromPool() {
+  const pl = costPayloads.get("BABYDOGE");
+  const e = pl && pl.cb && pl.cb.keys && pl.cb.keys["BABYDOGE@ton"];
+  if (babyTonCostBusy || !e || !(e.unpriced > 0)) return;
+  babyTonCostBusy = true;
+  try {
+    const filled = await fillBabyDogeTonEntry(e);
+    const cur = costPayloads.get("BABYDOGE");
+    if (filled && filled.unpriced < e.unpriced && cur && cur.cb && cur.cb.keys && cur.cb.keys["BABYDOGE@ton"] === e) {
+      costPayloads.set("BABYDOGE", { ...cur, cb: { ...cur.cb, keys: { ...cur.cb.keys, "BABYDOGE@ton": filled } } });
+      refreshWalletCostViews();
+    }
+  } catch { /* keep the dash and its reason */ } finally { babyTonCostBusy = false; }
 }
 // The Worker prices a $MISSION receive from the MISSION/TON pool (GeckoTerminal); when its shared IP is throttled the receive comes back unpriced.
 // Then the browser prices it from the same pool (mission-price.js: 1-minute candle containing the receive, else the last trade before it).
@@ -6707,7 +6772,7 @@ function walletReceiveCost(a) {
   let total = 0, any = false, why = null;
   for (const c of supportedChainsFor(a)) {
     if (view !== "all" && view !== "evm" && c !== normChain(view)) continue;
-    if (view === "evm" && (c === "solana" || c === "bitcoin")) continue;
+    if (view === "evm" && (c === "solana" || c === "bitcoin" || c === "ton")) continue;
     const q = a.btcMerge ? (c === "bitcoin" ? a.btcMerge.btc.qty : c === "base" ? a.btcMerge.cb.qty : null) : assetQtyOnChain(a, c);
     const bal = q == null ? 0 : Number(q);
     if (!(bal > 0)) continue;
@@ -6717,7 +6782,7 @@ function walletReceiveCost(a) {
     total += r.cost; any = true;
     if (r.why) why = why || r.why;
   }
-  if (why) return { cost: null, why: a.symbol === "MISSION" && /price at the receive time/.test(why) ? "the MISSION pool price at the receive time didn't load" : why };
+  if (why) return { cost: null, why: a.symbol === "MISSION" && /price at the receive time/.test(why) ? "the MISSION pool price at the receive time didn't load" : a.symbol === "BABYDOGE" && walletChain === "ton" && /price at the receive time/.test(why) ? "the BabyDoge/TON pool price at the receive time didn't load" : why };
   return any ? { cost: total } : { cost: null, why: "no receive on record" };
 }
 let costPrefetchBusy = false, costPrefetchAgain = false;

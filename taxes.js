@@ -2,7 +2,7 @@
 // Robinhood MCP sales are not included. Nothing here is tax advice or an IRS form.
 import { watchUser, signOutUser } from "./auth.js?v=56";
 import { requireSecondFactor, mfaHeaders, mfaMessage, API } from "./twofa.js?v=56";
-import { fillMissionEntry } from "./mission-price.js?v=2";
+import { fillMissionEntry, fillBabyDogeTonEntry } from "./mission-price.js?v=3";
 import {
   buildTaxReport, csvFromReport, printSummaryHtml, parseCoinTrackerCsv,
   turboTaxCsvFromReport, turboTaxCsvFromViewOnly, viewOnlyCard, moneyText, splitBtcWallet, etDateLabel,
@@ -275,6 +275,7 @@ async function loadReceiveCost() {
       if (!cb || !cb.keys || cb.error) { got.set(sym, { entries: [], problem: true }); return; }
       let entries = Object.values(cb.keys);
       if (sym === "MISSION") entries = await Promise.all(entries.map((e) => fillMissionEntry(e).catch(() => e)));   // Worker's shared IP throttled by GeckoTerminal: price from the pool in the browser
+      if (sym === "BABYDOGE") entries = await Promise.all(entries.map((e) => (e && e.chain === "ton" ? fillBabyDogeTonEntry(e).catch(() => e) : e)));   // BabyDoge on TON: its BabyDoge/TON pool
       got.set(sym, { entries, problem: false, syncing: !!r.data.syncing, stale: !!r.data.stale });
     } catch { got.set(sym, { entries: (got.get(sym) || {}).entries || [], problem: true }); }
   };

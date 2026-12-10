@@ -17,6 +17,11 @@ const GT_POOL = {
   // $MISSION: the MISSION/TON pool (tiny, trades rarely), so a receive is priced at the 1-minute candle containing it or the pool's last trade before it
   MISSION: { network: "ton", pool: "EQBiHr4_yylDbQKB4LwhJ4Y5VL8hosIMZcBF_FqAFDYq03_6", token: "EQDDhgqmuh16lpAaTvAqzQ-zo7_HqjrUNJxmIhFeXwVUSUAe", label: "GeckoTerminal MISSION/TON pool on TON, 1-minute candle" },
 };
+// A coin whose receives on one network are priced from that network's own pool (key "SYM@chain"): BabyDoge on TON is a separate jetton with its own
+// STON.fi BabyDoge/TON pool, so a receive on TON is priced at that pool's 1-minute candle containing it, or the pool's last trade before it (USDAILY / $MISSION rule).
+const GT_POOL_CHAIN = {
+  "BABYDOGE@ton": { network: "ton", pool: "EQCBMaivtspMOH1xD4HeUUa86osOO1u9ReubYUgZ1knxHH8s", token: "EQCWDj49HFInSwSk49eAo476E1YBywLoFuSZ6OO3x7jmP2jn", label: "GeckoTerminal BabyDoge/TON pool (STON.fi) on TON, 1-minute candle" },
+};
 const GECKO_ID = { BABYDOGE: "baby-doge-coin", USDC: "usd-coin" };
 export const COST_METHOD = "Average cost. Each receive costs its amount x the USD price at the receive time; a send out removes the cost of the amount sent in proportion (sending everything wipes it out); Requests dust isn't counted.";
 const iso = (t) => new Date(t * 1000).toISOString();
@@ -63,16 +68,19 @@ async function geckoHourly(id, t) {
   return { price: Number(p[1]), candleStart: iso(Math.floor(p[0] / 1000)), exact: false, source: "CoinGecko hourly price (nearest hour before the receive)" };
 }
 /** USD price at ISO time for a coin symbol, or null (never guessed). */
-export async function priceAtReceive(symbol, at) {
+export async function priceAtReceive(symbol, at, chain) {
   const t = Math.floor(Date.parse(at) / 1000);
   if (!Number.isFinite(t)) return null;
   const s = String(symbol).toUpperCase();
+  const own = chain ? GT_POOL_CHAIN[`${s}@${chain}`] : null;
+  if (own) return poolPrice(own, t);   // never falls back to another network's price
   if (CB_PRODUCT[s]) return coinbasePrice(CB_PRODUCT[s], t);
   if (GT_POOL[s]) return (await poolPrice(GT_POOL[s], t)) || (GECKO_ID[s] ? await geckoHourly(GECKO_ID[s], t) : null);
   if (s === "USDC") return geckoHourly(GECKO_ID.USDC, t);   // Coinbase Exchange has no USDC-USD book: CoinGecko hourly price at the receive time
   return null;
 }
-const minuteKey = (sym, at) => { const t = Math.floor(Date.parse(at) / 1000); return `${String(sym).toUpperCase()}|${t - (t % 60)}`; };
+// Price-cache key: "SYM|minute", or "SYM@chain|minute" for a network with its own pool (so BabyDoge on TON never reuses a BSC price, and the old keys stay valid).
+const minuteKey = (sym, at, chain) => { const t = Math.floor(Date.parse(at) / 1000); const S = String(sym).toUpperCase(); return `${chain && GT_POOL_CHAIN[`${S}@${chain}`] ? `${S}@${chain}` : S}|${t - (t % 60)}`; };
 export const COST_KEY = (sym) => "wallet:costbasis:prices:v1:" + String(sym).toUpperCase();
 export async function loadPriceStore(env, sym) {
   try { const s = JSON.parse((await env.OTP_KV.get(COST_KEY(sym))) || "null"); if (s && s.prices) return { prices: s.prices, dirty: false }; } catch { /* none */ }
@@ -96,13 +104,13 @@ export async function computeCostBasis(rows, { recorded = {}, store = { prices: 
   const need = new Map();
   for (const r of ins) {
     if (recorded[String(r.txHash).toLowerCase()] > 0) continue;
-    const k = minuteKey(r.symbol, r.at);
+    const k = minuteKey(r.symbol, r.at, r.chain);
     if (!store.prices[k] && !need.has(k)) need.set(k, r);
   }
   const todo = [...need.entries()].slice(0, maxFetch);
   for (let i = 0; i < todo.length; i += 8) {
     await Promise.all(todo.slice(i, i + 8).map(async ([k, r]) => {
-      const p = await priceAtReceive(r.symbol, r.at);
+      const p = await priceAtReceive(r.symbol, r.at, r.chain);
       if (p) { store.prices[k] = p; store.dirty = true; }
     }));
   }
@@ -123,7 +131,7 @@ export async function computeCostBasis(rows, { recorded = {}, store = { prices: 
       const q = Number(r.qty);
       if (r.dir === "in") {
         const paid = recorded[String(r.txHash).toLowerCase()];
-        const px = store.prices[minuteKey(r.symbol, r.at)];
+        const px = store.prices[minuteKey(r.symbol, r.at, r.chain)];
         let c = null, pr = null, src = null, exact = null, cs = null;
         if (paid > 0) { c = r6(paid); pr = r6(paid / q); src = "recorded wallet buy (what it paid)"; exact = true; }
         else if (px) { c = r6(q * px.price); pr = px.price; src = px.source; exact = px.exact; cs = px.candleStart; }

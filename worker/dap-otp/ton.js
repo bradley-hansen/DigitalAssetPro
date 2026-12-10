@@ -11,6 +11,13 @@
 export const TON_ADDRESS = "UQAExTFNcDwWPiWBOQQ5rIokcQfrWfTZ3ctUV-vjYt_NtCDt";   // Bradley's public TON address (non-bounceable UQ… form; view only, no key)
 export const MISSION_MASTER = "EQDDhgqmuh16lpAaTvAqzQ-zo7_HqjrUNJxmIhFeXwVUSUAe";
 export const MISSION_DECIMALS = 9;
+// BabyDoge on TON jetton master (verified 2026-12-10): EQCWDj49HFInSwSk49eAo476E1YBywLoFuSZ6OO3x7jmP2jn (raw 0:960e3e3d1c52274b04a4e3d780a38efa135601cb02e816e499e8e3b7c7b8e63f)
+//   evidence: TonAPI whitelist-verified jetton_master "Baby Doge Coin / BabyDoge", 9 decimals, admin = zero address, 8,363 holders; the same master wallet.js lists
+//   for BABYDOGE's TON network. Price = last trade in its deepest pool, STON.fi v2 BabyDoge/TON (GeckoTerminal, ~$48k reserve).
+export const BABYDOGE_TON_MASTER = "EQCWDj49HFInSwSk49eAo476E1YBywLoFuSZ6OO3x7jmP2jn";
+export const BABYDOGE_TON_DECIMALS = 9;
+export const BABYDOGE_TON_POOL = "EQCBMaivtspMOH1xD4HeUUa86osOO1u9ReubYUgZ1knxHH8s";
+export const BABYDOGE_TON_PRICE_KEY = "wallet:babydoge-ton-price:v1";
 export const TON_DECIMALS = 9;
 export const TON_TX_URL = "https://tonviewer.com/transaction/";
 export const TON_ADDR_URL = "https://tonviewer.com/";
@@ -96,12 +103,12 @@ export const MISSION_POOL = "EQBiHr4_yylDbQKB4LwhJ4Y5VL8hosIMZcBF_FqAFDYq03_6";
 export const MISSION_PRICE_KEY = "wallet:mission-price:v1";
 const GT_TON = "https://api.geckoterminal.com/api/v2/networks/ton/pools/" + MISSION_POOL;
 /** Newest non-anomalous trade of the pool that involves the MISSION jetton -> { price, asOf } or null. */
-export function parseMissionTrades(d) {
+export function parseMissionTrades(d, master = MISSION_MASTER) {
   const list = (d && Array.isArray(d.data) ? d.data : []).map((x) => x && x.attributes).filter(Boolean)
     .filter((a) => !a.is_anomalous && a.block_timestamp && Date.parse(a.block_timestamp) > 0)
     .sort((x, y) => Date.parse(y.block_timestamp) - Date.parse(x.block_timestamp));
   for (const a of list) {
-    const px = a.to_token_address === MISSION_MASTER ? FINITE(a.price_to_in_usd) : a.from_token_address === MISSION_MASTER ? FINITE(a.price_from_in_usd) : null;
+    const px = a.to_token_address === master ? FINITE(a.price_to_in_usd) : a.from_token_address === master ? FINITE(a.price_from_in_usd) : null;
     if (px != null && px > 0) return { price: px, asOf: new Date(Date.parse(a.block_timestamp)).toISOString() };
   }
   return null;
@@ -112,14 +119,17 @@ export function parseMissionCandle(d) {
   const c = Array.isArray(l) ? l.filter((x) => FINITE(x[4]) > 0).sort((x, y) => y[0] - x[0])[0] : null;
   return c ? { price: Number(c[4]), asOf: new Date(Number(c[0]) * 1000).toISOString() } : null;
 }
-export async function fetchMissionPrice(fetchImpl = fetch) {
+// Same last-trade read for any TON pool (pool, jetton master): $MISSION by default, BabyDoge on TON with its STON.fi BabyDoge/TON pool.
+export const fetchBabyDogeTonPrice = (fetchImpl = fetch) => fetchMissionPrice(fetchImpl, BABYDOGE_TON_POOL, BABYDOGE_TON_MASTER);
+export async function fetchMissionPrice(fetchImpl = fetch, pool = MISSION_POOL, master = MISSION_MASTER) {
   const none = { price: null, asOf: null, stale: false, source: null };
+  const GT_TON = "https://api.geckoterminal.com/api/v2/networks/ton/pools/" + pool;
   try {
     const [tr, pool] = await Promise.all([
       getJsonRetry(GT_TON + "/trades", fetchImpl, 8000).catch(() => null),
       getJson(GT_TON, fetchImpl, 8000).catch(() => null),
     ]);
-    let last = parseMissionTrades(tr);
+    let last = parseMissionTrades(tr, master);
     let kind = "trade";
     if (!last) {
       const now = Math.floor(Date.now() / 1000);
@@ -142,7 +152,7 @@ export function parseJettonBalance(d) {
 }
 export async function fetchTonBalances(address = TON_ADDRESS, fetchImpl = fetch) {
   if (!address) throw new Error("no_ton_wallet");
-  const out = { ton: null, mission: null };
+  const out = { ton: null, mission: null, babydoge: null };
   const [acc, jet] = await Promise.allSettled([
     getJsonRetry(`https://tonapi.io/v2/accounts/${address}`, fetchImpl),
     getJsonRetry(`https://tonapi.io/v2/accounts/${address}/jettons/${MISSION_MASTER}`, fetchImpl),
@@ -162,12 +172,21 @@ export async function fetchTonBalances(address = TON_ADDRESS, fetchImpl = fetch)
       try { const d = await getJsonRetry(`${TONCENTER}/jetton/wallets?owner_address=${address}&jetton_address=${MISSION_MASTER}&limit=1`, fetchImpl); const w = d && d.jetton_wallets && d.jetton_wallets[0]; out.mission = w ? parseJettonBalance({ balance: w.balance, jetton: { decimals: MISSION_DECIMALS } }) : (d && Array.isArray(d.jetton_wallets) ? 0 : null); } catch { /* stays null */ }
     }
   }
+  // BabyDoge on TON: toncenter first (its own keyless limit, so TonAPI's 1 request/second isn't shared three ways), TonAPI second. No jetton wallet = holds none.
+  try {
+    const d = await getJsonRetry(`${TONCENTER}/jetton/wallets?owner_address=${address}&jetton_address=${BABYDOGE_TON_MASTER}&limit=1`, fetchImpl);
+    if (d && Array.isArray(d.jetton_wallets)) { const w = d.jetton_wallets[0]; out.babydoge = w ? parseJettonBalance({ balance: w.balance, jetton: { decimals: BABYDOGE_TON_DECIMALS } }) : 0; }
+  } catch { /* TonAPI below */ }
+  if (out.babydoge == null) {
+    try { out.babydoge = parseJettonBalance(await getJsonRetry(`https://tonapi.io/v2/accounts/${address}/jettons/${BABYDOGE_TON_MASTER}`, fetchImpl)); }
+    catch (e) { if (e && e.status === 404) out.babydoge = 0; }
+  }
   if (out.ton == null && out.mission == null) throw new Error("ton_balance_unavailable");
   return out;
 }
 
 /* ------------------------------ history (TonAPI events) ------------------------------ */
-// One row per on-chain transfer (same row shape as the DOGE/BTC rows). Only TON and the verified $MISSION master are listed: other jettons are
+// One row per on-chain transfer (same row shape as the DOGE/BTC rows). Only TON, the verified $MISSION master and the verified BabyDoge on TON master are listed: other jettons are
 // never shown, so a spam jetton can't land in History. Tiny unsolicited TON deposits are flagged dust (the Requests folder takes them).
 export const TON_DUST_MAX = 0.01;
 // One History row for one on-chain transfer (shared by every read path, so the same transfer gets the same row id whichever source answered).
@@ -195,7 +214,7 @@ export function rowsFromTonEvents({ address = TON_ADDRESS, events = [], prices =
   const mine = tonRaw(address);
   if (!mine) return [];
   const addr = (a) => (a && a.address ? String(a.address).toLowerCase() : null);
-  const missionRaw = tonRaw(MISSION_MASTER);
+  const missionRaw = tonRaw(MISSION_MASTER), babyRaw = tonRaw(BABYDOGE_TON_MASTER);
   const out = [];
   for (const ev of events) {
     if (!ev || !ev.event_id || ev.in_progress || !ev.timestamp) continue;
@@ -206,9 +225,10 @@ export function rowsFromTonEvents({ address = TON_ADDRESS, events = [], prices =
         const t = act.TonTransfer; sym = "TON"; qty = FINITE(t.amount); from = addr(t.sender); to = addr(t.recipient); qty = qty == null ? null : qty / 10 ** TON_DECIMALS; comment = t.comment || null;
       } else if (act.type === "JettonTransfer" && act.JettonTransfer) {
         const t = act.JettonTransfer;
-        if (String((t.jetton && t.jetton.address) || "").toLowerCase() !== missionRaw) return;
-        sym = "MISSION"; from = addr(t.sender); to = addr(t.recipient);
-        qty = /^\d+$/.test(String(t.amount)) ? Number(BigInt(t.amount)) / 10 ** (FINITE(t.jetton.decimals) ?? MISSION_DECIMALS) : null;
+        const ja = String((t.jetton && t.jetton.address) || "").toLowerCase();
+        if (ja !== missionRaw && ja !== babyRaw) return;
+        sym = ja === babyRaw ? "BABYDOGE" : "MISSION"; from = addr(t.sender); to = addr(t.recipient);
+        qty = /^\d+$/.test(String(t.amount)) ? Number(BigInt(t.amount)) / 10 ** (FINITE(t.jetton.decimals) ?? (sym === "BABYDOGE" ? BABYDOGE_TON_DECIMALS : MISSION_DECIMALS)) : null;
       } else return;
       const row = tonRow({ mine, eventId: ev.event_id, ts: ev.timestamp, idx, sym, qty, from, to, comment, prices });
       if (row) out.push(row);
@@ -223,7 +243,7 @@ const b64Hex = (b) => { try { return hex(b64urlDecode(b)); } catch { return null
 export function rowsFromToncenterActions({ address = TON_ADDRESS, actions = [], prices = {} }) {
   const mine = tonRaw(address);
   if (!mine) return [];
-  const missionRaw = tonRaw(MISSION_MASTER);
+  const missionRaw = tonRaw(MISSION_MASTER), babyRaw = tonRaw(BABYDOGE_TON_MASTER);
   const lc = (x) => (x ? String(x).toLowerCase() : null);
   const seen = new Map(), out = [];
   for (const a of actions) {
@@ -236,8 +256,9 @@ export function rowsFromToncenterActions({ address = TON_ADDRESS, actions = [], 
     if (a.type === "ton_transfer") {
       sym = "TON"; qty = /^\d+$/.test(String(d.value)) ? Number(BigInt(d.value)) / 10 ** TON_DECIMALS : null; from = lc(d.source); to = lc(d.destination); comment = d.encrypted ? null : d.comment || null;
     } else if (a.type === "jetton_transfer") {
-      if (lc(d.asset) !== missionRaw) continue;
-      sym = "MISSION"; qty = /^\d+$/.test(String(d.amount)) ? Number(BigInt(d.amount)) / 10 ** MISSION_DECIMALS : null; from = lc(d.sender); to = lc(d.receiver);
+      const ja = lc(d.asset);
+      if (ja !== missionRaw && ja !== babyRaw) continue;
+      sym = ja === babyRaw ? "BABYDOGE" : "MISSION"; qty = /^\d+$/.test(String(d.amount)) ? Number(BigInt(d.amount)) / 10 ** (sym === "BABYDOGE" ? BABYDOGE_TON_DECIMALS : MISSION_DECIMALS) : null; from = lc(d.sender); to = lc(d.receiver);
     } else continue;
     const row = tonRow({ mine, eventId, ts, idx, sym, qty, from, to, comment, prices });
     if (row) out.push(row);
@@ -306,11 +327,20 @@ export async function readTonView(env, fetchImpl = fetch) {
   try { cached = JSON.parse((await env.OTP_KV.get(CACHE_KEY)) || "null"); } catch { cached = null; }
   if (cached && cached.address === TON_ADDRESS && Date.now() - Date.parse(cached.asOf || 0) < CACHE_TTL_MS) return cached;
   const errors = [];
-  const [tonPx, mPx, bal] = await Promise.all([
+  const [tonPx, mPx, bal, bPx] = await Promise.all([
     fetchTonPrice(fetchImpl),
     fetchMissionPrice(fetchImpl),
     TON_ADDRESS ? fetchTonBalances(TON_ADDRESS, fetchImpl).catch((e) => { errors.push(String((e && e.message) || e).slice(0, 40)); return null; }) : Promise.resolve(null),
+    fetchBabyDogeTonPrice(fetchImpl),
   ]);
+  // BabyDoge on TON: same last-good KV rule as $MISSION (its own key). A failed price read is reported in babydoge.priceError, not in errors (the TON card's own errors).
+  if (bPx.price != null) { try { await env.OTP_KV.put(BABYDOGE_TON_PRICE_KEY, JSON.stringify({ price: bPx.price, asOf: bPx.asOf, kind: bPx.kind, poolReserveUsd: bPx.poolReserveUsd, savedAt: new Date().toISOString() }), { expirationTtl: 400 * 86400 }); } catch { /* best effort */ } }
+  else {
+    try {
+      const k = JSON.parse((await env.OTP_KV.get(BABYDOGE_TON_PRICE_KEY)) || "null");
+      if (k && k.price > 0) Object.assign(bPx, { price: k.price, asOf: k.asOf, source: "geckoterminal", kind: k.kind, poolReserveUsd: k.poolReserveUsd, cached: true });
+    } catch { /* none */ }
+  }
   const prev = cached && cached.address === TON_ADDRESS ? cached : null;
   // GeckoTerminal counts requests per source IP and the Worker's IPs are shared, so a read can come back 429. The last good last-trade price is kept in KV
   // (with its own trade time) and used when a read fails; the dashboard re-reads the pool from the browser when this is flagged cached.
@@ -324,6 +354,7 @@ export async function readTonView(env, fetchImpl = fetch) {
   if (mPx.price == null && mPx.error) errors.push("mission_" + mPx.error);
   const tonQty = bal && bal.ton != null ? bal.ton : (prev && prev.ton ? prev.ton.qty : null);
   const misQty = bal && bal.mission != null ? bal.mission : (prev && prev.mission ? prev.mission.qty : null);
+  const bdQty = bal && bal.babydoge != null ? bal.babydoge : (prev && prev.babydoge ? prev.babydoge.qty : null);
   const view = {
     configured: !!TON_ADDRESS, chain: "ton", address: TON_ADDRESS, heldAt: "Self-custody", noWalletMessage: TON_ADDRESS ? null : "No TON wallet yet",
     ton: { symbol: "TON", name: "Toncoin", qty: TON_ADDRESS ? tonQty : null, priceUsd: tonPx.price, priceSource: tonPx.source,
@@ -333,9 +364,14 @@ export async function readTonView(env, fetchImpl = fetch) {
       poolReserveUsd: mPx.poolReserveUsd != null ? mPx.poolReserveUsd : null, thin: !!mPx.thin,
       // last-trade price x balance (a tiny pool: the dashboard labels it as the last trade, not a sale value)
       valueUsd: TON_ADDRESS && misQty != null && mPx.price != null ? round(misQty * mPx.price, 2) : null },
+    // BabyDoge on TON (one network of the BABYDOGE coin): balance of this TON wallet x the last trade in the STON.fi BabyDoge/TON pool. View only, no send/swap.
+    babydoge: { symbol: "BABYDOGE", name: "Baby Doge", master: BABYDOGE_TON_MASTER, decimals: BABYDOGE_TON_DECIMALS, pool: BABYDOGE_TON_POOL, qty: TON_ADDRESS ? bdQty : null,
+      priceUsd: bPx.price, priceSource: bPx.source, priceAsOf: bPx.asOf, priceKind: bPx.kind || null, priceCached: !!bPx.cached, priceError: bPx.price == null ? (bPx.error || "price_unavailable") : null,
+      poolReserveUsd: bPx.poolReserveUsd != null ? bPx.poolReserveUsd : null,
+      valueUsd: TON_ADDRESS && bdQty != null && bPx.price != null ? round(bdQty * bPx.price, 2) : null },
     stale: !!(TON_ADDRESS && !bal && prev), errors: [...new Set(errors)], asOf: new Date().toISOString(), sendEnabled: false,
   };
-  if (tonPx.price != null || mPx.price != null) { try { await env.OTP_KV.put(CACHE_KEY, JSON.stringify(view), { expirationTtl: 30 * 86400 }); } catch { /* best effort */ } }
+  if (tonPx.price != null || mPx.price != null || bPx.price != null) { try { await env.OTP_KV.put(CACHE_KEY, JSON.stringify(view), { expirationTtl: 30 * 86400 }); } catch { /* best effort */ } }
   return view;
 }
 

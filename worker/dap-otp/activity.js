@@ -707,7 +707,7 @@ export async function buildActivity(env, symbol) {
     if (p.stale) chainStale = true;
     for (const row of p.rows) if (row.symbol === "DOGE") chainRows.push(row);
   }
-  if ((sym === "TON" || sym === "MISSION") && TON_ADDRESS) {   // view-only TON address (TonAPI events); TonAPI first, toncenter fallbacks
+  if ((sym === "TON" || sym === "MISSION" || sym === "BABYDOGE") && TON_ADDRESS) {   // view-only TON address (TonAPI events); TonAPI first, toncenter fallbacks. BABYDOGE: its TON network rows (chain "ton")
     const px = { TON: (await fetchTonPrice()).price, MISSION: null };
     const p = await loadChainActivity(env, "ton", TON_ADDRESS, px, (c, a, pr) => fetchTonRows(a, pr));
     if (p.error) errors.push(p.error);

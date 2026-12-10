@@ -22,12 +22,13 @@ async function gj(url, fetchImpl) {
   return null;
 }
 /** { price, asOf (ISO of the trade), kind: "trade" | "candle" } or null. */
-export async function missionLastTrade(fetchImpl = fetch) {
+export async function missionLastTrade(fetchImpl = fetch, pool = MISSION_POOL, master = MISSION_MASTER) {
+  const GT = "https://api.geckoterminal.com/api/v2/networks/ton/pools/" + pool, MISSION_MASTER_ = master;
   const d = await gj(GT + "/trades", fetchImpl);
   const list = (d && Array.isArray(d.data) ? d.data : []).map((x) => x && x.attributes).filter((a) => a && !a.is_anomalous && Date.parse(a.block_timestamp) > 0)
     .sort((x, y) => Date.parse(y.block_timestamp) - Date.parse(x.block_timestamp));
   for (const a of list) {
-    const px = a.to_token_address === MISSION_MASTER ? fin(a.price_to_in_usd) : a.from_token_address === MISSION_MASTER ? fin(a.price_from_in_usd) : null;
+    const px = a.to_token_address === MISSION_MASTER_ ? fin(a.price_to_in_usd) : a.from_token_address === MISSION_MASTER_ ? fin(a.price_from_in_usd) : null;
     if (px > 0) return { price: px, asOf: new Date(Date.parse(a.block_timestamp)).toISOString(), kind: "trade" };
   }
   const c = await gj(`${GT}/ohlcv/minute?aggregate=1&limit=1&currency=usd&token=base&before_timestamp=${Math.floor(Date.now() / 1000) + 60}`, fetchImpl);
@@ -38,27 +39,34 @@ export async function missionLastTrade(fetchImpl = fetch) {
 function readCache() { try { return JSON.parse(localStorage.getItem(KEY) || "{}") || {}; } catch { return {}; } }
 function writeCache(o) { try { localStorage.setItem(KEY, JSON.stringify(o)); } catch { /* private mode */ } }
 /** Price at the receive time `at` (ISO): { price, candleStart, exact, source } or null. Found prices are remembered (a past minute never changes). */
-export async function missionPriceAt(at, fetchImpl = fetch) {
+export async function missionPriceAt(at, fetchImpl = fetch, pool = MISSION_POOL, label = "GeckoTerminal MISSION/TON pool on TON, 1-minute candle") {
   const t = Math.floor(Date.parse(at) / 1000);
   if (!Number.isFinite(t)) return null;
-  const S = t - (t % 60), cache = readCache();
-  if (cache[S]) return cache[S];
+  const GT = "https://api.geckoterminal.com/api/v2/networks/ton/pools/" + pool;
+  const S = t - (t % 60), cache = readCache(), ck = pool === MISSION_POOL ? S : pool + "|" + S;
+  if (cache[ck]) return cache[ck];
   const d = await gj(`${GT}/ohlcv/minute?aggregate=1&before_timestamp=${S + 59}&limit=3&currency=usd&token=base`, fetchImpl);
   const l = d && d.data && d.data.attributes && d.data.attributes.ohlcv_list;
   const c = Array.isArray(l) ? l.filter((x) => Number(x[0]) <= S + 59 && fin(x[4]) > 0).sort((x, y) => y[0] - x[0])[0] : null;
   if (!c) return null;
   const exact = Number(c[0]) === S;
-  const p = { price: Number(c[4]), candleStart: iso(Number(c[0])), exact, source: "GeckoTerminal MISSION/TON pool on TON, 1-minute candle" + (exact ? "" : " (last trade before the receive)") };
-  cache[S] = p; writeCache(cache);
+  const p = { price: Number(c[4]), candleStart: iso(Number(c[0])), exact, source: label + (exact ? "" : " (last trade before the receive)") };
+  cache[ck] = p; writeCache(cache);
   return p;
 }
 /** Re-price the unpriced receipts of one Worker cost-basis entry (MISSION@ton) and redo its average-cost arithmetic (same rules as costbasis.js). */
-export async function fillMissionEntry(entry, fetchImpl = fetch) {
+// BabyDoge on TON: same rules, its own STON.fi BabyDoge/TON pool (worker/dap-otp/costbasis.js GT_POOL_CHAIN "BABYDOGE@ton").
+export const BABYDOGE_TON_POOL = "EQCBMaivtspMOH1xD4HeUUa86osOO1u9ReubYUgZ1knxHH8s";
+export const BABYDOGE_TON_MASTER = "EQCWDj49HFInSwSk49eAo476E1YBywLoFuSZ6OO3x7jmP2jn";
+const BABYDOGE_TON_LABEL = "GeckoTerminal BabyDoge/TON pool (STON.fi) on TON, 1-minute candle";
+export const babyDogeTonLastTrade = (fetchImpl = fetch) => missionLastTrade(fetchImpl, BABYDOGE_TON_POOL, BABYDOGE_TON_MASTER);
+export const fillBabyDogeTonEntry = (entry, fetchImpl = fetch) => fillMissionEntry(entry, fetchImpl, (at, f) => missionPriceAt(at, f, BABYDOGE_TON_POOL, BABYDOGE_TON_LABEL));
+export async function fillMissionEntry(entry, fetchImpl = fetch, priceAt = missionPriceAt) {
   if (!entry || !(entry.unpriced > 0)) return entry;
   const receipts = [];
   for (const r of entry.receipts || []) {
     if (r.costUsd != null) { receipts.push(r); continue; }
-    const p = await missionPriceAt(r.at, fetchImpl);
+    const p = await priceAt(r.at, fetchImpl);
     receipts.push(p ? { ...r, price: p.price, source: p.source, exact: p.exact, candleStart: p.candleStart, costUsd: Math.round(Number(r.qty) * p.price * 1e6) / 1e6 } : r);
   }
   const ev = [...receipts.map((r) => ({ k: "in", r })), ...(entry.sends || []).map((s) => ({ k: "out", r: s }))]

@@ -68,7 +68,7 @@ await assert.rejects(() => t.fetchTonRows(MY, {}, async () => ({ ok: false, stat
     if (url.includes("toncenter.com") && url.includes("/transactions")) return ok({ transactions: [] });
     throw new Error("unexpected " + url);
   };
-  assert.deepStrictEqual(await t.fetchTonBalances(MY, rl), { ton: 0, mission: 0 });
+  assert.deepStrictEqual(await t.fetchTonBalances(MY, rl), { ton: 0, mission: 0, babydoge: 0 });
   assert.deepStrictEqual(await t.fetchTonRows(MY, {}, rl), []);
   // a funded account via toncenter: balances come through; history with activity is NOT guessed (the 429 is kept, last good rows are served)
   const rl2 = async (url) => {
@@ -79,7 +79,7 @@ await assert.rejects(() => t.fetchTonRows(MY, {}, async () => ({ ok: false, stat
     if (url.includes("/transactions")) return ok({ transactions: [{ hash: "x" }] });
     throw new Error("unexpected " + url);
   };
-  assert.deepStrictEqual(await t.fetchTonBalances(MY, rl2), { ton: 2.5, mission: 39965178 });
+  assert.deepStrictEqual(await t.fetchTonBalances(MY, rl2), { ton: 2.5, mission: 39965178, babydoge: 39965178 });
   await assert.rejects(() => t.fetchTonRows(MY, {}, rl2), /http_429/);
   // everything down: an error, never an invented 0
   const down = async () => ({ ok: false, status: 503, json: async () => ({}) });
@@ -96,27 +96,28 @@ await assert.rejects(() => t.fetchTonRows(MY, {}, async () => ({ ok: false, stat
   const act = (h, ts, type, details) => ({ trace_id: b64(h), start_utime: ts, success: true, type, details });
   const actions = [
     act(E4, 1796915839, "jetton_transfer", { asset: "0:C3860AA6BA1D7A96901A4EF02ACD0FB3A3BFC7AA3AD4349C6622115E5F055449", sender: JSENDER, receiver: ME, amount: "1000000000" }),
-    act(E3, 1796915815, "jetton_transfer", { asset: "0:960E3E3D1C52274B04A4E3D780A38EFA135601CB02E816E499E8E3B7C7B8E63F", sender: JSENDER, receiver: ME, amount: "1000000000" }),   // BabyDoge on TON: not listed
+    act(E3, 1796915815, "jetton_transfer", { asset: "0:960E3E3D1C52274B04A4E3D780A38EFA135601CB02E816E499E8E3B7C7B8E63F", sender: JSENDER, receiver: ME, amount: "1000000000" }),   // BabyDoge on TON: listed as BABYDOGE (its own network of the BABYDOGE coin)
     act(E2, 1796915742, "ton_transfer", { source: SENDER, destination: ME, value: "3030000000", comment: null, encrypted: false }),
     act(E1, 1796915461, "ton_transfer", { source: SENDER, destination: ME, value: "1000000000", comment: null, encrypted: false }),
   ];
   const pr = { TON: 0.75 };
   const ra = t.rowsFromToncenterActions({ address: MY, actions, prices: pr });
-  assert.deepStrictEqual(ra.map((r) => [r.txHash, r.symbol, r.dir, r.qty]), [[E4, "MISSION", "in", 1], [E2, "TON", "in", 3.03], [E1, "TON", "in", 1]]);
+  assert.deepStrictEqual(ra.map((r) => [r.txHash, r.symbol, r.dir, r.qty]), [[E4, "MISSION", "in", 1], [E3, "BABYDOGE", "in", 1], [E2, "TON", "in", 3.03], [E1, "TON", "in", 1]]);
   // the same transfers as TonAPI events give identical row ids (no doubles when TonAPI answers later)
   const mkEv = (id, ts, act) => ({ event_id: id, timestamp: ts, actions: [act] });
   const re = t.rowsFromTonEvents({ address: MY, prices: pr, events: [
     mkEv(E4, 1796915839, { type: "JettonTransfer", status: "ok", JettonTransfer: { sender: { address: JSENDER.toLowerCase() }, recipient: { address: ME.toLowerCase() }, amount: "1000000000", jetton: { address: t.tonRaw(t.MISSION_MASTER), decimals: 9 } } }),
+    mkEv(E3, 1796915815, { type: "JettonTransfer", status: "ok", JettonTransfer: { sender: { address: JSENDER.toLowerCase() }, recipient: { address: ME.toLowerCase() }, amount: "1000000000", jetton: { address: t.tonRaw(t.BABYDOGE_TON_MASTER), decimals: 9 } } }),
     mkEv(E2, 1796915742, { type: "TonTransfer", status: "ok", TonTransfer: { sender: { address: SENDER.toLowerCase() }, recipient: { address: ME.toLowerCase() }, amount: 3030000000 } }),
     mkEv(E1, 1796915461, { type: "TonTransfer", status: "ok", TonTransfer: { sender: { address: SENDER.toLowerCase() }, recipient: { address: ME.toLowerCase() }, amount: 1000000000 } })] });
   assert.deepStrictEqual(ra.map((r) => r.id), re.map((r) => r.id));
-  assert.strictEqual(ra[2].value, 0.75); assert.strictEqual(ra[2].at, new Date(1796915461 * 1000).toISOString()); assert.ok(ra[2].explorerUrl.endsWith(E1)); assert.ok(ra[2].counterparty.startsWith("UQ"));
+  assert.strictEqual(ra[3].value, 0.75); assert.strictEqual(ra[3].at, new Date(1796915461 * 1000).toISOString()); assert.ok(ra[3].explorerUrl.endsWith(E1)); assert.ok(ra[3].counterparty.startsWith("UQ"));
   // /transactions: the aborted credit (uninit account, credit_ph) is kept; a jetton notification (opcode) and a 1-nanoton ping with a body are not TON receives
   const tx = (h, now, value, extra = {}) => ({ account: ME, hash: b64("aa".repeat(32)), trace_id: b64(h), now, description: { aborted: true, credit_ph: { credit: value } }, in_msg: { source: SENDER, destination: ME, value, bounced: false, opcode: null, message_content: { decoded: { "@type": "empty_cell" } }, ...extra } });
   const rt = t.rowsFromToncenterTxs({ address: MY, prices: pr, txs: [
     tx(E2, 1796915742, "3030000000"), tx(E1, 1796915461, "1000000000", { message_content: { decoded: { "@type": "text_comment", comment: "hi" } } }),
     tx(E4, 1796915839, "1", { opcode: "0x7362d09c" }), tx("bb".repeat(32), 1796915900, "5000000000", { bounced: true })] });
-  assert.deepStrictEqual(rt.map((r) => [r.txHash, r.qty]), [[E2, 3.03], [E1, 1]]); assert.strictEqual(rt[1].memo, "hi"); assert.strictEqual(rt[0].id, ra[1].id);
+  assert.deepStrictEqual(rt.map((r) => [r.txHash, r.qty]), [[E2, 3.03], [E1, 1]]); assert.strictEqual(rt[1].memo, "hi"); assert.strictEqual(rt[0].id, ra[2].id);
   // TonAPI rate limited, toncenter actions answers: the receives show
   const f429 = async (url) => {
     if (url.includes("tonapi.io")) return { ok: false, status: 429, json: async () => ({}) };
@@ -190,7 +191,7 @@ const bal = await t.fetchTonBalances(me, async (url) => {
   if (url.endsWith("/jettons/" + t.MISSION_MASTER)) return { ok: false, status: 404, json: async () => ({}) };
   return { ok: true, status: 200, json: async () => ({ balance: 1500000000 }) };
 });
-assert.deepStrictEqual(bal, { ton: 1.5, mission: 0 });
+assert.deepStrictEqual(bal, { ton: 1.5, mission: 0, babydoge: 1.5 });
 await assert.rejects(() => t.fetchTonBalances(null));
 
 // history: one row per transfer; TON + the verified jetton only; dust flagged; spam jettons ignored
@@ -208,4 +209,36 @@ assert.strictEqual(rows[0].value, 2.31); assert.strictEqual(rows[1].value, null)
 assert.ok(rows[0].explorerUrl.startsWith("https://tonviewer.com/transaction/e1")); assert.ok(rows[0].counterparty.startsWith("UQ"));
 assert.strictEqual(rows[2].dust, true); assert.strictEqual(rows[2].folder, "requests"); assert.ok(!rows[0].dust);
 assert.deepStrictEqual(t.rowsFromTonEvents({ address: null, events }), []);
+
+// BabyDoge on TON (verified master): its jetton transfers are listed as BABYDOGE rows on chain "ton"; other jettons still ignored
+{
+  assert.strictEqual(t.tonRaw(t.BABYDOGE_TON_MASTER), "0:960e3e3d1c52274b04a4e3d780a38efa135601cb02e816e499e8e3b7c7b8e63f");
+  const ev = [
+    { event_id: "b1", timestamp: 1790000600, actions: [{ type: "JettonTransfer", status: "ok", JettonTransfer: { sender: { address: other }, recipient: { address: meRaw }, amount: "1000000000", jetton: { address: t.tonRaw(t.BABYDOGE_TON_MASTER), decimals: 9 } } }] },
+    { event_id: "b2", timestamp: 1790000700, actions: [{ type: "JettonTransfer", status: "ok", JettonTransfer: { sender: { address: other }, recipient: { address: meRaw }, amount: "5364994436207376649067", jetton: { address: t.tonRaw(t.BABYDOGE_TON_MASTER), decimals: 9 } } }] },
+  ];
+  const br = t.rowsFromTonEvents({ address: me, events: ev, prices: {} });
+  assert.deepStrictEqual(br.map((r) => [r.txHash, r.symbol, r.dir, r.chain]), [["b1", "BABYDOGE", "in", "ton"], ["b2", "BABYDOGE", "in", "ton"]]);
+  assert.strictEqual(br[0].qty, 1); assert.ok(Math.abs(br[1].qty - 5364994436207.377) < 0.01); assert.ok(!br[0].dust, "TON dust rule is for TON only");
+  const ac = t.rowsFromToncenterActions({ address: me, prices: {}, actions: [{ type: "jetton_transfer", success: true, trace_id: "sg", start_utime: 1790000600,
+    details: { asset: t.tonRaw(t.BABYDOGE_TON_MASTER), amount: "2000000000", sender: other, receiver: meRaw } }] });
+  assert.deepStrictEqual(ac.map((r) => [r.symbol, r.qty, r.dir]), [["BABYDOGE", 2, "in"]]);
+  // view: babydoge = balance x the BabyDoge/TON pool's last trade; price errors stay out of the TON card's errors
+  kvStore.clear();
+  const fb = async (url) => {
+    const ok = (j) => ({ ok: true, status: 200, json: async () => j });
+    if (url.includes("geckoterminal.com") && url.includes(t.BABYDOGE_TON_POOL) && url.endsWith("/trades")) return ok({ data: [
+      { attributes: { block_timestamp: "2026-12-10T13:31:47Z", kind: "buy", from_token_address: "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c", to_token_address: t.BABYDOGE_TON_MASTER, price_from_in_usd: "0.754764", price_to_in_usd: "0.000000000173033413503772", is_anomalous: false } }] });
+    if (url.includes("geckoterminal.com") && url.includes(t.BABYDOGE_TON_POOL)) return ok({ data: { attributes: { reserve_in_usd: "47879.51" } } });
+    if (url.includes("toncenter.com") && url.includes("/jetton/wallets") && url.includes(t.BABYDOGE_TON_MASTER)) return ok({ jetton_wallets: [{ balance: "5364994436208376649067" }] });
+    return f(url);
+  };
+  const vb = await t.readTonView(env, fb);
+  assert.ok(Math.abs(vb.babydoge.qty - 5364994436208.377) < 0.01); assert.strictEqual(vb.babydoge.priceUsd, 1.73033413503772e-10);
+  assert.strictEqual(vb.babydoge.valueUsd, 928.32); assert.strictEqual(vb.babydoge.priceAsOf, "2026-12-10T13:31:47.000Z"); assert.deepStrictEqual(vb.errors, []);
+  kvStore.delete("wallet:ton-last");
+  const vc = await t.readTonView(env, async (url) => (url.includes(t.BABYDOGE_TON_POOL) ? { ok: false, status: 429, json: async () => ({}) } : fb(url)));
+  assert.strictEqual(vc.babydoge.priceUsd, 1.73033413503772e-10); assert.strictEqual(vc.babydoge.priceCached, true);   // last good price from KV
+  kvStore.clear();
+}
 console.log("ok: ton.js mock checks passed");
