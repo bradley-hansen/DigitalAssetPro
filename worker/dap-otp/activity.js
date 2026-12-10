@@ -750,7 +750,7 @@ export async function buildActivity(env, symbol) {
 }
 
 // Self-custody wallet coins that get a receive-time cost basis (XRP has its own in xrp.js). TON is priced from the Coinbase TON-USD candle at the receive;
-// $MISSION has no quote at the receive time, so its receives are listed with an unknown (never guessed) cost.
+// TON is priced from the Coinbase TON-USD candle at the receive; $MISSION from its MISSION/TON pool (1-minute candle or the last trade before the receive).
 const COST_SYMBOLS = new Set(["BNB", "ETH", "SOL", "BTC", "CBBTC", "DOGE", "SHIB", "PEPE", "BABYDOGE", "USDAILY", "USDC", "TON", "MISSION"]);
 
 export function createActivity({ json }) {

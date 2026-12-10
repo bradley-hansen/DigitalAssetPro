@@ -2,6 +2,7 @@
 // Robinhood MCP sales are not included. Nothing here is tax advice or an IRS form.
 import { watchUser, signOutUser } from "./auth.js?v=56";
 import { requireSecondFactor, mfaHeaders, mfaMessage, API } from "./twofa.js?v=56";
+import { fillMissionEntry } from "./mission-price.js?v=1";
 import {
   buildTaxReport, csvFromReport, printSummaryHtml, parseCoinTrackerCsv,
   turboTaxCsvFromReport, turboTaxCsvFromViewOnly, viewOnlyCard, moneyText, splitBtcWallet, etDateLabel,
@@ -259,7 +260,7 @@ async function loadViewOnly() {
 }
 
 // Receive-time cost basis, the same one the dashboard shows (the Worker prices each receive; see worker/dap-otp/costbasis.js).
-// BTC covers self-custody Bitcoin and cbBTC on Base. TON and $MISSION receives are included (TON-USD candle; $MISSION has no receive-time quote, so its cost shows unknown). XRP comes from the XRP Hot Wallet and XRP Vault only
+// BTC covers self-custody Bitcoin and cbBTC on Base. TON and $MISSION receives are included (TON-USD candle; $MISSION from its MISSION/TON pool: 1-minute candle or the last trade before the receive). XRP comes from the XRP Hot Wallet and XRP Vault only
 // (Coinbase XRP stays view-only).
 const RC_SYMBOLS = ["BNB", "ETH", "SOL", "USDAILY", "BABYDOGE", "SHIB", "PEPE", "USDC", "DOGE", "BTC", "TON", "MISSION"];
 const RC_NAME = { BTC: "Bitcoin/cbBTC", XRP: "XRP Hot Wallet/XRP Vault" };
@@ -272,7 +273,9 @@ async function loadReceiveCost() {
       if (!r.ok) { got.set(sym, { entries: (got.get(sym) || {}).entries || [], problem: true }); return; }
       const cb = r.data && r.data.costBasis;
       if (!cb || !cb.keys || cb.error) { got.set(sym, { entries: [], problem: true }); return; }
-      got.set(sym, { entries: Object.values(cb.keys), problem: false, syncing: !!r.data.syncing, stale: !!r.data.stale });
+      let entries = Object.values(cb.keys);
+      if (sym === "MISSION") entries = await Promise.all(entries.map((e) => fillMissionEntry(e).catch(() => e)));   // Worker's shared IP throttled by GeckoTerminal: price from the pool in the browser
+      got.set(sym, { entries, problem: false, syncing: !!r.data.syncing, stale: !!r.data.stale });
     } catch { got.set(sym, { entries: (got.get(sym) || {}).entries || [], problem: true }); }
   };
   const xrp = async () => {

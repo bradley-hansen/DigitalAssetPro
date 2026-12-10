@@ -1,0 +1,74 @@
+// $MISSION (MissionPawsible on TON) price reads done in the BROWSER, from the MISSION/TON GeckoTerminal pool: the only live venue (exchanges don't list it).
+// The Worker reads the same pool, but GeckoTerminal limits requests per source IP and the Worker's IPs are shared, so its read can come back 429.
+// When that happens the dashboard and the tax page fill the gap here, with the same rules as worker/dap-otp/costbasis.js:
+//   price now      = the pool's last trade;
+//   price at a receive = the 1-minute candle containing it, else the pool's last trade before it.
+// Public data only, no keys. Nothing is guessed: no trade found = null (the caller keeps its dash and says why).
+export const MISSION_POOL = "EQBiHr4_yylDbQKB4LwhJ4Y5VL8hosIMZcBF_FqAFDYq03_6";
+export const MISSION_MASTER = "EQDDhgqmuh16lpAaTvAqzQ-zo7_HqjrUNJxmIhFeXwVUSUAe";
+const GT = "https://api.geckoterminal.com/api/v2/networks/ton/pools/" + MISSION_POOL;
+const KEY = "dap:mission-receive-prices:v1";
+const fin = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; };
+const iso = (t) => new Date(t * 1000).toISOString();
+async function gj(url, fetchImpl) {
+  for (let i = 0; i < 2; i++) {
+    try {
+      const r = await fetchImpl(url, { headers: { Accept: "application/json" } });
+      if (r.ok) return await r.json();
+      if (r.status !== 429) return null;
+    } catch { /* retry once */ }
+    await new Promise((ok) => setTimeout(ok, 1500));
+  }
+  return null;
+}
+/** { price, asOf (ISO of the trade), kind: "trade" | "candle" } or null. */
+export async function missionLastTrade(fetchImpl = fetch) {
+  const d = await gj(GT + "/trades", fetchImpl);
+  const list = (d && Array.isArray(d.data) ? d.data : []).map((x) => x && x.attributes).filter((a) => a && !a.is_anomalous && Date.parse(a.block_timestamp) > 0)
+    .sort((x, y) => Date.parse(y.block_timestamp) - Date.parse(x.block_timestamp));
+  for (const a of list) {
+    const px = a.to_token_address === MISSION_MASTER ? fin(a.price_to_in_usd) : a.from_token_address === MISSION_MASTER ? fin(a.price_from_in_usd) : null;
+    if (px > 0) return { price: px, asOf: new Date(Date.parse(a.block_timestamp)).toISOString(), kind: "trade" };
+  }
+  const c = await gj(`${GT}/ohlcv/minute?aggregate=1&limit=1&currency=usd&token=base&before_timestamp=${Math.floor(Date.now() / 1000) + 60}`, fetchImpl);
+  const l = c && c.data && c.data.attributes && c.data.attributes.ohlcv_list;
+  const k = Array.isArray(l) ? l.filter((x) => fin(x[4]) > 0).sort((x, y) => y[0] - x[0])[0] : null;
+  return k ? { price: Number(k[4]), asOf: iso(Number(k[0])), kind: "candle" } : null;
+}
+function readCache() { try { return JSON.parse(localStorage.getItem(KEY) || "{}") || {}; } catch { return {}; } }
+function writeCache(o) { try { localStorage.setItem(KEY, JSON.stringify(o)); } catch { /* private mode */ } }
+/** Price at the receive time `at` (ISO): { price, candleStart, exact, source } or null. Found prices are remembered (a past minute never changes). */
+export async function missionPriceAt(at, fetchImpl = fetch) {
+  const t = Math.floor(Date.parse(at) / 1000);
+  if (!Number.isFinite(t)) return null;
+  const S = t - (t % 60), cache = readCache();
+  if (cache[S]) return cache[S];
+  const d = await gj(`${GT}/ohlcv/minute?aggregate=1&before_timestamp=${S + 59}&limit=3&currency=usd&token=base`, fetchImpl);
+  const l = d && d.data && d.data.attributes && d.data.attributes.ohlcv_list;
+  const c = Array.isArray(l) ? l.filter((x) => Number(x[0]) <= S + 59 && fin(x[4]) > 0).sort((x, y) => y[0] - x[0])[0] : null;
+  if (!c) return null;
+  const exact = Number(c[0]) === S;
+  const p = { price: Number(c[4]), candleStart: iso(Number(c[0])), exact, source: "GeckoTerminal MISSION/TON pool on TON, 1-minute candle" + (exact ? "" : " (last trade before the receive)") };
+  cache[S] = p; writeCache(cache);
+  return p;
+}
+/** Re-price the unpriced receipts of one Worker cost-basis entry (MISSION@ton) and redo its average-cost arithmetic (same rules as costbasis.js). */
+export async function fillMissionEntry(entry, fetchImpl = fetch) {
+  if (!entry || !(entry.unpriced > 0)) return entry;
+  const receipts = [];
+  for (const r of entry.receipts || []) {
+    if (r.costUsd != null) { receipts.push(r); continue; }
+    const p = await missionPriceAt(r.at, fetchImpl);
+    receipts.push(p ? { ...r, price: p.price, source: p.source, exact: p.exact, candleStart: p.candleStart, costUsd: Math.round(Number(r.qty) * p.price * 1e6) / 1e6 } : r);
+  }
+  const ev = [...receipts.map((r) => ({ k: "in", r })), ...(entry.sends || []).map((s) => ({ k: "out", r: s }))]
+    .sort((a, b) => (a.r.at < b.r.at ? -1 : a.r.at > b.r.at ? 1 : a.k === "in" ? -1 : 1));
+  let qty = 0, cost = 0, unpriced = 0;
+  for (const e of ev) {
+    const q = Number(e.r.qty);
+    if (e.k === "in") { if (e.r.costUsd == null) { unpriced++; continue; } qty += q; cost += e.r.costUsd; }
+    else { const take = Math.min(q, qty), removed = qty > 0 ? cost * (take / qty) : 0; qty -= take; cost -= removed; if (qty <= 1e-12) { qty = 0; cost = 0; } }
+  }
+  const remainingCostUsd = Math.round(cost * 1e6) / 1e6;
+  return { ...entry, receipts, unpriced, remainingQty: Math.round(qty * 1e10) / 1e10, remainingCostUsd, avgCost: qty > 0 ? cost / qty : null, usd: unpriced ? null : remainingCostUsd };
+}

@@ -7,6 +7,7 @@ import { watchUser, signOutUser } from "./auth.js?v=55";
 import { requireSecondFactor, mfaHeaders, bounceAllowed, mfaApi, passkeySupported, passkeySecondFactor } from "./twofa.js?v=55";
 import { initCoinbase } from "./coinbase-pay.js?v=55";
 import { loadAvatar } from "./account.js?v=55";
+import { missionLastTrade, fillMissionEntry } from "./mission-price.js?v=1";
 
 const API = "https://dap-otp.brad-g-hansen.workers.dev";
 let currentUser = null;
@@ -1253,7 +1254,7 @@ function mergeWalletView(prev, next) {
     const qty = mergeNum(p.qty, n.qty);
     const priceUsd = mergeNum(p.priceUsd, n.priceUsd);
     let value = mergeNum(p.value, n.value);
-    if (qty != null && priceUsd != null && !(n.symbol === "MISSION" && n.priceStale) && (n.qty == null || n.priceUsd == null || n.value == null)) {
+    if (qty != null && priceUsd != null && (n.qty == null || n.priceUsd == null || n.value == null)) {
       const v = Math.round(qty * priceUsd * 100) / 100;
       if (Number.isFinite(v)) value = v;
     }
@@ -1378,7 +1379,6 @@ function assetQtyOnChain(a, chain) {
 }
 function assetValueOnChain(a, chain, qty) {
   if ((a.symbol === "BTC" || a.chain === "bitcoin" || a.chain === "btc") && a.value != null && Number.isFinite(Number(a.value))) return a.value;
-  if (a.symbol === "MISSION" && a.priceStale) return null;   // CoinGecko's only MISSION quote is months old (no trades): no dollar value is made from it
   if (qty != null && a.priceUsd != null && Number.isFinite(Number(a.priceUsd))) {
     const v = Math.round(Number(qty) * Number(a.priceUsd) * 100) / 100;
     if (Number.isFinite(v)) return v;
@@ -1499,7 +1499,7 @@ function tonAssets() {
   const master = m.master || "EQDDhgqmuh16lpAaTvAqzQ-zo7_HqjrUNJxmIhFeXwVUSUAe";
   return [
     { symbol: "TON", native: true, qty: qn(t.qty), value: noWallet ? null : vn(t.valueUsd), costBasis: null, chain: "ton", name: "Toncoin", priceUsd: pn(t.priceUsd), address: d.address, heldAt: d.heldAt || "", noWallet, stale: !!d.stale },
-    { symbol: "MISSION", native: false, qty: qn(m.qty), value: noWallet ? null : vn(m.valueUsd), costBasis: null, name: "MissionPawsible", title: "MissionPawsible ($MISSION)", priceUsd: pn(m.priceUsd), priceStale: !!m.priceStale, priceAsOf: m.priceAsOf || null,
+    { symbol: "MISSION", native: false, qty: qn(m.qty), value: noWallet ? null : vn(m.valueUsd), costBasis: null, name: "MissionPawsible", title: "MissionPawsible ($MISSION)", priceUsd: pn(m.priceUsd), priceStale: !!m.priceStale, priceAsOf: m.priceAsOf || null, poolReserveUsd: m.poolReserveUsd != null ? m.poolReserveUsd : null, thin: m.thin !== false,
       tradeChain: "ton", noWallet, stale: !!d.stale, address: d.address,
       networks: [{ chain: "ton", supported: true, sendable: false, qty: qn(m.qty), value: noWallet ? null : vn(m.valueUsd), address: master, explorerName: "Tonviewer", explorerUrl: "https://tonviewer.com/" + master, label: "TON" }] },
   ];
@@ -2105,10 +2105,11 @@ function renderWalletDetail() {
   } else if (isBtcAsset(a) && routes.buy.ok) {
     $("wd-caps").textContent = `Max ${money(caps.maxTradeUsd || 25)} per trade · ${money(caps.remainingTodayUsd ?? caps.maxDailyUsd ?? 50)} left today of ${money(caps.maxDailyUsd || 50)} · BTC goes only to your own Bitcoin wallet · each buy waits for your approval (2FA on the website, or yes in chat)`;
   } else $("wd-caps").textContent = "";
-  if (a.symbol === "MISSION") {   // CoinGecko's only quote is old and there is no active trading: say so, and show no dollar value made from it
+  if (a.symbol === "MISSION") {   // price = last trade in the (tiny) MISSION/TON pool: say when, and that it is not a sale value
     const when = a.priceAsOf ? formatEt(a.priceAsOf).replace(/^Updated\s*/i, "") : "";
-    $("wd-caps").textContent = a.priceUsd == null ? "No price available for MISSION right now." : a.priceStale
-      ? `MISSION has no recent trades. Last CoinGecko price ${moneyTiny(a.priceUsd)}${when ? " (" + when + ")" : ""}; no dollar value is shown.` : "";
+    const liq = a.poolReserveUsd != null && Number.isFinite(Number(a.poolReserveUsd)) ? ` The pool holds only ${money(Number(a.poolReserveUsd))}` : " The pool is tiny";
+    $("wd-caps").textContent = a.priceUsd == null ? "No price available for MISSION right now (no trade found in its TON pool)."
+      : `Last trade price ${moneyTiny(a.priceUsd)}${when ? " · last trade " + when : ""}.${a.thin === false ? "" : liq + ", so this is the last trade price, not an amount you could sell it for."}`;
   }
   $("wd-caps").hidden = !$("wd-caps").textContent;
   $("wd-buy").textContent = isBtcAsset(a) ? "Buy BTC (THORChain)" : "Buy";
@@ -4225,6 +4226,26 @@ async function loadTon() {
     if (walletView) renderWalletBalance(walletView); else paintDisplayedBalance();
     if (wd.open && isTonAsset({ symbol: wd.sym })) renderWalletDetail();
   }
+  refreshMissionPriceFromPool(seq);
+}
+// GeckoTerminal limits requests per source IP and the Worker's IPs are shared, so the Worker's $MISSION price read can come back empty or from its last-good copy
+// (priceCached). Then the browser reads the pool's last trade itself (public data, mission-price.js) and shows that, with its own trade time.
+async function refreshMissionPriceFromPool(seq) {
+  const m0 = tonView && tonView.mission;
+  if (!m0 || !tonView.address || (m0.priceUsd != null && !m0.priceCached)) return;
+  let t = null;
+  try { t = await missionLastTrade(); } catch { /* keep what the Worker sent */ }
+  if (!t || seq !== tonSeq || !tonView || !tonView.mission) return;
+  const m = tonView.mission;
+  if (m.priceUsd != null && m.priceAsOf && Date.parse(m.priceAsOf) > Date.parse(t.asOf)) return;   // the Worker already has a newer trade
+  const qty = Number(m.qty);
+  tonView = { ...tonView, mission: { ...m, priceUsd: t.price, priceAsOf: t.asOf, priceSource: "geckoterminal", priceKind: t.kind, priceStale: false, priceCached: false,
+    valueUsd: m.qty != null && Number.isFinite(qty) ? Math.round(qty * t.price * 100) / 100 : null } };
+  if (acctMode === "wallet") {
+    if (walletView) renderWalletBalance(walletView); else paintDisplayedBalance();
+    if (wd.open && isTonAsset({ symbol: wd.sym })) renderWalletDetail();
+    if (cm.open && cm.wallet) cmRenderPosition();
+  }
 }
 function xrpFmt(n) {
   const x = Number(n);
@@ -6230,6 +6251,7 @@ const CM_DEX = {
   SHIB: { network: "eth", address: "0x95ad61b0a150d79219dcf64e1e6cc01f0b64c4ce" },
   PEPE: { network: "eth", address: "0x6982508145454ce325ddbe47a25d4ec3d2311933" },
   USDAILY: { network: "solana", address: "CvbjdTr2JncrzyQG9i6wcFmwWRQZmjkZX6Tap6Mpmoon", pool: "en1WUCiM7UMmvuqEKdBybUGyNHAt4u8DkSuJ3RYK3zC" },
+  MISSION: { network: "ton", address: "EQDDhgqmuh16lpAaTvAqzQ-zo7_HqjrUNJxmIhFeXwVUSUAe", pool: "EQBiHr4_yylDbQKB4LwhJ4Y5VL8hosIMZcBF_FqAFDYq03_6" },   // tiny MISSION/TON pool: the only live venue
 };
 const CM_GT_PLAN = { "1d": { tf: "minute", agg: 15, span: 86400 }, "7d": { tf: "hour", agg: 1, span: 7 * 86400 }, "1m": { tf: "hour", agg: 4, span: 30 * 86400 }, "1y": { tf: "day", agg: 1, span: 365 * 86400 }, all: { tf: "day", agg: 1, span: null } };
 
@@ -6294,7 +6316,8 @@ async function cmGtDirect(sym, range) {
     const qs = new URLSearchParams({ aggregate: String(plan.agg), limit: "1000", currency: "usd", before_timestamp: String(before) });
     let d;
     try {
-      d = await getJson(`https://api.geckoterminal.com/api/v2/networks/${tok.network}/pools/${pool}/ohlcv/${plan.tf}?${qs}`);
+      const gtUrl = `https://api.geckoterminal.com/api/v2/networks/${tok.network}/pools/${pool}/ohlcv/${plan.tf}?${qs}`;
+      try { d = await getJson(gtUrl); } catch { await new Promise((ok) => setTimeout(ok, 1500)); d = await getJson(gtUrl); }   // GeckoTerminal limits per IP: one more try
     } catch (e) {
       if (all.length) break;
       throw e;
@@ -6336,13 +6359,29 @@ async function cmLoadSeries(sym, asset, range, product) {
   const hit = cmSeriesCache.get(key);
   if (hit && Date.now() - hit.at < 60000) return hit.data;
   let data = null, unsupported = false;
-  try {
-    const qs = new URLSearchParams({ symbol: sym, range, asset });
-    if (asset === "crypto" && product && product !== sym) qs.set("product", product);
-    const r = await fetch(`${API}/chart?${qs}`, { headers: await authHeaders() });
-    if (r.ok) { const d = await r.json(); if (Array.isArray(d.points) && d.points.length >= 2) data = { points: d.points, source: d.source, candles: Array.isArray(d.candles) && d.candles.length ? d.candles : null }; }
-    else if (r.status === 404) unsupported = true;
-  } catch { /* try the browser fallback below */ }
+  const viaWorker = async () => {
+    try {
+      const qs = new URLSearchParams({ symbol: sym, range, asset });
+      if (asset === "crypto" && product && product !== sym) qs.set("product", product);
+      const r = await fetch(`${API}/chart?${qs}`, { headers: await authHeaders() });
+      if (r.ok) { const d = await r.json(); if (Array.isArray(d.points) && d.points.length >= 2) return { points: d.points, source: d.source, candles: Array.isArray(d.candles) && d.candles.length ? d.candles : null }; }
+      else if (r.status === 404) unsupported = true;
+    } catch { /* try the browser fallback below */ }
+    return null;
+  };
+  if (asset === "crypto" && CM_DEX[sym]) {
+    // DEX-only coins (BABYDOGE, USDAILY, MISSION...) come from GeckoTerminal, which limits requests per source IP; the Worker's shared IPs are often throttled and it
+    // retries for several seconds first. So the browser reads the pool itself 3 seconds after asking the Worker, and the first real answer wins.
+    let answered = false;
+    const hedge = new Promise((ok) => setTimeout(() => (answered ? ok(null) : cmGtDirect(sym, range).then(ok, () => ok(null))), 2000));
+    const w = viaWorker();
+    data = await new Promise((ok) => {
+      let left = 2;
+      const done = (v) => { if (v) { answered = true; ok(v); } else if (--left === 0) ok(null); };
+      w.then(done, () => done(null)); hedge.then(done, () => done(null));
+    });
+    if (data) unsupported = false;
+  } else data = await viaWorker();
   if (!data && asset === "crypto") {
     try { data = await cmGtDirect(sym, range); unsupported = false; } catch { /* next */ }
     if (!data) { try { data = await cmGeckoDirect(sym, range); unsupported = false; } catch { /* next */ } }
@@ -6449,6 +6488,24 @@ function noteCostPayload(sym, d) {
   if (!d) return;
   const prev = costPayloads.get(sym);
   costPayloads.set(sym, { cb: d.costBasis && d.costBasis.keys ? d.costBasis : null, at: Date.now(), syncing: !!d.syncing, n: d.syncing ? ((prev && prev.n) || 0) + 1 : 0 });
+  if (sym === "MISSION") fillMissionCostFromPool();
+}
+// The Worker prices a $MISSION receive from the MISSION/TON pool (GeckoTerminal); when its shared IP is throttled the receive comes back unpriced.
+// Then the browser prices it from the same pool (mission-price.js: 1-minute candle containing the receive, else the last trade before it).
+let missionCostBusy = false;
+async function fillMissionCostFromPool() {
+  const pl = costPayloads.get("MISSION");
+  const e = pl && pl.cb && pl.cb.keys && pl.cb.keys["MISSION@ton"];
+  if (missionCostBusy || !e || !(e.unpriced > 0)) return;
+  missionCostBusy = true;
+  try {
+    const filled = await fillMissionEntry(e);
+    const cur = costPayloads.get("MISSION");
+    if (filled && filled.unpriced < e.unpriced && cur && cur.cb && cur.cb.keys && cur.cb.keys["MISSION@ton"] === e) {
+      costPayloads.set("MISSION", { ...cur, cb: { ...cur.cb, keys: { ...cur.cb.keys, "MISSION@ton": filled } } });
+      refreshWalletCostViews();
+    }
+  } catch { /* keep the dash and its reason */ } finally { missionCostBusy = false; }
 }
 /** Cost of what is left in `entries` (one network) for `bal` coins on it: average cost x balance. {cost} or {why}. */
 function costForChain(entries, bal, native, label) {
@@ -6483,8 +6540,7 @@ function walletReceiveCost(a) {
     total += r.cost; any = true;
     if (r.why) why = why || r.why;
   }
-  if (why && a.symbol === "MISSION" && /price at the receive time/.test(why)) why = "MISSION has no price at the receive time (no recent trades)";
-  if (why) return { cost: null, why };
+  if (why) return { cost: null, why: a.symbol === "MISSION" && /price at the receive time/.test(why) ? "the MISSION pool price at the receive time didn't load" : why };
   return any ? { cost: total } : { cost: null, why: "no receive on record" };
 }
 let costPrefetchBusy = false, costPrefetchAgain = false;

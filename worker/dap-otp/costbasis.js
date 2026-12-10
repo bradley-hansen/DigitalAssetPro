@@ -8,12 +8,14 @@
 const UA = "DigitalAssetPro/1.0 (+https://digitalassetpro.io)";
 const CB = "https://api.exchange.coinbase.com/products/";
 // cbBTC is priced from BTC everywhere in this app (priceAs BTC), so its receive-time price is the BTC-USD candle.
-export const CB_PRODUCT = { BNB: "BNB-USD", ETH: "ETH-USD", SOL: "SOL-USD", BTC: "BTC-USD", DOGE: "DOGE-USD", SHIB: "SHIB-USD", PEPE: "PEPE-USD", XRP: "XRP-USD", CBBTC: "BTC-USD", TON: "TON-USD" };   // $MISSION has no market with a price at the receive time, so its receives stay "unpriced" (never guessed)
+export const CB_PRODUCT = { BNB: "BNB-USD", ETH: "ETH-USD", SOL: "SOL-USD", BTC: "BTC-USD", DOGE: "DOGE-USD", SHIB: "SHIB-USD", PEPE: "PEPE-USD", XRP: "XRP-USD", CBBTC: "BTC-USD", TON: "TON-USD" };
 // DEX-only coins: the deepest pool. BABYDOGE is one asset in this app (one price on every network), so the liquid BSC BabyDoge/WBNB pool prices it everywhere;
 // the Base BabyDoge pools are thin ($3k to $14k) and disagree with each other.
 const GT_POOL = {
   BABYDOGE: { network: "bsc", pool: "0xc736ca3d9b1e90af4230bd8f9626528b3d4e0ee0", label: "GeckoTerminal BabyDoge/WBNB pool on BSC, 1-minute candle" },
   USDAILY: { network: "solana", pool: "en1WUCiM7UMmvuqEKdBybUGyNHAt4u8DkSuJ3RYK3zC", token: "CvbjdTr2JncrzyQG9i6wcFmwWRQZmjkZX6Tap6Mpmoon", label: "GeckoTerminal USDAILY pool on Solana, 1-minute candle" },
+  // $MISSION: the MISSION/TON pool (tiny, trades rarely), so a receive is priced at the 1-minute candle containing it or the pool's last trade before it
+  MISSION: { network: "ton", pool: "EQBiHr4_yylDbQKB4LwhJ4Y5VL8hosIMZcBF_FqAFDYq03_6", token: "EQDDhgqmuh16lpAaTvAqzQ-zo7_HqjrUNJxmIhFeXwVUSUAe", label: "GeckoTerminal MISSION/TON pool on TON, 1-minute candle" },
 };
 const GECKO_ID = { BABYDOGE: "baby-doge-coin", USDC: "usd-coin" };
 export const COST_METHOD = "Average cost. Each receive costs its amount x the USD price at the receive time; a send out removes the cost of the amount sent in proportion (sending everything wipes it out); Requests dust isn't counted.";
@@ -21,14 +23,15 @@ const iso = (t) => new Date(t * 1000).toISOString();
 const num = (x) => (x != null && Number.isFinite(Number(x)) ? Number(x) : null);
 const r6 = (x) => Math.round(x * 1e6) / 1e6;
 async function getJson(url, ms = 12000) {
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const tries = String(url).startsWith("https://api.geckoterminal.com") ? 4 : 2;   // GeckoTerminal counts per (shared) source IP: a few longer-spaced tries
+  for (let attempt = 0; attempt < tries; attempt++) {
     const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), ms);
     try {
       const r = await fetch(url, { headers: { Accept: "application/json", "User-Agent": UA }, signal: ctl.signal });
       if (r.ok) return await r.json();
       if (r.status !== 429 && r.status < 500) return null;
     } catch { /* retry once */ } finally { clearTimeout(t); }
-    await new Promise((res) => setTimeout(res, 1500));
+    await new Promise((res) => setTimeout(res, 1500 * (attempt + 1)));
   }
   return null;
 }

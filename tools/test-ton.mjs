@@ -16,12 +16,17 @@ assert.strictEqual(t.TON_ADDRESS, MY);
 assert.ok(t.isValidTonAddress(MY));
 assert.strictEqual(t.tonRaw(MY), "0:04c5314d703c163e2581390439ac8a247107eb59f4d9ddcb5457ebe362dfcdb4");
 let calls = [];
-const env = { OTP_KV: { get: async () => null, put: async () => {} } };
+const kvStore = new Map();
+const env = { OTP_KV: { get: async (k) => kvStore.get(k) || null, put: async (k, v) => { kvStore.set(k, v); } } };
 const f = async (url) => {
   calls.push(url);
   const ok = (j) => ({ ok: true, status: 200, json: async () => ({ ...j }) });
   if (url.includes("coinbase.com")) return ok({ price: "0.77" });
-  if (url.includes("token_price")) return ok({ [t.MISSION_MASTER]: { usd: 8.238e-9, last_updated_at: 1778065380 } });
+  if (url.includes("geckoterminal.com") && url.endsWith("/trades")) return ok({ data: [
+    { attributes: { block_timestamp: "2026-12-09T19:20:56Z", kind: "sell", from_token_address: t.MISSION_MASTER, to_token_address: "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c", price_from_in_usd: "0.0000000076965082567006", price_to_in_usd: "0.771158", is_anomalous: false } },
+    { attributes: { block_timestamp: "2026-12-10T06:15:44Z", kind: "buy", from_token_address: "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c", to_token_address: t.MISSION_MASTER, price_from_in_usd: "0.764446", price_to_in_usd: "0.00000000827757184792248", is_anomalous: false } },
+    { attributes: { block_timestamp: "2026-12-10T07:00:00Z", kind: "buy", from_token_address: "x", to_token_address: t.MISSION_MASTER, price_to_in_usd: "1", is_anomalous: true } }] });
+  if (url.includes("geckoterminal.com")) return ok({ data: { attributes: { reserve_in_usd: "0.2394" } } });
   if (url.includes("tonapi.io") && url.includes("/jettons/")) return { ok: false, status: 404, json: async () => ({ error: "no jetton wallet" }) };
   if (url.includes("tonapi.io") && url.includes("/events")) return ok({ events: [], next_from: 0 });
   if (url.includes("tonapi.io")) return ok({ address: t.tonRaw(MY), balance: 0, last_activity: 0, status: "nonexist", is_wallet: true });
@@ -30,9 +35,22 @@ const f = async (url) => {
 const v = await t.readTonView(env, f);
 assert.strictEqual(v.configured, true); assert.strictEqual(v.address, MY); assert.strictEqual(v.noWalletMessage, null);
 assert.strictEqual(v.ton.qty, 0); assert.strictEqual(v.mission.qty, 0); assert.strictEqual(v.ton.valueUsd, 0); assert.deepStrictEqual(v.errors, []);
-assert.strictEqual(v.mission.valueUsd, null); assert.strictEqual(v.mission.priceStale, true);   // stale quote: no dollar value is made from it
-assert.strictEqual(v.ton.priceUsd, 0.77); assert.strictEqual(v.mission.priceUsd, 8.238e-9); assert.strictEqual(v.sendEnabled, false); assert.strictEqual(v.stale, false);
+assert.strictEqual(v.mission.valueUsd, 0); assert.strictEqual(v.mission.priceStale, false); assert.strictEqual(v.mission.thin, true);   // price = the pool's last trade (qty 0 here)
+assert.strictEqual(v.mission.priceAsOf, "2026-12-10T06:15:44.000Z"); assert.strictEqual(v.mission.poolReserveUsd, 0.2394); assert.strictEqual(v.mission.priceSource, "geckoterminal");
+assert.strictEqual(v.ton.priceUsd, 0.77); assert.strictEqual(v.mission.priceUsd, 8.27757184792248e-9); assert.strictEqual(v.sendEnabled, false); assert.strictEqual(v.stale, false);
 assert.ok(calls.some((u) => u.includes("tonapi.io/v2/accounts/" + MY)), "reads the configured address");
+// GeckoTerminal throttles the Worker's shared IPs (429): the last good last-trade price is kept in KV and used (flagged cached) instead of a blank row
+{
+  kvStore.delete("wallet:ton-last");
+  assert.ok(kvStore.get(t.MISSION_PRICE_KEY), "last good price saved");
+  const f429 = async (url) => (url.includes("geckoterminal.com") ? { ok: false, status: 429, json: async () => ({}) } : f(url));
+  const v2 = await t.readTonView(env, f429);
+  assert.strictEqual(v2.mission.priceUsd, 8.27757184792248e-9); assert.strictEqual(v2.mission.priceCached, true); assert.strictEqual(v2.mission.priceAsOf, "2026-12-10T06:15:44.000Z");
+  kvStore.delete("wallet:ton-last"); kvStore.delete(t.MISSION_PRICE_KEY);
+  const v3 = await t.readTonView(env, f429);
+  assert.strictEqual(v3.mission.priceUsd, null); assert.strictEqual(v3.mission.valueUsd, null); assert.ok(v3.errors.includes("mission_price_unavailable"));
+  kvStore.delete("wallet:ton-last");
+}
 assert.deepStrictEqual(await t.fetchTonRows(MY, { TON: 0.77 }, f), []);
 // an events 404 (address unknown to TonAPI) also reads as empty history, not an error
 assert.deepStrictEqual(await t.fetchTonRows(MY, {}, async () => ({ ok: false, status: 404, json: async () => ({}) })), []);
@@ -124,13 +142,17 @@ await assert.rejects(() => t.fetchTonRows(MY, {}, async () => ({ ok: false, stat
   assert.strictEqual(b.ton, 4.029999999); assert.strictEqual(b.mission, null);
 }
 
-// receive-time cost basis: TON receives are priced from the Coinbase TON-USD candle at the receive; MISSION (no quote at the time) stays unpriced, never guessed
+// receive-time cost basis: TON receives are priced from the Coinbase TON-USD candle at the receive; MISSION is priced from its TON pool (1-minute candle, else the last trade before the receive); no price = unpriced, never guessed
 {
   const cb = await import("../worker/dap-otp/costbasis.js");
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (url) => {
     const u = String(url);
     if (u.includes("api.exchange.coinbase.com/products/TON-USD/candles")) { const S = Math.floor(Date.parse(new URL(u).searchParams.get("start")) / 1000); return { ok: true, status: 200, json: async () => [[S, 0.7, 0.8, 0.7, 0.75, 10]] }; }
+    if (u.includes("geckoterminal.com/api/v2/networks/ton/pools/" + t.MISSION_POOL + "/ohlcv/minute")) {
+      const before = Number(new URL(u).searchParams.get("before_timestamp"));
+      return { ok: true, status: 200, json: async () => ({ data: { attributes: { ohlcv_list: [[1796883300, 7.6965082567006e-09, 8.27757184792248e-09, 7.6965082567006e-09, 8.27757184792248e-09, 0.084], [1796844000, 8e-9, 8e-9, 7.6965082567006e-09, 7.6965082567006e-09, 0.077]].filter((c) => c[0] <= before) } } }) };
+    }
     throw new Error("unexpected fetch " + u);
   };
   try {
@@ -140,15 +162,23 @@ await assert.rejects(() => t.fetchTonRows(MY, {}, async () => ({ ok: false, stat
     const r = await cb.computeCostBasis(rows, { store });
     const ton = r.keys["TON@ton"], mis = r.keys["MISSION@ton"];
     assert.strictEqual(ton.unpriced, 0); assert.strictEqual(ton.remainingQty, 4.03); assert.strictEqual(ton.remainingCostUsd, 3.0225); assert.strictEqual(ton.receipts[0].price, 0.75);
-    assert.strictEqual(mis.unpriced, 1); assert.strictEqual(mis.usd, null);
+    assert.strictEqual(mis.unpriced, 0); assert.strictEqual(mis.receipts[0].price, 8.27757184792248e-9); assert.strictEqual(mis.receipts[0].exact, false);   // no trade in that minute: the pool's last trade before the receive
+    assert.strictEqual(mis.remainingQty, 1); assert.ok(/MISSION\/TON pool/.test(mis.receipts[0].source));
   } finally { globalThis.fetch = realFetch; }
 }
 
-// MISSION price staleness
-const now = Date.parse("2026-12-09T12:00:00Z");
-assert.strictEqual(t.parseMissionPrice({ [t.MISSION_MASTER]: { usd: 1e-8, last_updated_at: Math.floor(now / 1000) - 60 } }, now).stale, false);
-assert.strictEqual(t.parseMissionPrice({ [t.MISSION_MASTER]: { usd: 1e-8, last_updated_at: Math.floor(now / 1000) - 3 * 86400 } }, now).stale, true);
-assert.strictEqual(t.parseMissionPrice({}, now).price, null);
+// MISSION price = newest non-anomalous trade; empty trades fall back to the latest 1-minute candle; nothing = null
+assert.deepStrictEqual(t.parseMissionTrades({ data: [{ attributes: { block_timestamp: "2026-12-10T06:15:44Z", to_token_address: t.MISSION_MASTER, price_to_in_usd: "8e-9" } }] }), { price: 8e-9, asOf: "2026-12-10T06:15:44.000Z" });
+assert.strictEqual(t.parseMissionTrades({ data: [] }), null); assert.strictEqual(t.parseMissionTrades({}), null);
+assert.deepStrictEqual(t.parseMissionCandle({ data: { attributes: { ohlcv_list: [[1796883300, 1, 1, 1, 8e-9, 1]] } } }), { price: 8e-9, asOf: "2026-12-10T06:15:00.000Z" });
+assert.strictEqual(t.parseMissionCandle({}), null);
+{
+  const none = async (url) => (url.endsWith("/trades") ? { ok: true, status: 200, json: async () => ({ data: [] }) } : url.includes("/ohlcv/minute") ? { ok: true, status: 200, json: async () => ({ data: { attributes: { ohlcv_list: [[1796883300, 1, 1, 1, 8e-9, 1]] } } }) } : { ok: true, status: 200, json: async () => ({ data: { attributes: { reserve_in_usd: "0.24" } } }) });
+  const m = await t.fetchMissionPrice(none);
+  assert.strictEqual(m.price, 8e-9); assert.strictEqual(m.kind, "candle"); assert.strictEqual(m.asOf, "2026-12-10T06:15:00.000Z");
+  const dead = await t.fetchMissionPrice(async () => { throw new Error("down"); });
+  assert.strictEqual(dead.price, null);
+}
 
 // balances (mock TonAPI shapes)
 assert.strictEqual(t.parseTonBalance({ balance: 2500000000 }), 2.5);

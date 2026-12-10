@@ -34,6 +34,8 @@ const DEX_TOKENS = {
   SHIB: { network: "eth", address: "0x95ad61b0a150d79219dcf64e1e6cc01f0b64c4ce" },
   PEPE: { network: "eth", address: "0x6982508145454ce325ddbe47a25d4ec3d2311933" },
   USDAILY: { network: "solana", address: "CvbjdTr2JncrzyQG9i6wcFmwWRQZmjkZX6Tap6Mpmoon", pool: "en1WUCiM7UMmvuqEKdBybUGyNHAt4u8DkSuJ3RYK3zC" },
+  // $MISSION on TON: its only live venue is the (tiny) MISSION/TON pool; exchanges don't list it and CoinGecko's quote is months old.
+  MISSION: { network: "ton", address: "EQDDhgqmuh16lpAaTvAqzQ-zo7_HqjrUNJxmIhFeXwVUSUAe", pool: "EQBiHr4_yylDbQKB4LwhJ4Y5VL8hosIMZcBF_FqAFDYq03_6" },
 };
 const YH_PLAN = { "1d": ["1d", "5m"], "7d": ["5d", "30m"], "1m": ["1mo", "1h"], "1y": ["1y", "1d"], all: ["max", "1wk"] };
 const TTL_SEC = { "1d": 60, "7d": 300, "1m": 900, "1y": 3600, all: 3600 };
@@ -49,14 +51,22 @@ class Unsupported extends Error {}
 
 async function getJson(url, init) {
   let r;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  // GeckoTerminal's free tier counts per source IP and the Worker's egress IPs are shared, so its 429s are often a busy moment rather than a block:
+  // it gets more, longer-spaced tries (about 9 s in all) before the browser fallback in dashboard.js takes over.
+  const gt = String(url).startsWith(GT);
+  const tries = gt ? 5 : 3;
+  for (let attempt = 0; attempt < tries; attempt++) {
     r = await fetch(url, { ...init, headers: { Accept: "application/json", "User-Agent": UA, ...((init && init.headers) || {}) } });
     // Shared Cloudflare egress IPs get throttled / bounced now and then: a couple of backoff retries on 429 and 5xx.
-    if (attempt < 2 && (r.status === 429 || r.status >= 500)) { await new Promise((ok) => setTimeout(ok, (r.status === 429 ? 800 : 350) * (attempt + 1))); continue; }
+    if (attempt < tries - 1 && (r.status === 429 || r.status >= 500)) { await new Promise((ok) => setTimeout(ok, (r.status === 429 ? (gt ? 1200 : 800) : 350) * (attempt + 1) + Math.floor(Math.random() * 300))); continue; }
     break;
   }
   if (r.status === 404) throw new Unsupported("not_found");
-  if (!r.ok) { const e = new Error("upstream_" + r.status); e.status = r.status; throw e; }
+  if (!r.ok) {
+    const e = new Error("upstream_" + r.status); e.status = r.status;
+    if (r.status === 429) { e.retryAfter = r.headers.get("retry-after") || null; try { e.snippet = (await r.text()).slice(0, 80); } catch { /* none */ } }
+    throw e;
+  }
   return r.json();
 }
 
@@ -240,7 +250,7 @@ async function firstSource(sources) {
   const errs = [];
   for (const [name, run] of sources) {
     try { return { source: name, value: await run() }; }
-    catch (e) { errs.push([name, e instanceof Unsupported ? "unsupported" : String(e && e.message || e)]); }
+    catch (e) { errs.push([name, e instanceof Unsupported ? "unsupported" : String(e && e.message || e) + (e && e.status === 429 ? `(ra=${e.retryAfter || "-"} ${String(e.snippet || "").replace(/\s+/g, " ").slice(0, 50)})` : "")]); }
   }
   // Nobody has the coin: unsupported. Any source failing for another reason (blocked, rate limited, down): upstream trouble.
   if (errs.every(([, m]) => m === "unsupported")) throw new Unsupported("no_source");
@@ -442,7 +452,7 @@ export function createChart({ json }) {
       if (stale) return new Response(stale, { status: 200, headers });   // serve the last good copy if upstream is down
       if (e instanceof Unsupported) return json({ error: "unsupported", message: asset === "stock" ? "No price history is available for this stock." : "No price history is available for this coin." }, 404, cors);
       console.error("chart upstream", String(e && e.message || e));
-      return json({ error: "upstream_error", detail: String(e && e.message || e).slice(0, 80), message: "Price history is temporarily unavailable. Try again shortly." }, 502, cors);
+      return json({ error: "upstream_error", detail: String(e && e.message || e).slice(0, 200), message: "Price history is temporarily unavailable. Try again shortly." }, 502, cors);
     }
   }
 

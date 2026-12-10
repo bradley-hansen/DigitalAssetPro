@@ -6,7 +6,7 @@
 // $MISSION jetton master (verified 2026-12-09): EQDDhgqmuh16lpAaTvAqzQ-zo7_HqjrUNJxmIhFeXwVUSUAe  (raw 0:c3860aa6ba1d7a96901a4ef02acd0fb3a3bfc7aa3ad4349c6622115e5f055449)
 //   evidence: TonAPI whitelist-verified jetton_master "MissionPawssible / MISSION", 9 decimals, admin = zero address (renounced), 1,756 holders;
 //   Tonviewer + Tonscan show the same master; KuCoin and Gate listing posts name this contract; CoinDesk, cexorer and tonqco/ton-assets list it.
-// Sources: balance/history TonAPI (public); TON price Coinbase TON-USD -> Kraken -> CoinGecko; MISSION price CoinGecko on-chain token price.
+// Sources: balance/history TonAPI (public); TON price Coinbase TON-USD -> Kraken -> CoinGecko; MISSION price = last trade in the GeckoTerminal MISSION/TON pool.
 
 export const TON_ADDRESS = "UQAExTFNcDwWPiWBOQQ5rIokcQfrWfTZ3ctUV-vjYt_NtCDt";   // Bradley's public TON address (non-bounceable UQ… form; view only, no key)
 export const MISSION_MASTER = "EQDDhgqmuh16lpAaTvAqzQ-zo7_HqjrUNJxmIhFeXwVUSUAe";
@@ -14,7 +14,6 @@ export const MISSION_DECIMALS = 9;
 export const TON_DECIMALS = 9;
 export const TON_TX_URL = "https://tonviewer.com/transaction/";
 export const TON_ADDR_URL = "https://tonviewer.com/";
-export const MISSION_PRICE_STALE_MS = 48 * 3600 * 1000;   // CoinGecko's last update for MISSION older than this = "no recent trades"
 const UA = "DigitalAssetPro/1.0 (+https://digitalassetpro.io)";
 const FINITE = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; };
 const round = (n, dp) => { const f = 10 ** dp; return Math.round(Number(n) * f) / f; };
@@ -90,20 +89,47 @@ export async function fetchTonPrice(fetchImpl = fetch) {
   }
   return { price: null, source: null };
 }
-// MISSION has no active DEX liquidity and its exchange listings are closed, so CoinGecko's on-chain price is the only quote. It carries its own
-// last_updated_at; a quote older than MISSION_PRICE_STALE_MS is returned but flagged stale, and the dashboard then shows no dollar value.
-export function parseMissionPrice(d, now = Date.now()) {
-  const x = d && d[MISSION_MASTER];
-  const price = FINITE(x && x.usd);
-  if (price == null || price <= 0) return { price: null, asOf: null, stale: false, source: null };
-  const ts = FINITE(x.last_updated_at);
-  const asOf = ts != null ? new Date(ts * 1000).toISOString() : null;
-  return { price, asOf, stale: asOf == null || now - Date.parse(asOf) > MISSION_PRICE_STALE_MS, source: "coingecko" };
+// $MISSION price = the price of the LAST TRADE in its GeckoTerminal MISSION/TON pool (the only live venue; exchange listings are closed and CoinGecko's
+// quote is months old, so it is not used). The pool is tiny (a few tenths of a dollar of liquidity), so this is a last-trade price, not an amount the
+// holding could be sold for: the dashboard shows the trade time and says so. Never guessed: no trade found = price null.
+export const MISSION_POOL = "EQBiHr4_yylDbQKB4LwhJ4Y5VL8hosIMZcBF_FqAFDYq03_6";
+export const MISSION_PRICE_KEY = "wallet:mission-price:v1";
+const GT_TON = "https://api.geckoterminal.com/api/v2/networks/ton/pools/" + MISSION_POOL;
+/** Newest non-anomalous trade of the pool that involves the MISSION jetton -> { price, asOf } or null. */
+export function parseMissionTrades(d) {
+  const list = (d && Array.isArray(d.data) ? d.data : []).map((x) => x && x.attributes).filter(Boolean)
+    .filter((a) => !a.is_anomalous && a.block_timestamp && Date.parse(a.block_timestamp) > 0)
+    .sort((x, y) => Date.parse(y.block_timestamp) - Date.parse(x.block_timestamp));
+  for (const a of list) {
+    const px = a.to_token_address === MISSION_MASTER ? FINITE(a.price_to_in_usd) : a.from_token_address === MISSION_MASTER ? FINITE(a.price_from_in_usd) : null;
+    if (px != null && px > 0) return { price: px, asOf: new Date(Date.parse(a.block_timestamp)).toISOString() };
+  }
+  return null;
+}
+/** Latest 1-minute candle with a trade (when the 24-hour trades list is empty): its close is the last trade price, time = the candle's minute. */
+export function parseMissionCandle(d) {
+  const l = d && d.data && d.data.attributes && d.data.attributes.ohlcv_list;
+  const c = Array.isArray(l) ? l.filter((x) => FINITE(x[4]) > 0).sort((x, y) => y[0] - x[0])[0] : null;
+  return c ? { price: Number(c[4]), asOf: new Date(Number(c[0]) * 1000).toISOString() } : null;
 }
 export async function fetchMissionPrice(fetchImpl = fetch) {
+  const none = { price: null, asOf: null, stale: false, source: null };
   try {
-    return parseMissionPrice(await getJson(`https://api.coingecko.com/api/v3/simple/token_price/the-open-network?contract_addresses=${MISSION_MASTER}&vs_currencies=usd&include_last_updated_at=true`, fetchImpl, 7000));
-  } catch { return { price: null, asOf: null, stale: false, source: null, error: "price_unavailable" }; }
+    const [tr, pool] = await Promise.all([
+      getJsonRetry(GT_TON + "/trades", fetchImpl, 8000).catch(() => null),
+      getJson(GT_TON, fetchImpl, 8000).catch(() => null),
+    ]);
+    let last = parseMissionTrades(tr);
+    let kind = "trade";
+    if (!last) {
+      const now = Math.floor(Date.now() / 1000);
+      last = parseMissionCandle(await getJson(`${GT_TON}/ohlcv/minute?aggregate=1&limit=1&currency=usd&token=base&before_timestamp=${now + 60}`, fetchImpl, 8000).catch(() => null));
+      kind = "candle";
+    }
+    if (!last) return { ...none, error: "price_unavailable" };
+    const reserve = FINITE(pool && pool.data && pool.data.attributes && pool.data.attributes.reserve_in_usd);
+    return { price: last.price, asOf: last.asOf, stale: false, source: "geckoterminal", kind, poolReserveUsd: reserve, thin: reserve == null || reserve < 1000 };
+  } catch { return { ...none, error: "price_unavailable" }; }
 }
 
 /* ------------------------------ balances (TonAPI) ------------------------------ */
@@ -285,8 +311,17 @@ export async function readTonView(env, fetchImpl = fetch) {
     fetchMissionPrice(fetchImpl),
     TON_ADDRESS ? fetchTonBalances(TON_ADDRESS, fetchImpl).catch((e) => { errors.push(String((e && e.message) || e).slice(0, 40)); return null; }) : Promise.resolve(null),
   ]);
-  if (mPx.error) errors.push("mission_" + mPx.error);
   const prev = cached && cached.address === TON_ADDRESS ? cached : null;
+  // GeckoTerminal counts requests per source IP and the Worker's IPs are shared, so a read can come back 429. The last good last-trade price is kept in KV
+  // (with its own trade time) and used when a read fails; the dashboard re-reads the pool from the browser when this is flagged cached.
+  if (mPx.price != null) { try { await env.OTP_KV.put(MISSION_PRICE_KEY, JSON.stringify({ price: mPx.price, asOf: mPx.asOf, kind: mPx.kind, poolReserveUsd: mPx.poolReserveUsd, thin: mPx.thin, savedAt: new Date().toISOString() }), { expirationTtl: 400 * 86400 }); } catch { /* best effort */ } }
+  else {
+    try {
+      const k = JSON.parse((await env.OTP_KV.get(MISSION_PRICE_KEY)) || "null");
+      if (k && k.price > 0) Object.assign(mPx, { price: k.price, asOf: k.asOf, source: "geckoterminal", kind: k.kind, poolReserveUsd: k.poolReserveUsd, thin: k.thin, cached: true });
+    } catch { /* none */ }
+  }
+  if (mPx.price == null && mPx.error) errors.push("mission_" + mPx.error);
   const tonQty = bal && bal.ton != null ? bal.ton : (prev && prev.ton ? prev.ton.qty : null);
   const misQty = bal && bal.mission != null ? bal.mission : (prev && prev.mission ? prev.mission.qty : null);
   const view = {
@@ -294,9 +329,10 @@ export async function readTonView(env, fetchImpl = fetch) {
     ton: { symbol: "TON", name: "Toncoin", qty: TON_ADDRESS ? tonQty : null, priceUsd: tonPx.price, priceSource: tonPx.source,
       valueUsd: TON_ADDRESS && tonQty != null && tonPx.price != null ? round(tonQty * tonPx.price, 2) : null },
     mission: { symbol: "MISSION", name: "MissionPawsible", master: MISSION_MASTER, decimals: MISSION_DECIMALS, qty: TON_ADDRESS ? misQty : null,
-      priceUsd: mPx.price, priceSource: mPx.source, priceAsOf: mPx.asOf, priceStale: !!mPx.stale,
-      // a quote that old isn't a live price, so no dollar value is made from it
-      valueUsd: TON_ADDRESS && misQty != null && mPx.price != null && !mPx.stale ? round(misQty * mPx.price, 2) : null },
+      priceUsd: mPx.price, priceSource: mPx.source, priceAsOf: mPx.asOf, priceStale: !!mPx.stale, priceKind: mPx.kind || null, priceCached: !!mPx.cached,
+      poolReserveUsd: mPx.poolReserveUsd != null ? mPx.poolReserveUsd : null, thin: !!mPx.thin,
+      // last-trade price x balance (a tiny pool: the dashboard labels it as the last trade, not a sale value)
+      valueUsd: TON_ADDRESS && misQty != null && mPx.price != null ? round(misQty * mPx.price, 2) : null },
     stale: !!(TON_ADDRESS && !bal && prev), errors: [...new Set(errors)], asOf: new Date().toISOString(), sendEnabled: false,
   };
   if (tonPx.price != null || mPx.price != null) { try { await env.OTP_KV.put(CACHE_KEY, JSON.stringify(view), { expirationTtl: 30 * 86400 }); } catch { /* best effort */ } }
