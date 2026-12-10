@@ -25,6 +25,8 @@
 //   POST /wallet/sol-quote          {symbol, to, amount} review numbers for a Solana send (fee, token-account rent, USD). Creates nothing.
 //                                   THORChain BTC buy REQUEST: {kind:"thorchain", symbol:"BTC", side:"buy", chain: bsc|eth, amountType:"dollars", amount}.
 //                                   The BTC destination is set by the Worker (saved self-custody bc1, pinned in thorswap.js); a client "to" is ignored.
+//   POST /wallet/ton-quote          {amount: USD} $MISSION buy review on STON.fi (read-only simulation, price impact, TON gas/reserve, keyReady). Creates nothing.
+//   POST /wallet/orders {kind:"stonfi", symbol:"MISSION", side:"buy", amountType:"dollars", amount}  $MISSION buy request (TON -> MISSION, tonswap.js)
 //   POST /wallet/thor-quote         {chain: bsc|eth, amount: USD} live THORNode review quote (BTC out, fees, minimum, halts). Creates nothing.
 //   POST /wallet/orders/:id/check   settle a submitted Solana send (re-broadcasts the same signed tx; never re-signs), or a THORChain buy's status
 //   POST /wallet/orders/:id/cancel  only while awaiting_approval
@@ -47,6 +49,7 @@
 import { Transaction, Interface, getAddress, computeAddress, SigningKey, secp256k1 } from "./ethers-lite.js";
 import { postSignedWebhook } from "./orders.js";
 import { approvalStatus, markApprovalUsed } from "./approval-core.js";
+import { validateTonBuyOrder, planTonBuy, executeTonBuy, settleTonBuy, tonBuyState, snap as tonSnap, compareTonQuote } from "./tonswap.js";
 import { createBtcRoutes } from "./btc.js";
 import { BASE_V3, quoteBest, buildV3Swap, buildV3Approve, assertV3Allowed } from "./baseswap.js";
 import { createXrpRoutes } from "./xrp.js";
@@ -879,6 +882,7 @@ export function validateWalletOrder(b, cfg) {
   if (!b || typeof b !== "object") return { error: "bad_body" };
   if (String(b.side || "").toLowerCase() === "send") return validateSendOrder(b, cfg);
   if (b.kind === "thorchain") return validateThorOrder(b, cfg);
+  if (b.kind === "stonfi") return validateTonBuyOrder(b, cfg);
   const symbol = String(b.symbol || "").trim().toUpperCase();
   const allowed = Object.keys(TOKENS).filter((s) => TOKENS[s].trade && CHAINS[TOKENS[s].trade] && !CHAINS[TOKENS[s].trade].readOnly);
   if (!allowed.includes(symbol)) return { error: "invalid_symbol", allowed };
@@ -1495,8 +1499,9 @@ export function createWallet({ json, rateLimit }) {
   async function create(env, body, source, ctx, cors) {
     const cfg = await loadConfig(env);
     const solSend = body && String(body.side || "").toLowerCase() === "send" && String(body.chain || "").toLowerCase() === "solana";
-    const setup = solSend ? await solSendSetup(env, cfg) : setupState(env, cfg);
-    if (!setup.ready) return json({ error: solSend ? "sol_send_not_set_up" : "wallet_not_set_up", setup }, 409, cors);
+    const tonBuy = body && body.kind === "stonfi";
+    const setup = tonBuy ? tonBuyState(env) : solSend ? await solSendSetup(env, cfg) : setupState(env, cfg);
+    if (!setup.ready) return json({ error: tonBuy ? "ton_key_missing" : solSend ? "sol_send_not_set_up" : "wallet_not_set_up", setup, message: setup.message || undefined }, 409, cors);
     const v = validateWalletOrder(body, cfg);
     if (v.error) return json(v, 400, cors);
     const list = await loadList(env);
@@ -1509,10 +1514,11 @@ export function createWallet({ json, rateLimit }) {
       o.to = dest.address;
     }
     let pr;
-    try { pr = o.kind === "thorchain" ? await planThor(env, cfg, o, list) : o.side === "send" ? await planSend(env, cfg, o, list) : await planTrade(env, cfg, o, list); } catch (e) { return json({ error: "quote_unavailable" }, 502, cors); }
+    try { pr = o.kind === "stonfi" ? await planTonBuy(env, cfg, o, spentToday(list)) : o.kind === "thorchain" ? await planThor(env, cfg, o, list) : o.side === "send" ? await planSend(env, cfg, o, list) : await planTrade(env, cfg, o, list); } catch (e) { return json({ error: "quote_unavailable" }, 502, cors); }
     if (!pr.ok) return json({ error: pr.problems[0].error, problems: pr.problems, quote: pr.plan.quote, gasEstimate: pr.plan.gasEstimate }, 400, cors);
     o.usdEstimate = pr.plan.usdEstimate; o.quote = pr.plan.quote; o.gasEstimate = pr.plan.gasEstimate;
     if (o.kind === "thorchain") o.thor = { createdQuote: thorSnap(pr.plan), links: null };
+    if (o.kind === "stonfi") { o.stonfi = { createdQuote: tonSnap(pr.plan) }; o.warnings = pr.plan.warnings; }
     if (o.side === "send") {
       const prot = await loadProtect(env);
       const rolling = round(rollingSendUsd(list) + o.usdEstimate, 2);
@@ -1545,6 +1551,13 @@ export function createWallet({ json, rateLimit }) {
     const list = await loadList(env);
     const o = list.find((x) => x.id === id);
     if (!o) return json({ error: "not_found" }, 404, cors);
+    if (o.kind === "stonfi") {
+      const pr = await planTonBuy(env, cfg, o, spentToday(list));
+      pr.problems.push(...compareTonQuote(pr.plan, o.stonfi && (o.stonfi.approvedQuote || o.stonfi.createdQuote)));
+      const st = tonBuyState(env);
+      if (!st.ready) pr.problems.push({ error: "ton_key_missing", message: st.message });
+      return json({ ok: pr.problems.length === 0, order: o, problems: pr.problems, quote: pr.plan.quote, gasEstimate: pr.plan.gasEstimate, warnings: pr.plan.warnings, usdEstimate: pr.plan.usdEstimate, balances: pr.plan.balances, caps: { maxTradeUsd: cfg.maxTradeUsd, maxDailyUsd: cfg.maxDailyUsd, spentTodayUsd: spentToday(list) } }, 200, cors);
+    }
     const setup = o.side === "send" && o.chain === "solana" ? await solSendSetup(env, cfg) : setupState(env, cfg);
     if (!setup.ready) return json({ error: "wallet_not_set_up", setup }, 409, cors);
     const pr = o.kind === "thorchain" ? await planThor(env, cfg, o, list, { checkVault: true }) : o.side === "send" ? await planSend(env, cfg, o, list) : await planTrade(env, cfg, o, list);
@@ -1563,6 +1576,11 @@ export function createWallet({ json, rateLimit }) {
     const list = await loadList(env);
     const o = list.find((x) => x.id === id);
     if (!o) return setupState(env, cfg).ready ? json({ error: "not_found" }, 404, cors) : json({ error: "wallet_not_set_up", setup: setupState(env, cfg) }, 409, cors);
+    if (o.kind === "stonfi") {
+      // $MISSION buy on STON.fi: approval, caps, TON reserve, pinned router/pool, fresh-quote check, key-address match, KV lock — all in tonswap.js.
+      const [res, st] = await executeTonBuy(env, cfg, o, list, viaWeb, { saveOrder, setStatus, spentToday, approvalStatus, markApprovalUsed });
+      return json(res, st, cors);
+    }
     if (o.side === "send" && o.chain === "solana") {
       // Solana sends: every guard (approval, caps, allowlist + 48h, protection hold, SOL reserve, key match, single execution) in solsend.js.
       const lockKey = "wallet:exec:" + id;
@@ -1628,6 +1646,7 @@ export function createWallet({ json, rateLimit }) {
     const o = list.find((x) => x.id === id);
     if (!o) return json({ error: "not_found" }, 404, cors);
     if (o.side === "send" && o.chain === "solana") return json({ ok: true, order: await checkSolSend(env, o) }, 200, cors);
+    if (o.kind === "stonfi") return json({ ok: true, order: await settleTonBuy(o, { saveOrder, setStatus }, env) }, 200, cors);
     if (o.kind === "thorchain") {
       if (ACTIVE.includes(o.status)) { await settleThor(env, o); await saveOrder(env, o); }
       return json({ ok: true, order: o }, 200, cors);
@@ -1973,6 +1992,26 @@ export function createWallet({ json, rateLimit }) {
       let b = {}; try { b = await request.json(); } catch { b = {}; }
       const [res, st] = await solSendQuote(env, await loadConfig(env), b, await loadList(env));
       return json(res, st, cors);
+    }
+    if ((path === "/wallet/ton-quote" || path === "/bot/wallet/ton-quote") && request.method === "POST") {
+      // Review numbers for a $MISSION buy on STON.fi (read-only STON.fi simulation, price impact, TON gas + reserve, caps, key presence). Creates nothing, signs nothing.
+      if (path.startsWith("/bot/")) { if (!(await auth.bot(request))) return json({ error: "unauthorized" }, 401, cors); }
+      else {
+        const a = await auth.user(request);
+        if (a.response) return a.response;
+        if (!(await rateLimit(env, "wallet-tonq:" + a.payload.sub, 240, 3600))) return json({ error: "rate_limited" }, 429, cors);
+      }
+      let b = {}; try { b = await request.json(); } catch { b = {}; }
+      const cfg = await loadConfig(env);
+      const key = tonBuyState(env);
+      const v = validateTonBuyOrder({ ...b, symbol: "MISSION", kind: "stonfi" }, cfg);
+      if (v.error) return json({ ok: false, ...v, problems: [v], keyReady: key.ready, keyMessage: key.message }, 200, cors);
+      try {
+        const list = await loadList(env);
+        const pr = await planTonBuy(env, cfg, v.order, spentToday(list));
+        return json({ ok: pr.ok, problems: pr.problems, quote: pr.plan.quote, gasEstimate: pr.plan.gasEstimate, warnings: pr.plan.warnings, usdEstimate: pr.plan.usdEstimate, balances: pr.plan.balances, tonPrice: pr.plan.tonPrice,
+          keyReady: key.ready, keyMessage: key.message, caps: { maxTradeUsd: cfg.maxTradeUsd, maxDailyUsd: cfg.maxDailyUsd, spentTodayUsd: spentToday(list) } }, 200, cors);
+      } catch (e) { return json({ ok: false, error: "quote_unavailable", message: String((e && e.message) || e).slice(0, 80), problems: [{ error: "quote_unavailable" }], keyReady: key.ready, keyMessage: key.message }, 200, cors); }
     }
     if ((path === "/wallet/thor-quote" || path === "/bot/wallet/thor-quote") && request.method === "POST") {
       // Review numbers for a THORChain BTC buy (live THORNode quote, fees, minimum, halts). Creates nothing, signs nothing.

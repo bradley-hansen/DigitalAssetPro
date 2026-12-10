@@ -345,7 +345,8 @@ export function createTonRoutes({ json }) {
     if (a.response) return a.response;
     const corsNs = { ...cors, "Cache-Control": "private, no-store, no-cache" };
     if (request.method !== "GET") return json({ error: "not_found" }, 404, cors);   // read-only: no POST of any kind
-    return json(await readTonView(env), 200, corsNs);
+    // buyReady: presence of the TON_WALLET_MNEMONIC secret only (the value is never read here); the $MISSION Buy sheet stays disabled without it.
+    return json({ ...(await readTonView(env)), buyReady: "TON_WALLET_MNEMONIC" in env }, 200, corsNs);
   }
   return { handle };
 }

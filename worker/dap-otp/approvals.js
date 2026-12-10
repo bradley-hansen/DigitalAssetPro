@@ -21,8 +21,9 @@
 // Solana sends (chain "solana", SOL / USDAILY) are executable; EVM sends stay request-only (send_execution_not_enabled).
 import { approvalStatus, orderHash, markApprovalUsed, APPROVAL_TTL_MS } from "./approval-core.js";
 import { loadList as loadRh, saveList as saveRh, buyingPowerFromSnap, maxBuyUsd, postSignedWebhook } from "./orders.js";
-import { loadList as loadWal, saveList as saveWal, planTrade, planSend, loadConfig, holdActive, thorSnap } from "./wallet.js";
+import { loadList as loadWal, saveList as saveWal, planTrade, planSend, loadConfig, holdActive, thorSnap, spentToday } from "./wallet.js";
 import { planThor } from "./thorswap.js";
+import { planTonBuy, snap as tonSnap } from "./tonswap.js";
 
 const VENUES = ["robinhood", "wallet"];
 const OPEN = ["awaiting_approval", "approved"];
@@ -35,7 +36,8 @@ function summary(venue, o) {
   const base = { venue, id: o.id, source: o.source || null, side: o.side, symbol: o.symbol, amountType: o.amountType, amount: o.amount, note: o.note || "", createdAt: o.createdAt, status: o.status };
   if (venue === "robinhood") return { ...base, assetClass: o.assetClass, orderType: o.orderType || "market", limitPrice: o.limitPrice ?? null, timeInForce: o.timeInForce || null, marketHours: o.marketHours || "regular_hours", account: "Robinhood MCP ••6892" };
   return { ...base, kind: o.kind || null, chain: o.chain, to: o.to || null, usdEstimate: o.usdEstimate ?? null, hold: o.hold || null, account: "Hot wallet",
-    ...(o.kind === "thorchain" ? { route: "THORChain", fromAsset: o.fromAsset || null, toAsset: "BTC.BTC", expectedBtc: o.quote && o.quote.expectedOut != null ? o.quote.expectedOut : null } : {}) };
+    ...(o.kind === "thorchain" ? { route: "THORChain", fromAsset: o.fromAsset || null, toAsset: "BTC.BTC", expectedBtc: o.quote && o.quote.expectedOut != null ? o.quote.expectedOut : null } : {}),
+    ...(o.kind === "stonfi" ? { route: "STON.fi (TON)", fromAsset: "TON", toAsset: "MISSION", expectedMission: o.quote ? o.quote.expectedMission : null, priceImpact: o.quote ? o.quote.priceImpact : null, account: "TON wallet" } : {}) };
 }
 
 export function createApprovals({ json, rateLimit }) {
@@ -59,6 +61,12 @@ export function createApprovals({ json, rateLimit }) {
     }
     if (holdActive(o)) return { error: "transfer_hold_active", until: o.hold.until };
     const cfg = await loadConfig(env), list = await loadWal(env);
+    if (o.kind === "stonfi") {
+      // $MISSION buy: the STON.fi quote shown when Bradley approves is what execution is compared against (max 2% fewer MISSION).
+      let tp; try { tp = await planTonBuy(env, cfg, o, spentToday(list)); } catch { return { error: "quote_unavailable" }; }
+      if (!tp.ok) return { error: tp.problems[0].error, problems: tp.problems };
+      return { tonQuote: tonSnap(tp.plan) };
+    }
     let pr;
     try { pr = o.kind === "thorchain" ? await planThor(env, cfg, o, list, { checkVault: true }) : o.side === "send" ? await planSend(env, cfg, o, list) : await planTrade(env, cfg, o, list); } catch { return { error: "quote_unavailable" }; }
     if (!pr.ok) return { error: pr.problems[0].error, problems: pr.problems };
@@ -82,7 +90,7 @@ export function createApprovals({ json, rateLimit }) {
       if (!o) { failed.push({ venue, id, error: "not_found" }); continue; }
       const pc = await precheck(env, venue, o);
       if (pc.error) { failed.push({ venue, id, ...pc }); continue; }
-      found.push({ venue, id, thorQuote: pc.thorQuote || null });
+      found.push({ venue, id, thorQuote: pc.thorQuote || null, tonQuote: pc.tonQuote || null });
     }
     if (!found.length) return json({ error: "nothing_to_approve", failed }, 409, cors);
     // 2) a current owner code is mandatory for every approval (never satisfied by an old session)
@@ -98,6 +106,7 @@ export function createApprovals({ json, rateLimit }) {
         const o = l.find((x) => x.id === f.id);
         if (!o) continue;
         if (f.thorQuote && o.kind === "thorchain") o.thor = { ...(o.thor || {}), approvedQuote: f.thorQuote };
+        if (f.tonQuote && o.kind === "stonfi") o.stonfi = { ...(o.stonfi || {}), approvedQuote: f.tonQuote };
         o.approval = { approvedAt: new Date(now).toISOString(), expiresAt: new Date(now + APPROVAL_TTL_MS).toISOString(), method: "2fa", factor: c.method, hash: await orderHash(venue, o), by: a.payload.sub, usedAt: null };
         approved.push({ venue, id: o.id, hash: o.approval.hash, approvedAt: o.approval.approvedAt, expiresAt: o.approval.expiresAt });
       }

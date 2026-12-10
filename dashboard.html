@@ -562,6 +562,39 @@
     </div>
   </div>
 
+  <div class="cm-backdrop" id="mb" hidden>
+    <div class="cm-dialog" role="dialog" aria-modal="true" aria-labelledby="mb-title">
+      <div class="cm-head">
+        <div class="sym"><span class="ico" aria-hidden="true">🐾</span><div><b id="mb-title">Buy MissionPawsible ($MISSION)</b><small id="mb-sub">STON.fi on TON · paid with TON from your TON wallet</small></div></div>
+        <button type="button" id="mb-close" class="trade-close" aria-label="Close Buy MISSION">×</button>
+      </div>
+      <p class="small wd-msg err" id="mb-key" hidden></p>
+      <label class="wd-amt" for="mb-amount">Amount (USD)</label>
+      <input id="mb-amount" class="sw-in" type="number" inputmode="decimal" min="1" step="0.01" placeholder="5.00" />
+      <p class="muted small" id="mb-bal"></p>
+      <dl class="sw-quote" id="mb-quote">
+        <div><dt>You pay</dt><dd id="mb-pay">—</dd></div>
+        <div><dt>You get (est.)</dt><dd id="mb-out">—</dd></div>
+        <div><dt>Min received</dt><dd id="mb-min">—</dd></div>
+        <div><dt>Price impact</dt><dd id="mb-impact">—</dd></div>
+        <div><dt>Worth at pre-trade price</dt><dd id="mb-worth">—</dd></div>
+        <div><dt>TON sent (incl. gas)</dt><dd id="mb-send">—</dd></div>
+        <div><dt>STON.fi forward gas</dt><dd id="mb-fwd">—</dd></div>
+        <div><dt>TON kept in wallet</dt><dd id="mb-reserve">0.05 TON</dd></div>
+        <div><dt>Route</dt><dd>STON.fi v2 · MISSION/TON pool</dd></div>
+      </dl>
+      <p class="small wd-msg err" id="mb-warn" hidden></p>
+      <p class="muted small" id="mb-rate"></p>
+      <p class="muted small" id="mb-caps"></p>
+      <div class="cm-actions"><button type="button" class="buy" id="mb-submit" disabled>Request MISSION buy</button></div>
+      <p class="small wd-msg" id="mb-msg" role="status" hidden></p>
+      <div class="cm-pos" id="mb-orders-box" hidden>
+        <h4>MISSION buy requests</h4>
+        <ul class="orders" id="mb-orders"></ul>
+      </div>
+    </div>
+  </div>
+
   <div class="cm-backdrop" id="cc" hidden>
     <div class="cm-dialog" role="dialog" aria-modal="true" aria-labelledby="cc-title">
       <div class="cm-head">
@@ -773,6 +806,6 @@
   </div>
   <div class="toast" id="toast" role="status" hidden></div>
   <script src="qrcode-generator.js?v=55"></script>
-  <script type="module" src="dashboard.js?v=105"></script>
+  <script type="module" src="dashboard.js?v=106"></script>
 </body>
 </html>

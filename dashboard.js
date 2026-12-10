@@ -2273,9 +2273,10 @@ function walletRoutes(a, chain) {
     if (c === "xrpl") return xrpHotView && xrpHotView.address ? yes : no("The XRP Hot Wallet address didn't load. Tap refresh to try again.");
     return v.address ? yes : no("The wallet address isn't set up yet.");
   };
-  if (isTonAsset(a)) {   // TON and $MISSION are view-only: Receive works once there is a TON wallet, nothing moves or trades
+  if (isTonAsset(a)) {   // TON and $MISSION: Receive works once there is a TON wallet; $MISSION Buy (STON.fi, pays TON) opens its sheet; nothing else moves or trades
     const m = no(`${a.symbol === "TON" ? "TON" : "MISSION"} trading isn't turned on yet.`);
-    return { buy: m, sell: m, swap: m, send: no(`${a.symbol === "TON" ? "TON" : "MISSION"} sends aren't turned on yet.`), receive: recvFor("ton") };
+    const buy = a.symbol === "MISSION" ? missionBuyRoute() : m;
+    return { buy, sell: a.symbol === "MISSION" ? no("Selling MISSION isn't turned on.") : m, swap: m, send: no(`${a.symbol === "TON" ? "TON" : "MISSION"} sends aren't turned on yet.`), receive: recvFor("ton") };
   }
   if (a.symbol === "USDC") {   // USDC on Ethereum: held and received only; no trade route and no send route yet
     const m = no("USDC trading isn't turned on yet.");
@@ -2461,6 +2462,7 @@ function orderTitle(o) {
   if (o.side === "send") return `Send ${fmtCoins(o.amount)} ${o.symbol} to ${shortAddr(o.to)}`;
   const nat = (CHAIN_INFO[o.chain] || {}).native || "";
   if (o.kind === "thorchain") return `Buy ${money(Number(o.usdEstimate) || Number(o.amount) || 0)} BTC with ${nat} · THORChain`;
+  if (o.kind === "stonfi") return `Buy ${money(Number(o.usdEstimate) || Number(o.amount) || 0)} MISSION with TON · STON.fi`;
   if (o.kind === "swap") return o.side === "buy" ? `Swap ${nat} → ${symLabel(o.symbol)}` : `Swap ${symLabel(o.symbol)} → ${nat}`;
   return `${o.side === "buy" ? "Buy" : "Sell"} ${money(Number(o.usdEstimate) || Number(o.amount) || 0)} ${symLabel(o.symbol)}`;
 }
@@ -2841,6 +2843,124 @@ async function submitThorBuy() {
     }
   } catch { show("Couldn't reach the server. Try again.", true); }
   tb.busy = false; tbRender();
+}
+
+/* ------------------------------ Buy $MISSION sheet (STON.fi on TON, pays TON; creates an approval request only) ------------------------------ */
+const mb = { open: false, seq: 0, busy: false, quote: null, timer: 0, opener: null };
+const MB_KEY_OFF = "The TON key isn't added yet, so $MISSION buys can't be requested. The quote below is live and read-only.";
+function missionBuyRoute() {
+  if (!(tonView && tonView.address)) return { ok: false, reason: TON_NO_WALLET };
+  return { ok: true };   // the sheet opens either way; its Request button stays off until the TON key is added
+}
+function openMissionBuy() {
+  Object.assign(mb, { open: true, quote: null, busy: false });
+  $("mb-amount").value = ""; $("mb-msg").hidden = true;
+  mbRender(); loadWalletOrders().then(renderMissionOrders);
+  mb.opener = openSheet("mb", "mb-close");
+}
+function closeMissionBuy() { if (!mb.open) return; mb.open = false; mb.seq++; clearTimeout(mb.timer); closeSheet("mb"); if (mb.opener && mb.opener.focus) { try { mb.opener.focus({ preventScroll: true }); } catch { /* gone */ } } }
+const mbKeyReady = () => !!(tonView && tonView.buyReady);
+function mbCheck() {
+  const caps = (walletView || {}).caps || {};
+  const raw = $("mb-amount").value.trim();
+  if (!raw) return { empty: true };
+  if (!/^\d+(\.\d{1,2})?$/.test(raw)) return { err: "Enter a dollar amount like 5 or 5.50." };
+  const usd = Number(raw);
+  if (usd < 1) return { err: "Minimum is $1." };
+  if (usd > Number(caps.maxTradeUsd || 25) + 0.005) return { err: `Over the ${money(caps.maxTradeUsd || 25)} per-trade limit.` };
+  const left = caps.remainingTodayUsd;
+  if (left != null && usd > Number(left) + 0.005) return { err: `Over today's limit: ${money(left)} left of ${money(caps.maxDailyUsd || 50)}.` };
+  return { ok: true, usd, raw };
+}
+function mbProblemText(p) {
+  if (!p) return "";
+  if (p.error === "insufficient_ton") return `Not enough TON: this needs ${Number(p.needTon).toFixed(3)} TON (amount + STON.fi gas + 0.05 TON kept) and the wallet has ${Number(p.haveTon).toFixed(3)} TON.`;
+  if (p.error === "ton_key_missing") return MB_KEY_OFF;
+  if (p.error === "exceeds_daily_cap") return `Over today's limit of ${money(p.max || 50)} (${money(p.spentTodayUsd || 0)} used).`;
+  if (p.error === "exceeds_trade_cap") return `Over the ${money(p.max || 25)} per-trade limit.`;
+  if (p.error === "ton_balance_unavailable") return "Couldn't read the TON balance right now. Try again in a minute.";
+  if (p.error === "quote_unavailable") return "STON.fi didn't return a quote. Try again in a minute.";
+  return WALLET_ERR[p.error] || `Can't buy right now (${p.error}).`;
+}
+function mbRender() {
+  const c = mbCheck(), caps = (walletView || {}).caps || {};
+  const t = (tonView && tonView.ton) || {};
+  $("mb-bal").textContent = `TON wallet ${tonView && tonView.address ? shortAddr(tonView.address) : "—"}: ${t.qty != null ? fmtCoins(t.qty) : "—"} TON${t.valueUsd != null ? ` (~${money(t.valueUsd)})` : ""} · keeps 0.05 TON`;
+  const key = $("mb-key"); key.hidden = mbKeyReady(); key.textContent = MB_KEY_OFF;
+  const lim = `Max ${money(caps.maxTradeUsd || 25)} per trade · ${money(caps.remainingTodayUsd ?? caps.maxDailyUsd ?? 50)} left today of ${money(caps.maxDailyUsd || 50)}`;
+  const capsEl = $("mb-caps"); capsEl.classList.toggle("err", !!c.err); capsEl.textContent = c.err || lim;
+  if (!c.ok) { mb.quote = null; mbShowQuote(null, c); $("mb-submit").disabled = true; return; }
+  clearTimeout(mb.timer);
+  if (mb.quote && mb.quote.key === c.raw) { mbShowQuote(mb.quote.res, c); $("mb-submit").disabled = mb.busy || !mb.quote.res.ok || !mbKeyReady(); return; }
+  mbShowQuote(null, c); $("mb-submit").disabled = true;
+  const mine = ++mb.seq;
+  mb.timer = setTimeout(async () => {
+    let res;
+    try {
+      const r = await fetch(API + "/wallet/ton-quote", { method: "POST", headers: { ...(await authHeaders()), "Content-Type": "application/json" }, body: JSON.stringify({ amount: c.raw }) });
+      res = await r.json().catch(() => ({ ok: false, error: "quote_unavailable" }));
+      if (!r.ok && !res.error) res = { ok: false, error: r.status === 429 ? "rate_limited" : "quote_unavailable" };
+    } catch { res = { ok: false, error: "quote_unavailable" }; }
+    if (mine !== mb.seq || !mb.open) return;
+    if (tonView && typeof res.keyReady === "boolean") { tonView.buyReady = res.keyReady; $("mb-key").hidden = res.keyReady; }
+    mb.quote = { key: c.raw, res, at: Date.now() };
+    mbShowQuote(res, c); $("mb-submit").disabled = mb.busy || !res.ok || !mbKeyReady();
+  }, 700);
+}
+function mbShowQuote(res, c) {
+  const ids = ["mb-pay", "mb-out", "mb-min", "mb-impact", "mb-worth", "mb-send", "mb-fwd", "mb-reserve"];
+  const warn = $("mb-warn"), rate = $("mb-rate");
+  rate.classList.remove("err");
+  if (!res || !res.quote) {
+    for (const id of ids) $(id).textContent = "—";
+    $("mb-reserve").textContent = "0.05 TON";
+    warn.hidden = true;
+    if (c && c.ok && !res) $("mb-out").textContent = "Getting a live STON.fi quote…";
+    const prob = res && ((res.problems && res.problems[0]) || (res.error ? res : null));
+    rate.textContent = prob ? mbProblemText(prob) : "";
+    if (prob) rate.classList.add("err");
+    return;
+  }
+  const q = res.quote, g = res.gasEstimate || {};
+  $("mb-pay").textContent = `${Number(q.offerTon).toFixed(4)} TON (~${money(res.usdEstimate)})`;
+  $("mb-out").textContent = `≈ ${fmtCoins(q.expectedMission)} MISSION`;
+  $("mb-min").textContent = `${fmtCoins(q.minMission)} MISSION (${q.slippagePct}% slippage)`;
+  $("mb-impact").textContent = `${(Number(q.priceImpact) * 100).toFixed(1)}%`;
+  $("mb-impact").classList.toggle("neg", Number(q.priceImpact) >= 0.05);
+  $("mb-worth").textContent = q.worthAtSpotUsd != null ? `~${usdSmall(q.worthAtSpotUsd)}` : "—";
+  $("mb-send").textContent = `${g.sendTon} TON`;
+  $("mb-fwd").textContent = `${g.forwardGasTon} TON (unused part comes back)`;
+  $("mb-reserve").textContent = `${g.reserveTon} TON`;
+  const w = res.warnings || [];
+  warn.hidden = !w.length; warn.textContent = w.length ? "⚠ " + w.join(" ") : "";
+  const prob = res.problems && res.problems[0];
+  rate.textContent = prob ? mbProblemText(prob) : "Live STON.fi quote (read-only). It's re-checked when the buy runs; if it would give more than 2% fewer MISSION, it's cancelled.";
+  if (prob) rate.classList.add("err");
+}
+function renderMissionOrders() {
+  const mine = (walletOrders || []).filter((o) => o.kind === "stonfi").slice(0, 5);
+  $("mb-orders-box").hidden = !mine.length;
+  fillOrderList($("mb-orders"), mine);
+}
+async function submitMissionBuy() {
+  const c = mbCheck();
+  if (!c.ok || mb.busy || !mbKeyReady() || !mb.quote || !mb.quote.res.ok || mb.quote.key !== c.raw) return;
+  const msg = $("mb-msg"); const show = (t, err) => { msg.textContent = t; msg.hidden = false; msg.classList.toggle("err", !!err); };
+  mb.busy = true; $("mb-submit").disabled = true;
+  try {
+    const body = { kind: "stonfi", symbol: "MISSION", side: "buy", amountType: "dollars", amount: Number(c.raw), note: "Buy $MISSION with TON via STON.fi (Buy MISSION sheet)" };
+    const r = await fetch(API + "/wallet/orders", { method: "POST", headers: { ...(await authHeaders()), "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) show(mbProblemText((d.problems && d.problems[0]) || d) || `Couldn't create the request (${d.error || r.status}).`, true);
+    else {
+      const o = d.order, q = o.quote || {};
+      walletOrders = [o, ...walletOrders.filter((x) => x.id !== o.id)];
+      show(`Buy request sent for approval (Approve with 2FA below, or say yes in chat): ${money(o.usdEstimate)} of TON → ≈ ${fmtCoins(q.expectedMission)} MISSION to your TON wallet. Nothing moves until you approve.`);
+      $("mb-amount").value = ""; mb.quote = null;
+      renderMissionOrders(); loadWallet();
+    }
+  } catch { show("Couldn't reach the server. Try again.", true); }
+  mb.busy = false; mbRender();
 }
 
 /* ------------------------------ Send sheet (allowlisted recipients only; creates an approval request only) ------------------------------ */
@@ -3417,6 +3537,11 @@ function initSwapSend() {
   $("tb-from").addEventListener("change", () => { tb.chain = $("tb-from").value; tb.quote = null; $("tb-msg").hidden = true; tbRender(); });
   $("tb-amount").addEventListener("input", () => { $("tb-msg").hidden = true; tbRender(); });
   $("tb-submit").addEventListener("click", submitThorBuy);
+  $("mb-close").addEventListener("click", closeMissionBuy);
+  $("mb").addEventListener("click", (e) => { if (e.target === $("mb")) closeMissionBuy(); });
+  $("mb-amount").addEventListener("input", () => { $("mb-msg").hidden = true; mbRender(); });
+  $("mb-submit").addEventListener("click", submitMissionBuy);
+  cancelWalletOrder($("mb-orders"));
   cancelWalletOrder($("tb-orders"));
   $("sn-close").addEventListener("click", closeSend);
   $("sn").addEventListener("click", (e) => { if (e.target === $("sn")) closeSend(); });
@@ -3429,7 +3554,7 @@ function initSwapSend() {
   $("sn-back").addEventListener("click", () => { sn.step = "form"; snShowStep(); });
   $("sn-submit").addEventListener("click", snSubmit);
   cancelWalletOrder($("sn-orders"));
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (tb.open) closeThorBuy(); else if (sw.open) closeSwap(); else if (sn.open) closeSend(); else if (tr.open) closeTransfer(); } });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (tb.open) closeThorBuy(); else if (mb.open) closeMissionBuy(); else if (sw.open) closeSwap(); else if (sn.open) closeSend(); else if (tr.open) closeTransfer(); } });
 }
 
 const WALLET_STATUS = {
@@ -5074,7 +5199,7 @@ function initWallet() {
     recvCopy.textContent = ok ? "Copied" : "Copy failed";
     setTimeout(() => { recvCopy.textContent = "Copy"; }, 1500);
   });
-  const wdTrade = (side) => { const a = walletAsset(wd.sym); if (a && isBtcAsset(a)) { if (side === "buy" && wd.routes && wd.routes.buy.ok) { closeWalletDetail(); openThorBuy(); } return; } if (a && a.native) { const nc = a.perChain && a.perChain[wd.chain] ? wd.chain : a.chain; closeWalletDetail(); openSwap(a.symbol, side, nc); } else submitWalletOrder(side); };
+  const wdTrade = (side) => { const a = walletAsset(wd.sym); if (a && a.symbol === "MISSION") { if (side === "buy" && wd.routes && wd.routes.buy.ok) { closeWalletDetail(); openMissionBuy(); } return; } if (a && isBtcAsset(a)) { if (side === "buy" && wd.routes && wd.routes.buy.ok) { closeWalletDetail(); openThorBuy(); } return; } if (a && a.native) { const nc = a.perChain && a.perChain[wd.chain] ? wd.chain : a.chain; closeWalletDetail(); openSwap(a.symbol, side, nc); } else submitWalletOrder(side); };
   $("wd-buy").addEventListener("click", () => wdTrade("buy"));
   $("wd-sell").addEventListener("click", () => wdTrade("sell"));
   $("wd-swap").addEventListener("click", () => { const a = walletAsset(wd.sym); if (!a || !wd.routes || !wd.routes.swap.ok) return; const nc = a.native ? (a.perChain && a.perChain[wd.chain] ? wd.chain : a.chain) : a.tradeChain; closeWalletDetail(); openSwap(a.symbol, "sell", nc); });
@@ -5704,6 +5829,17 @@ function apRows(venue, o) {
     rows.push(["Network", "Robinhood (no wallet)"]);
   } else {
     const nat = (CHAIN_INFO[o.chain] || {}).native || "";
+    if (o.kind === "stonfi") {
+      const q = o.quote || {}, g = o.gasEstimate || {};
+      rows.push(["Account", "TON wallet (self-custody)"], ["Action", "Buy MissionPawsible ($MISSION) on STON.fi"], ["Asset", "TON → MISSION (TON network)"]);
+      rows.push(["Quantity", money(Number(o.amount)) + " worth"], ["You pay", q.offerTon != null ? `${Number(q.offerTon).toFixed(4)} TON` : "—"]);
+      if (q.expectedMission != null) rows.push(["You get (est.)", `≈ ${fmtCoins(q.expectedMission)} MISSION · min ${fmtCoins(q.minMission)} MISSION`]);
+      if (q.priceImpact != null) rows.push(["Price impact", `${(Number(q.priceImpact) * 100).toFixed(1)}%${q.worthAtSpotUsd != null ? ` · worth ~${usdSmall(q.worthAtSpotUsd)} at the pre-trade price` : ""}`]);
+      if (g.sendTon != null) rows.push(["TON sent (incl. gas)", `${g.sendTon} TON · keeps ${g.reserveTon} TON`]);
+      rows.push(["Network", "TON (STON.fi v2 MISSION/TON pool)"], ["MISSION goes to", "Your TON wallet", ""]);
+      if (o.note) rows.push(["Note", o.note]);
+      return rows;
+    }
     if (o.kind === "thorchain") {
       const q = o.quote || {}, f = q.fees || {};
       rows.push(["Account", "Hot wallet"], ["Action", "Buy BTC (THORChain)"], ["Asset", `${nat} → BTC (Bitcoin network)`]);
@@ -6934,6 +7070,7 @@ function initChartModal() {
           if (side === "buy" && cm.routes && cm.routes.buy && cm.routes.buy.ok) openThorBuy();
           return;
         }
+        if (a && a.symbol === "MISSION") { if (side === "buy" && cm.routes && cm.routes.buy && cm.routes.buy.ok) openMissionBuy(); return; }   // $MISSION: Buy opens the STON.fi sheet
         return a && a.native ? openSwap(a.symbol, side) : openWalletDetail(b.dataset.sym);
       }
       prefillTicket(side, b.dataset.sym, b.dataset.asset);   // only fills the ticket; nothing is sent
