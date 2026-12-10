@@ -27,9 +27,12 @@ const SENDER = "0:" + "11".repeat(32), TR = "ab".repeat(32), TR2 = "cd".repeat(3
 const events = { events: [{ event_id: TR, timestamp: 1796915461, in_progress: false, actions: [{ type: "TonTransfer", status: "ok", TonTransfer: { sender: { address: SENDER }, recipient: { address: mine }, amount: 1000000000 } }] }] };
 {
   let n = 0;
-  const f = async (u) => { if (!u.includes("tonapi.io")) throw new Error("fallback must not be needed " + u); return ++n < 3 ? res(429, {}) : res(200, events); };
+  waits.length = 0;
+  const f = async (u) => { if (!u.includes("tonapi.io")) return res(429, {}); return ++n < 3 ? res(429, {}) : res(200, events); };
   const rows = await t.fetchTonRows(MY, { TON: 1 }, f);
   assert.strictEqual(rows.length, 1); assert.strictEqual(rows.source, "tonapi"); assert.strictEqual(n, 3);
+  assert.deepStrictEqual(rows.trail, ["tonapi_429", "actions_429", "split_429", "tonapi_429#2", "actions_429#2", "split_429#2"]);
+  assert.deepStrictEqual(waits.filter((w) => w === 1500 || w === 3000), [1500, 3000], "the whole round is repeated after growing pauses (other hosts are tried in between, not the same one hammered)");
 }
 
 // 3. TonAPI and toncenter /actions both limited: toncenter /transactions + /jetton/transfers (MISSION and BabyDoge) answer; the jetton deposits come through
@@ -56,9 +59,11 @@ const events = { events: [{ event_id: TR, timestamp: 1796915461, in_progress: fa
 // 4. every source limited in round one, TonAPI recovers in round two -> rows; never recovers -> one error naming each step
 {
   let calls = 0;
-  const f = async (u) => { calls++; return calls <= 12 ? res(429, {}) : u.includes("tonapi.io/v2/accounts") ? res(200, events) : res(429, {}); };
+  const f = async (u) => { if (u.includes("tonapi.io/v2/accounts")) calls++; return calls < 3 ? res(429, {}) : u.includes("tonapi.io/v2/accounts") ? res(200, events) : res(429, {}); };
   const rows = await t.fetchTonRows(MY, {}, f);
   assert.strictEqual(rows.length, 1);
+  // a source that never answers inside the time budget: stops early instead of waiting for ever
+  let late = 0; await assert.rejects(() => t.fetchTonRows(MY, {}, async () => { late++; return res(429, {}); }, { budgetMs: 1000 }), /http_429/); assert.ok(late <= 8, "late=" + late);
   await assert.rejects(() => t.fetchTonRows(MY, {}, async () => res(429, {})), /^Error: http_429\+actions_429\+split_429\+v2_429\+tonapi_bc_429$/);
   await assert.rejects(() => t.fetchTonRows(MY, {}, async () => res(503, {})), /http_503\+actions_503\+split_503/);
 }

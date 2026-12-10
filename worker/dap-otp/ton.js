@@ -394,49 +394,56 @@ export function rowsFromToncenterTxs({ address = TON_ADDRESS, txs = [], prices =
   }
   return out;
 }
-// History of the TON wallet, tried in this order until one answers (every read backs off and retries on 429 / 5xx / timeouts first):
+// History of the TON wallet. Sources, in order (each is tried once per round, so a limited host is never hammered while another one is free):
 //   1. TonAPI /events (TON + jettons)   2. toncenter v3 /actions (TON + jettons)   3. toncenter v3 /transactions (plain TON) + /jetton/transfers (MISSION, BabyDoge) - all three must answer
-//   4. two "does this address have any activity at all" checks (an address with no history is a real, empty answer).
-// If every source is still limited, the whole round is repeated once after a pause (inside `budgetMs`). Returns the rows; `rows.source` names the source that answered.
-// Nothing answering throws an error that names each step (e.g. "http_429+actions_429+split_429"); the caller then keeps its last good rows.
+//   4. (last round only) two "does this address have any activity at all" checks - an address with no history is a real, empty answer.
+// When every source answers 429 / 5xx / times out, the round is repeated after a growing pause (1.5s, 3s, 5s) while the time budget lasts. Returns the rows; `rows.source` names
+// the source that answered and `rows.trail` the steps that failed first. Nothing answering throws an error naming each step of round one (e.g. "http_429+actions_429+split_429");
+// the caller then keeps its last good rows.
 export async function fetchTonRows(address = TON_ADDRESS, prices = {}, fetchImpl = fetch, opts = {}) {
   if (!address) return [];
   const sleep = opts.sleep || ((ms) => sleepMs(ms)), budgetMs = opts.budgetMs != null ? opts.budgetMs : 24000, started = Date.now();
-  const bo = { tries: 3, sleep }, bo2 = { tries: 2, sleep };
+  const pauses = opts.pauses || [1500, 3000, 5000], rounds = pauses.length + 1;
+  const one = { tries: 1, sleep };
+  // Both hosts allow about 1 keyless request per second per source IP: space our own calls to the same host by 1.1s so one refresh never rate limits itself.
+  const lastAt = {};
+  const get = async (host, url, t = 10000) => { const w = (lastAt[host] || 0) + 1100 - Date.now(); if (w > 0) await sleep(w); lastAt[host] = Date.now(); return getJsonBackoff(url, fetchImpl, t, one); };
   const trail = [];   // every step that failed before the answer, e.g. "tonapi_429", "actions_429" (kept with the cached history so a refresh can be audited)
   const ok = (rows, source) => { Object.defineProperty(rows, "source", { value: source, enumerable: false }); Object.defineProperty(rows, "trail", { value: trail, enumerable: false }); return rows; };
   const steps = [
-    ["tonapi", async () => { const d = await getJsonBackoff(`https://tonapi.io/v2/accounts/${address}/events?limit=100&subject_only=true`, fetchImpl, 12000, bo); return ok(rowsFromTonEvents({ address, events: (d && d.events) || [], prices }), "tonapi"); }],
-    ["actions", async () => { const d = await getJsonBackoff(`${TONCENTER}/actions?account=${address}&limit=100`, fetchImpl, 12000, bo); if (!d || !Array.isArray(d.actions)) throw new Error("shape"); return ok(rowsFromToncenterActions({ address, actions: d.actions, prices }), "toncenter_actions"); }],
-    ["split", async () => {
-      const t = await getJsonBackoff(`${TONCENTER}/transactions?account=${address}&limit=50`, fetchImpl, 12000, bo2);
+    ["tonapi", false, async () => { const d = await get("tonapi", `https://tonapi.io/v2/accounts/${address}/events?limit=100&subject_only=true`); return ok(rowsFromTonEvents({ address, events: (d && d.events) || [], prices }), "tonapi"); }],
+    ["actions", false, async () => { const d = await get("toncenter", `${TONCENTER}/actions?account=${address}&limit=100`); if (!d || !Array.isArray(d.actions)) throw new Error("shape"); return ok(rowsFromToncenterActions({ address, actions: d.actions, prices }), "toncenter_actions"); }],
+    ["split", false, async () => {
+      const t = await get("toncenter", `${TONCENTER}/transactions?account=${address}&limit=50`);
       if (!t || !Array.isArray(t.transactions)) throw new Error("shape");
       const rows = rowsFromToncenterTxs({ address, txs: t.transactions, prices });
       for (const m of [MISSION_MASTER, BABYDOGE_TON_MASTER]) {
-        const j = await getJsonBackoff(`${TONCENTER}/jetton/transfers?owner_address=${address}&jetton_master=${m}&limit=50&sort=desc`, fetchImpl, 12000, bo2);
+        const j = await get("toncenter", `${TONCENTER}/jetton/transfers?owner_address=${address}&jetton_master=${m}&limit=50&sort=desc`);
         if (!j || !Array.isArray(j.jetton_transfers)) throw new Error("shape");
         rows.push(...rowsFromToncenterJettonTransfers({ address, transfers: j.jetton_transfers, prices }));
       }
       return ok(rows, "toncenter_split");
     }],
-    ["v2", async () => { const d = await getJsonBackoff(`https://toncenter.com/api/v2/getTransactions?address=${address}&limit=1`, fetchImpl, 12000, bo2); if (!d || d.ok !== true || !Array.isArray(d.result)) throw new Error("shape"); if (d.result.length) throw new Error("has_activity"); return ok([], "toncenter_empty"); }],
-    ["tonapi_bc", async () => { const d = await getJsonBackoff(`https://tonapi.io/v2/blockchain/accounts/${address}/transactions?limit=1`, fetchImpl, 12000, bo2); if (!d || !Array.isArray(d.transactions)) throw new Error("shape"); if (d.transactions.length) throw new Error("has_activity"); return ok([], "tonapi_empty"); }],
+    ["v2", true, async () => { const d = await get("toncenter", `https://toncenter.com/api/v2/getTransactions?address=${address}&limit=1`); if (!d || d.ok !== true || !Array.isArray(d.result)) throw new Error("shape"); if (d.result.length) throw new Error("has_activity"); return ok([], "toncenter_empty"); }],
+    ["tonapi_bc", true, async () => { const d = await get("tonapi", `https://tonapi.io/v2/blockchain/accounts/${address}/transactions?limit=1`); if (!d || !Array.isArray(d.transactions)) throw new Error("shape"); if (d.transactions.length) throw new Error("has_activity"); return ok([], "tonapi_empty"); }],
   ];
   const why = []; let firstStatus;
-  for (let round = 0; round < 2; round++) {
-    if (round > 0) { if (Date.now() - started > budgetMs - 8000) break; await sleep(3000); }
-    for (const [name, run] of steps) {
-      if (round > 0 && Date.now() - started > budgetMs) break;
+  for (let round = 0; round < rounds; round++) {
+    if (round > 0) { if (Date.now() - started + pauses[round - 1] > budgetMs) break; await sleep(pauses[round - 1]); }
+    const last = round === rounds - 1 || Date.now() - started + (pauses[round] || 0) > budgetMs;
+    for (const [name, emptyCheck, run] of steps) {
+      if (emptyCheck && !last) continue;
       try { return await run(); }
       catch (e) {
         if (e && e.status === 404 && name === "tonapi") return ok([], "tonapi_404");   // an address TonAPI has never seen has no events yet
         if (firstStatus === undefined && e && e.status) firstStatus = e.status;
-        trail.push(name + "_" + String((e && (e.status || e.message)) || "err").slice(0, 12) + (round ? "#2" : ""));
-        if (round === 0) why.push((name === "tonapi" ? "" : name + "_") + String((e && (e.status || e.message)) || "err").slice(0, 12));
+        const tag = String((e && (e.status || e.message)) || "err").slice(0, 12);
+        trail.push(name + "_" + tag + (round ? "#" + (round + 1) : ""));
+        if (!why.some((w) => w.startsWith(name === "tonapi" ? "http_" : name + "_"))) why.push((name === "tonapi" ? (/^\d+$/.test(tag) ? "http_" : "") : name + "_") + tag);
       }
     }
   }
-  const err = new Error(why.map((w) => (/^\d+$/.test(w) ? "http_" + w : w)).join("+") || "ton_history_unavailable"); err.status = firstStatus; throw err;
+  const err = new Error(why.join("+") || "ton_history_unavailable"); err.status = firstStatus; throw err;
 }
 
 /* ------------------------------ card view for the dashboard ------------------------------ */
