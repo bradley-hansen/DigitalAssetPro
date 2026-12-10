@@ -206,7 +206,9 @@ export async function executeTonBuy(env, cfg, o, list, viaWeb, h, fetchImpl = fe
 export async function settleTonBuy(o, h, env, fetchImpl = fetch) {
   if (o.status !== "submitted") return o;
   const bal = await fetchTonBalances(TON_ADDRESS, fetchImpl).catch(() => null);
-  const before = Number((o.stonfi && o.stonfi.missionBefore) || 0);
+  const b0 = o.stonfi && o.stonfi.missionBefore;
+  if (b0 == null) { o.message = "Sent. The MISSION balance before the buy wasn't readable, so check the tx link to confirm."; await h.saveOrder(env, o); return o; }
+  const before = Number(b0);
   const minOut = Number(BigInt((o.quote && o.quote.minAskUnits) || "0")) / 10 ** MISSION_DECIMALS;
   if (bal && bal.mission != null && bal.mission - before >= minOut * 0.999) {
     o.filledQty = bal.mission - before;

@@ -115,3 +115,8 @@ o.stonfi.missionBefore = 1000;
 await s.settleTonBuy(o, h, mkEnv(true), mockFetch({ mission: 1000 + 1950000 }));
 assert.strictEqual(o.status, "confirmed");
 console.log("tonswap tests ok");
+// settle never confirms without a known before-balance
+const o2 = { status: "submitted", executedAt: new Date().toISOString(), quote: { minAskUnits: "1" }, stonfi: { missionBefore: null } };
+await s.settleTonBuy(o2, h, mkEnv(true), mockFetch({ mission: 5e9 }));
+assert.strictEqual(o2.status, "submitted");
+console.log("settle guard ok");
