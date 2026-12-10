@@ -28,7 +28,7 @@ export class GeminiGuard {
   // One alarm at a time; the alarm only calls tonRetryAlarm, which re-reads the order and re-checks the website approval before doing anything.
   async tonRetrySchedule(b) {
     const now = Date.now(), at = Number(b.at);
-    if (!/^[A-Za-z0-9_]{4,64}$/.test(String(b.orderId)) || !["retry", "expire"].includes(b.kind) || !Number.isFinite(at) || at > now + 20 * 60000) return Response.json({ ok: false, error: "bad_job" }, { status: 400 });
+    if (!/^[A-Za-z0-9_]{4,64}$/.test(String(b.orderId)) || !["retry", "expire", "check"].includes(b.kind) || !Number.isFinite(at) || at > now + 20 * 60000) return Response.json({ ok: false, error: "bad_job" }, { status: 400 });
     await this.state.storage.put("tonRetry", { orderId: String(b.orderId), kind: b.kind, at });
     await this.state.storage.setAlarm(Math.max(at, now + 1000));
     return Response.json({ ok: true, at });

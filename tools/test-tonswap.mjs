@@ -107,7 +107,8 @@ f = mockFetch(); o = order();
 [res, st] = await s.executeTonBuy(mkEnv(true), cfg, o, [], false, h, f, testAddr);
 assert.strictEqual(st, 200, JSON.stringify(res)); assert.strictEqual(o.status, "submitted"); assert.ok(o.approvalUsed);
 assert.strictEqual(f.calls.filter((c) => c.url.includes("sendBoc")).length, 1);
-assert.match(o.txs[0].url, /^https:\/\/tonviewer.com\/transaction\/abcdef1234567890$/);
+{ const boc = JSON.parse(f.calls.find((c) => c.url.includes("sendBoc")).init.body).boc;   // the tx link is the signed message's own hash
+  assert.strictEqual(o.txs[0].url, "https://tonviewer.com/transaction/" + Cell.fromBase64(boc).hash().toString("hex")); }
 assert.ok(!JSON.stringify(saved).includes("hospital"));
 [res, st] = await s.executeTonBuy(mkEnv(true), cfg, o, [], false, h, f, testAddr);
 assert.ok(res.idempotent); assert.strictEqual(f.calls.filter((c) => c.url.includes("sendBoc")).length, 1);
@@ -172,11 +173,13 @@ fb.__n = 0; walletDown.calls = fb.calls; o = awaitingOrder();
 [res, st] = await s.executeTonBuy(mkEnv(true), cfg, o, [], true, h, walletDown, testAddr);
 assert.strictEqual(st, 503, JSON.stringify(res)); assert.strictEqual(o.status, "awaiting_approval"); assert.strictEqual(o.approval.usedAt, null); assert.ok(!o.approvalUsed);
 assert.strictEqual(count(walletDown, "sendBoc"), 0); assert.match(o.message, /rate limited \(HTTP 429\)/); assert.strictEqual(kv.size, 0);
-// 5) the broadcast itself is never retried (a 429 there is one call, the approval is already used, the order fails with the message)
+// 5) a 429 on the broadcast when the chain can't be read (no transaction-list mock here): never re-sent, never failed; the order is "checking"
+//    (the full broadcast fallback is covered in tools/test-ton-broadcast.mjs)
 kv.clear(); o = awaitingOrder();
 ff = flaky(mockFetch(), [{ match: "sendBocReturnHash", status: 429 }]);
 [res, st] = await s.executeTonBuy(mkEnv(true), cfg, o, [], true, h, ff, testAddr);
-assert.strictEqual(st, 502); assert.strictEqual(count(ff, "sendBocReturnHash"), 1); assert.ok(o.approvalUsed); assert.strictEqual(o.status, "failed");
+assert.strictEqual(st, 202, JSON.stringify(res)); assert.strictEqual(count(ff, "sendBocReturnHash"), 1); assert.strictEqual(count(ff, "blockchain/message"), 0);
+assert.ok(o.approvalUsed); assert.strictEqual(o.status, "checking"); assert.match(o.message, /NOT being sent again/);
 // executing twice at once: the lock refuses the second
 kv.set("wallet:exec:abcd1234", "1"); o = awaitingOrder();
 [res, st] = await s.executeTonBuy(mkEnv(true), cfg, o, [], true, h, mockFetch(), testAddr);

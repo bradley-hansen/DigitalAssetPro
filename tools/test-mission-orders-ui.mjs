@@ -8,8 +8,10 @@ const fmtCoins = (n) => Number(n).toLocaleString("en-US", { maximumFractionDigit
 const apState = () => (active ? "active" : "none");
 const { stonfiMsg, stonfiStatus } = new Function("fmtCoins", "apState", block + "; return { stonfiMsg, stonfiStatus };")(fmtCoins, apState);
 // the failed order from 2026-12-10: raw http_429, nothing sent
-assert.strictEqual(stonfiMsg({ status: "failed", message: "http_429", txs: [] }), "Failed: a TON data service was rate limited (HTTP 429). Nothing was sent.");
-assert.match(stonfiMsg({ status: "failed", message: "http_503", txs: [] }), /^Failed: a TON data service returned an error \(HTTP 503\)\. Nothing was sent\.$/);
+assert.strictEqual(stonfiMsg({ status: "failed", message: "http_429", txs: [] }), "Didn't go through: the TON network was busy (rate limited), so the buy was never accepted. Nothing was sent and no TON moved. Request it again.");
+assert.match(stonfiMsg({ status: "failed", message: "http_503", txs: [] }), /^Didn't go through: a TON network service returned an error \(HTTP 503\)\. Nothing was sent and no TON moved\./);
+assert.ok(!/http_/.test(stonfiMsg({ status: "failed", message: "http_429", txs: [] })));
+assert.deepStrictEqual(stonfiStatus({ status: "failed", message: "http_429", txs: [] }), ["Didn't go through", "bad"]);
 assert.match(stonfiMsg({ status: "failed", message: "ton_key_mismatch", txs: [] }), /^Failed: ton_key_mismatch\. Nothing was sent\.$/);
 assert.match(stonfiMsg({ status: "failed", message: "boom", txs: [{ status: "sent", hash: "x" }] }), /Check the transaction link/);
 assert.strictEqual(stonfiMsg({ status: "confirmed", filledQty: 2079945.95 }), "Received 2,079,945.95 MISSION in your TON wallet.");
@@ -27,6 +29,12 @@ assert.deepStrictEqual(stonfiStatus(exp), ["Didn't go through", "bad"]);
 active = true;
 assert.deepStrictEqual(stonfiStatus({ status: "awaiting_approval", execution: { nextRetryAt: "2026-12-10T18:00:00Z" } }), ["Approved with 2FA, retrying…", "prog"]);
 assert.deepStrictEqual(stonfiStatus({ status: "awaiting_approval", execution: { attempts: 1 } }), ["Approved with 2FA, buying…", "prog"]);
+// broadcast states (2026-12-10 fix): signed but refused -> retrying; unclear answer -> checking
+active = false;
+assert.deepStrictEqual(stonfiStatus({ status: "approved", execution: { unsent: { seqno: 0 }, nextRetryAt: "2026-12-10T20:10:00Z" } }), ["Approved with 2FA, retrying…", "prog"]);
+assert.deepStrictEqual(stonfiStatus({ status: "approved", execution: { unsent: { seqno: 0 } } }), ["Approved with 2FA, not sent yet", "wait"]);
+assert.deepStrictEqual(stonfiStatus({ status: "checking", execution: {} }), ["Checking if it went out…", "wait"]);
+assert.match(stonfiMsg({ status: "approved", message: "The TON network was busy (HTTP 429) and didn't accept the buy, so nothing was sent and no TON moved. Your 2FA approval still counts: the buy is retrying automatically while your approval lasts." }), /retrying automatically/);
 console.log("mission order row wording ok");
 
 // submitMissionBuy retries a transient "couldn't read the TON balance" itself (3 tries) before the red line; other problems show at once; no duplicate on success

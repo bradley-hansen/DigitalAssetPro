@@ -49,7 +49,7 @@
 import { Transaction, Interface, getAddress, computeAddress, SigningKey, secp256k1 } from "./ethers-lite.js";
 import { postSignedWebhook } from "./orders.js";
 import { approvalStatus, markApprovalUsed } from "./approval-core.js";
-import { validateTonBuyOrder, planTonBuy, executeTonBuy, settleTonBuy, tonBuyState, snap as tonSnap, compareTonQuote, scheduleTonRetry, runTonRetry } from "./tonswap.js";
+import { validateTonBuyOrder, planTonBuy, executeTonBuy, settleTonBuy, tonBuyState, snap as tonSnap, compareTonQuote, scheduleTonRetry, runTonRetry, checkBroadcast as checkTonBroadcast } from "./tonswap.js";
 import { createBtcRoutes } from "./btc.js";
 import { BASE_V3, quoteBest, buildV3Swap, buildV3Approve, assertV3Allowed } from "./baseswap.js";
 import { createXrpRoutes } from "./xrp.js";
@@ -110,7 +110,7 @@ const HARD = { maxTradeUsd: 100, maxDailyUsd: 250, slippagePct: 15 };   // confi
 const CFG_KEY = "wallet:config", LIST_KEY = "wallet:orders", POS_KEY = "wallet:positions", WATCH_KEY = "wallet:watchlist";
 const WATCH_SYMS = ["BNB", "BABYDOGE", "ETH", "SHIB", "PEPE", "SOL", "BTC", "CBBTC", "DOGE", "XRP", "TON", "MISSION", "USDAILY", "USDC"];
 const ACTIVE = ["executing", "approving", "submitted", "swapping"];          // "swapping": THORChain deposit confirmed, BTC not out yet
-const SPENT = ["executing", "approving", "submitted", "swapping", "confirmed", "refunded"];
+const SPENT = ["executing", "approving", "submitted", "swapping", "confirmed", "refunded", "checking"];   // "checking": a signed $MISSION buy whose broadcast is being confirmed on chain (counted, to be safe)
 
 export const routerIface = new Interface([
   "function swapExactETHForTokensSupportingFeeOnTransferTokens(uint256 amountOutMin, address[] path, address to, uint256 deadline) payable",
@@ -1651,6 +1651,10 @@ export function createWallet({ json, rateLimit }) {
     const o = list.find((x) => x.id === id);
     if (!o) return json({ error: "not_found" }, 404, cors);
     if (o.side === "send" && o.chain === "solana") return json({ ok: true, order: await checkSolSend(env, o) }, 200, cors);
+    if (o.kind === "stonfi" && o.status === "checking") {   // chain reads only; never signs or sends
+      await checkTonBroadcast(env, o, { saveOrder, setStatus, spentToday, approvalStatus, markApprovalUsed, scheduleRetry: (ord, at, kind) => scheduleTonRetry(env, ord.id, at, kind) });
+      return json({ ok: true, order: o }, 200, cors);
+    }
     if (o.kind === "stonfi") return json({ ok: true, order: await settleTonBuy(o, { saveOrder, setStatus }, env) }, 200, cors);
     if (o.kind === "thorchain") {
       if (ACTIVE.includes(o.status)) { await settleThor(env, o); await saveOrder(env, o); }

@@ -2524,7 +2524,7 @@ function orderTitle(o) {
   return `${o.side === "buy" ? "Buy" : "Sell"} ${money(Number(o.usdEstimate) || Number(o.amount) || 0)} ${symLabel(o.symbol)}`;
 }
 // $MISSION buy requests: plain-English status for the Buy MISSION sheet (never the raw "http_429" text).
-const MB_OPEN_STATES = ["awaiting_approval", "approved", "executing", "submitted"];
+const MB_OPEN_STATES = ["awaiting_approval", "approved", "executing", "checking", "submitted"];
 function stonfiMsg(o) {
   const m = String(o.message || "");
   const sentTx = (o.txs || []).some((t) => t && (t.status === "sent" || t.hash));
@@ -2532,7 +2532,8 @@ function stonfiMsg(o) {
   if (o.status === "failed") {
     const http = /^http_(\d{3})\b/.exec(m);
     const tail = sentTx ? " Check the transaction link before trying again." : " Nothing was sent.";
-    if (http) return (http[1] === "429" ? "Failed: a TON data service was rate limited (HTTP 429)." : `Failed: a TON data service returned an error (HTTP ${http[1]}).`) + tail;
+    if (http && !sentTx) return http[1] === "429" ? "Didn't go through: the TON network was busy (rate limited), so the buy was never accepted. Nothing was sent and no TON moved. Request it again." : `Didn't go through: a TON network service returned an error (HTTP ${http[1]}). Nothing was sent and no TON moved. Request it again.`;
+    if (http) return `Failed: a TON network service returned an error (HTTP ${http[1]}).` + tail;
     return m ? `Failed: ${m.replace(/^Failed:\s*/i, "")}${/[.!?]$/.test(m) ? "" : "."}${tail}` : "Failed." + tail;
   }
   if (o.status === "confirmed") return o.filledQty != null ? `Received ${fmtCoins(o.filledQty)} MISSION in your TON wallet.` : (m || "Confirmed.");
@@ -2541,7 +2542,10 @@ function stonfiMsg(o) {
 }
 function stonfiStatus(o) {
   if (o.status === "failed" && o.execution && o.execution.final === "expired") return ["Didn't go through", "bad"];
+  if (o.status === "failed" && /^http_\d{3}\b/.test(String(o.message || "")) && !(o.txs || []).some((t) => t && (t.status === "sent" || t.hash))) return ["Didn't go through", "bad"];
   const retrying = !!(o.execution && o.execution.nextRetryAt);   // the Worker is retrying it by itself after a busy TON data service
+  if (o.status === "checking") return ["Checking if it went out…", "wait"];   // signed, the network's answer was unclear: the Worker reads the chain, never resends
+  if (o.status === "approved" && o.execution && o.execution.unsent) return retrying ? ["Approved with 2FA, retrying…", "prog"] : ["Approved with 2FA, not sent yet", "wait"];
   if (o.status === "awaiting_approval") return apState(o) === "active" ? [retrying ? "Approved with 2FA, retrying…" : "Approved with 2FA, buying…", "prog"] : null;
   if (o.status === "approved" || o.status === "executing") return ["Approved with 2FA, buying…", "prog"];
   if (o.status === "submitted") return ["Sent, waiting for MISSION…", "wait"];
@@ -3662,7 +3666,7 @@ function initSwapSend() {
 
 const WALLET_STATUS = {
   awaiting_approval: ["Waiting for your approval", "wait"], approved: ["Approved", "ok"], executing: ["Sending…", "wait"], approving: ["Approving token…", "wait"],
-  submitted: ["Submitted", "wait"], confirmed: ["Confirmed", "ok"], failed: ["Failed", "bad"], rejected: ["Rejected", "bad"], declined: ["Declined", "off"],
+  submitted: ["Submitted", "wait"], checking: ["Checking…", "wait"], confirmed: ["Confirmed", "ok"], failed: ["Failed", "bad"], rejected: ["Rejected", "bad"], declined: ["Declined", "off"],
   canceled: ["Canceled", "off"], canceled_by_user: ["Canceled", "off"],
   swapping: ["Swapping on THORChain…", "wait"], refunded: ["Refunded", "off"],
 };
