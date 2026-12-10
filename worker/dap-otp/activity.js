@@ -398,17 +398,18 @@ export async function loadChainActivity(env, chain, address, prices, fetcher, op
   const key = CHAIN_CACHE_KEY(chain, address);
   let cached = null;
   try { cached = JSON.parse((await env.OTP_KV.get(key)) || "null"); } catch { cached = null; }
-  const syncOf = (c, extra) => ({ at: c && c.at || null, source: c && c.src || null, failAt: c && c.failAt || null, lastError: c && c.lastError || null, ...extra });
+  const syncOf = (c, extra) => ({ at: c && c.at || null, source: c && c.src || null, trail: c && c.trail || null, ms: c && c.ms != null ? c.ms : null, failAt: c && c.failAt || null, lastError: c && c.lastError || null, ...extra });
   const fresh = cached && Date.now() - Date.parse(cached.at || 0) < CACHE_TTL_MS && Array.isArray(cached.rows);
   if (fresh) return { rows: cached.rows, stale: false, error: null, sync: syncOf(cached, { served: "cache" }) };
   const cooling = opts.failCooldownMs && cached && cached.failAt && Date.now() - Date.parse(cached.failAt) < opts.failCooldownMs && Array.isArray(cached.rows);
   if (cooling) return { rows: cached.rows.map((r) => ({ ...r, stale: true })), stale: true, error: String(cached.lastError || "refresh_failed").slice(0, 80), sync: syncOf(cached, { served: "stale_cooldown" }) };
+  const t0 = Date.now();
   try {
     const rows = fetcher ? await fetcher(chain, address, prices) : await explorerRows(chain, address, prices);
     // Finalized transfers never change: keep every row ever seen, so a later explorer gap can't drop one.
     const have = new Set(rows.map((r) => r.id));
     const keep = cached && Array.isArray(cached.rows) ? cached.rows.filter((r) => !have.has(r.id)) : [];
-    const rec = { at: new Date().toISOString(), rows: [...rows, ...keep], src: rows.source || null };
+    const rec = { at: new Date().toISOString(), rows: [...rows, ...keep], src: rows.source || null, trail: rows.trail || null, ms: Date.now() - t0 };
     try { await env.OTP_KV.put(key, JSON.stringify(rec), { expirationTtl: 30 * 86400 }); } catch { /* best effort */ }
     return { rows: rec.rows, stale: false, error: null, sync: syncOf(rec, { served: "refresh" }) };
   } catch (e) {

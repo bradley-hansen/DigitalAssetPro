@@ -342,7 +342,8 @@ export async function fetchTonRows(address = TON_ADDRESS, prices = {}, fetchImpl
   if (!address) return [];
   const sleep = opts.sleep || ((ms) => sleepMs(ms)), budgetMs = opts.budgetMs != null ? opts.budgetMs : 24000, started = Date.now();
   const bo = { tries: 3, sleep }, bo2 = { tries: 2, sleep };
-  const ok = (rows, source) => { Object.defineProperty(rows, "source", { value: source, enumerable: false }); return rows; };
+  const trail = [];   // every step that failed before the answer, e.g. "tonapi_429", "actions_429" (kept with the cached history so a refresh can be audited)
+  const ok = (rows, source) => { Object.defineProperty(rows, "source", { value: source, enumerable: false }); Object.defineProperty(rows, "trail", { value: trail, enumerable: false }); return rows; };
   const steps = [
     ["tonapi", async () => { const d = await getJsonBackoff(`https://tonapi.io/v2/accounts/${address}/events?limit=100&subject_only=true`, fetchImpl, 12000, bo); return ok(rowsFromTonEvents({ address, events: (d && d.events) || [], prices }), "tonapi"); }],
     ["actions", async () => { const d = await getJsonBackoff(`${TONCENTER}/actions?account=${address}&limit=100`, fetchImpl, 12000, bo); if (!d || !Array.isArray(d.actions)) throw new Error("shape"); return ok(rowsFromToncenterActions({ address, actions: d.actions, prices }), "toncenter_actions"); }],
@@ -369,6 +370,7 @@ export async function fetchTonRows(address = TON_ADDRESS, prices = {}, fetchImpl
       catch (e) {
         if (e && e.status === 404 && name === "tonapi") return ok([], "tonapi_404");   // an address TonAPI has never seen has no events yet
         if (firstStatus === undefined && e && e.status) firstStatus = e.status;
+        trail.push(name + "_" + String((e && (e.status || e.message)) || "err").slice(0, 12) + (round ? "#2" : ""));
         if (round === 0) why.push((name === "tonapi" ? "" : name + "_") + String((e && (e.status || e.message)) || "err").slice(0, 12));
       }
     }

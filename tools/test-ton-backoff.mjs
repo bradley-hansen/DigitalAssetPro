@@ -47,7 +47,7 @@ const events = { events: [{ event_id: TR, timestamp: 1796915461, in_progress: fa
     throw new Error("unexpected " + u);
   };
   const rows = await t.fetchTonRows(MY, {}, f);
-  assert.strictEqual(rows.source, "toncenter_split");
+  assert.strictEqual(rows.source, "toncenter_split"); assert.deepStrictEqual(rows.trail, ["tonapi_429", "actions_429"]);
   assert.deepStrictEqual(rows.map((r) => [r.symbol, r.dir, r.qty, r.chain]).sort(), [["BABYDOGE", "in", 5364994436207.377, "ton"], ["MISSION", "in", 39965178, "ton"], ["TON", "in", 1, "ton"]].sort());
   // an aborted jetton transfer and a spam jetton master are never listed
   assert.deepStrictEqual(t.rowsFromToncenterJettonTransfers({ address: MY, transfers: [{ ...jt(t.tonRaw(t.BABYDOGE_TON_MASTER), TR2, "1", 1796915935), transaction_aborted: true }, jt("0:" + "99".repeat(32), TR2, "5", 1796915935)] }), []);
