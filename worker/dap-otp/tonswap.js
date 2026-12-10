@@ -74,10 +74,20 @@ export async function simulate(offerNano, slippage, fetchImpl = fetch) {
   };
 }
 
+// TonAPI/toncenter rate-limit shared Worker IPs now and then: up to 3 tries (0.7s, 1.5s apart) before saying the balance is unavailable.
+async function readBalances(fetchImpl, waits = [700, 1500]) {
+  let last = { ton: null, mission: null };
+  for (let i = 0; i <= waits.length; i++) {
+    try { last = await fetchTonBalances(TON_ADDRESS, fetchImpl); if (last.ton != null && last.mission != null) return last; } catch { /* retry */ }
+    if (i < waits.length) await new Promise((r) => setTimeout(r, waits[i]));
+  }
+  return last;
+}
+
 /** Quote + every check for an order (or a quote-only request). -> {ok, problems, plan} */
 export async function planTonBuy(env, cfg, o, spentTodayUsd, fetchImpl = fetch) {
   const problems = [];
-  const [px, bal] = await Promise.all([fetchTonPrice(fetchImpl), fetchTonBalances(TON_ADDRESS, fetchImpl).catch(() => ({ ton: null, mission: null }))]);
+  const [px, bal] = await Promise.all([fetchTonPrice(fetchImpl), readBalances(fetchImpl)]);
   if (!px.price) throw new Error("ton_price_unavailable");
   const usd = Number(o.amount);
   const offerNano = BigInt(Math.floor((usd / px.price) * NANO));
