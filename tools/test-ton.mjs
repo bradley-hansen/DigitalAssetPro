@@ -38,6 +38,37 @@ assert.deepStrictEqual(await t.fetchTonRows(MY, { TON: 0.77 }, f), []);
 assert.deepStrictEqual(await t.fetchTonRows(MY, {}, async () => ({ ok: false, status: 404, json: async () => ({}) })), []);
 await assert.rejects(() => t.fetchTonRows(MY, {}, async () => ({ ok: false, status: 500, json: async () => ({}) })));
 
+// TonAPI rate limited (429, common from shared Worker IPs): toncenter answers instead; an address toncenter has never seen = 0 and empty history
+{
+  const urls = [];
+  const rl = async (url) => {
+    urls.push(url);
+    const ok = (j) => ({ ok: true, status: 200, json: async () => j });
+    if (url.includes("tonapi.io")) return { ok: false, status: 429, json: async () => ({}) };
+    if (url.includes("toncenter.com") && url.includes("/accountStates")) return ok({ accounts: [], address_book: {} });
+    if (url.includes("toncenter.com") && url.includes("/jetton/wallets")) return ok({ jetton_wallets: [] });
+    if (url.includes("toncenter.com") && url.includes("/transactions")) return ok({ transactions: [] });
+    throw new Error("unexpected " + url);
+  };
+  assert.deepStrictEqual(await t.fetchTonBalances(MY, rl), { ton: 0, mission: 0 });
+  assert.deepStrictEqual(await t.fetchTonRows(MY, {}, rl), []);
+  // a funded account via toncenter: balances come through; history with activity is NOT guessed (the 429 is kept, last good rows are served)
+  const rl2 = async (url) => {
+    const ok = (j) => ({ ok: true, status: 200, json: async () => j });
+    if (url.includes("tonapi.io")) return { ok: false, status: 429, json: async () => ({}) };
+    if (url.includes("/accountStates")) return ok({ accounts: [{ balance: "2500000000", status: "active" }] });
+    if (url.includes("/jetton/wallets")) return ok({ jetton_wallets: [{ balance: "39965178000000000" }] });
+    if (url.includes("/transactions")) return ok({ transactions: [{ hash: "x" }] });
+    throw new Error("unexpected " + url);
+  };
+  assert.deepStrictEqual(await t.fetchTonBalances(MY, rl2), { ton: 2.5, mission: 39965178 });
+  await assert.rejects(() => t.fetchTonRows(MY, {}, rl2), /http_429/);
+  // everything down: an error, never an invented 0
+  const down = async () => ({ ok: false, status: 503, json: async () => ({}) });
+  await assert.rejects(() => t.fetchTonBalances(MY, down));
+  await assert.rejects(() => t.fetchTonRows(MY, {}, down));
+}
+
 // MISSION price staleness
 const now = Date.parse("2026-12-09T12:00:00Z");
 assert.strictEqual(t.parseMissionPrice({ [t.MISSION_MASTER]: { usd: 1e-8, last_updated_at: Math.floor(now / 1000) - 60 } }, now).stale, false);

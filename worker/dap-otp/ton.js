@@ -63,9 +63,20 @@ export function tonFriendly(raw, bounceable = false) {
 async function getJson(url, fetchImpl = fetch, timeoutMs = 9000) {
   const r = await fetchImpl(url, { headers: { Accept: "application/json", "User-Agent": UA }, signal: AbortSignal.timeout(timeoutMs) });
   if (r.status === 404) { const e = new Error("http_404"); e.status = 404; throw e; }
-  if (!r.ok) throw new Error("http_" + r.status);
+  if (!r.ok) { const e = new Error("http_" + r.status); e.status = r.status; throw e; }
   return r.json();
 }
+// TonAPI's keyless tier is rate limited per source IP (1 request/second) and Cloudflare Workers share their egress IPs, so a 429 is common here.
+// Retry once after a second, then fall back to toncenter's keyless public API for the narrow checks below (balance, "does this address have any activity").
+async function getJsonRetry(url, fetchImpl = fetch, timeoutMs = 9000) {
+  try { return await getJson(url, fetchImpl, timeoutMs); }
+  catch (e) {
+    if (!e || e.status !== 429) throw e;
+    await new Promise((r) => setTimeout(r, 1100));
+    return getJson(url, fetchImpl, timeoutMs);
+  }
+}
+const TONCENTER = "https://toncenter.com/api/v3";
 
 /* ------------------------------ prices ------------------------------ */
 export async function fetchTonPrice(fetchImpl = fetch) {
@@ -107,13 +118,21 @@ export async function fetchTonBalances(address = TON_ADDRESS, fetchImpl = fetch)
   if (!address) throw new Error("no_ton_wallet");
   const out = { ton: null, mission: null };
   const [acc, jet] = await Promise.allSettled([
-    getJson(`https://tonapi.io/v2/accounts/${address}`, fetchImpl),
-    getJson(`https://tonapi.io/v2/accounts/${address}/jettons/${MISSION_MASTER}`, fetchImpl),
+    getJsonRetry(`https://tonapi.io/v2/accounts/${address}`, fetchImpl),
+    getJsonRetry(`https://tonapi.io/v2/accounts/${address}/jettons/${MISSION_MASTER}`, fetchImpl),
   ]);
   if (acc.status === "fulfilled") out.ton = parseTonBalance(acc.value);
   else if (acc.reason && acc.reason.status === 404) out.ton = 0;           // an address that has never been used has no account yet
   if (jet.status === "fulfilled") out.mission = parseJettonBalance(jet.value);
   else if (jet.reason && jet.reason.status === 404) out.mission = 0;       // no jetton wallet yet = holds none
+  if (out.ton == null || out.mission == null) {   // TonAPI rate limited / down for part of it: read the missing part from toncenter (an address it has never seen holds 0)
+    if (out.ton == null) {
+      try { const d = await getJsonRetry(`${TONCENTER}/accountStates?address=${address}&include_boc=false`, fetchImpl); const a = d && d.accounts && d.accounts[0]; out.ton = a ? parseTonBalance({ balance: a.balance }) : (d && Array.isArray(d.accounts) ? 0 : null); } catch { /* stays null */ }
+    }
+    if (out.mission == null) {
+      try { const d = await getJsonRetry(`${TONCENTER}/jetton/wallets?owner_address=${address}&jetton_address=${MISSION_MASTER}&limit=1`, fetchImpl); const w = d && d.jetton_wallets && d.jetton_wallets[0]; out.mission = w ? parseJettonBalance({ balance: w.balance, jetton: { decimals: MISSION_DECIMALS } }) : (d && Array.isArray(d.jetton_wallets) ? 0 : null); } catch { /* stays null */ }
+    }
+  }
   if (out.ton == null && out.mission == null) throw new Error("ton_balance_unavailable");
   return out;
 }
@@ -164,8 +183,15 @@ export function rowsFromTonEvents({ address = TON_ADDRESS, events = [], prices =
 export async function fetchTonRows(address = TON_ADDRESS, prices = {}, fetchImpl = fetch) {
   if (!address) return [];
   let d;
-  try { d = await getJson(`https://tonapi.io/v2/accounts/${address}/events?limit=100&subject_only=true`, fetchImpl, 12000); }
-  catch (e) { if (e && e.status === 404) return []; throw e; }   // an address TonAPI has never seen has no events yet
+  try { d = await getJsonRetry(`https://tonapi.io/v2/accounts/${address}/events?limit=100&subject_only=true`, fetchImpl, 12000); }
+  catch (e) {
+    if (e && e.status === 404) return [];   // an address TonAPI has never seen has no events yet
+    // TonAPI unavailable (rate limited): if toncenter shows the address has no transactions at all, the history is empty; otherwise keep the error (the last good rows are served)
+    let none = false;
+    try { const t = await getJsonRetry(`${TONCENTER}/transactions?account=${address}&limit=1`, fetchImpl, 9000); none = !!t && Array.isArray(t.transactions) && t.transactions.length === 0; } catch { /* none stays false */ }
+    if (none) return [];
+    throw e;
+  }
   return rowsFromTonEvents({ address, events: (d && d.events) || [], prices });
 }
 
