@@ -1828,6 +1828,20 @@ function xrpPositionUsd() {
   const px = num(h.priceUsd) > 0 ? num(h.priceUsd) : (v && num(v.priceUsd) > 0 ? num(v.priceUsd) : null);
   return px ? Math.round(qty * px * 100) / 100 : null;
 }
+// My Balance "Wallet" portion, TON-network part: TON + $MISSION + BabyDoge on TON, the same values the TON rows / BabyDoge TON network row show
+// (tonAssets values, withTonNetwork value). BabyDoge on BSC/Base is already in the EVM total, so only the TON-wallet BabyDoge is added here.
+// No TON wallet / nothing read yet = null (left out, never invented); a part that isn't loaded is left out on its own.
+function tonPositionUsd() {
+  const d = tonView;
+  if (!d || !d.address) return null;
+  const vn = (x) => (x != null && Number.isFinite(Number(x)) ? Number(x) : null);
+  const t = d.ton || {}, m = d.mission || {}, b = d.babydoge || {};
+  const bq = vn(b.qty), bpx = vn(b.priceUsd) > 0 ? vn(b.priceUsd) : null;
+  const bUsd = bq == null ? null : (vn(b.valueUsd) != null ? vn(b.valueUsd) : (bpx != null ? Math.round(bq * bpx * 100) / 100 : null));
+  const parts = [vn(t.valueUsd), vn(m.valueUsd), bUsd].filter((n) => n != null);
+  if (!parts.length) return null;
+  return Math.round(parts.reduce((s, n) => s + n, 0) * 100) / 100;
+}
 function spendableWalletUsd() {
   const evm = walletView && walletView.totalUsd != null && Number.isFinite(Number(walletView.totalUsd)) ? Math.round(Number(walletView.totalUsd) * 100) / 100 : null;
   const btcA = selfCustodyBtcAsset();
@@ -1835,7 +1849,8 @@ function spendableWalletUsd() {
   const dogeA = selfCustodyDogeAsset();
   const dogeUsd = dogeA && dogeA.value != null ? Math.round(Number(dogeA.value) * 100) / 100 : null;
   const xrpUsd = xrpPositionUsd();   // XRP Hot Wallet + XRP Vault; null (left out) when the Vault balance isn't loaded, never the Hot Wallet alone
-  const parts = [evm, btcUsd, dogeUsd, xrpUsd].filter((n) => n != null);
+  const tonUsd = tonPositionUsd();   // TON + $MISSION + BabyDoge on TON (the TON wallet); BSC/Base BabyDoge is already in evm
+  const parts = [evm, btcUsd, dogeUsd, xrpUsd, tonUsd].filter((n) => n != null);
   if (!parts.length) return evm;
   return Math.round(parts.reduce((s, n) => s + n, 0) * 100) / 100;
 }
