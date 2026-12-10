@@ -1519,8 +1519,8 @@ export function createWallet({ json, rateLimit }) {
       o.to = dest.address;
     }
     let pr;
-    try { pr = o.kind === "stonfi" ? await planTonBuy(env, cfg, o, spentToday(list)) : o.kind === "thorchain" ? await planThor(env, cfg, o, list) : o.side === "send" ? await planSend(env, cfg, o, list) : await planTrade(env, cfg, o, list); } catch (e) { return json({ error: "quote_unavailable" }, 502, cors); }
-    if (!pr.ok) return json({ error: pr.problems[0].error, problems: pr.problems, quote: pr.plan.quote, gasEstimate: pr.plan.gasEstimate }, 400, cors);
+    try { pr = o.kind === "stonfi" ? await planTonBuy(env, cfg, o, spentToday(list), fetch, { allowCached: true }) : o.kind === "thorchain" ? await planThor(env, cfg, o, list) : o.side === "send" ? await planSend(env, cfg, o, list) : await planTrade(env, cfg, o, list); } catch (e) { return json({ error: "quote_unavailable" }, 502, cors); }
+    if (!pr.ok) return json({ error: pr.problems[0].error, problems: pr.problems, quote: pr.plan.quote, gasEstimate: pr.plan.gasEstimate, ...(pr.problems.every((p) => p.error === "ton_balance_unavailable") ? { retryable: true } : {}) }, pr.problems.every((p) => p.error === "ton_balance_unavailable") ? 503 : 400, cors);
     o.usdEstimate = pr.plan.usdEstimate; o.quote = pr.plan.quote; o.gasEstimate = pr.plan.gasEstimate;
     if (o.kind === "thorchain") o.thor = { createdQuote: thorSnap(pr.plan), links: null };
     if (o.kind === "stonfi") { o.stonfi = { createdQuote: tonSnap(pr.plan) }; o.warnings = pr.plan.warnings; }
@@ -2013,7 +2013,7 @@ export function createWallet({ json, rateLimit }) {
       if (v.error) return json({ ok: false, ...v, problems: [v], keyReady: key.ready, keyMessage: key.message }, 200, cors);
       try {
         const list = await loadList(env);
-        const pr = await planTonBuy(env, cfg, v.order, spentToday(list));
+        const pr = await planTonBuy(env, cfg, v.order, spentToday(list), fetch, { allowCached: true });
         return json({ ok: pr.ok, problems: pr.problems, quote: pr.plan.quote, gasEstimate: pr.plan.gasEstimate, warnings: pr.plan.warnings, usdEstimate: pr.plan.usdEstimate, balances: pr.plan.balances, tonPrice: pr.plan.tonPrice,
           keyReady: key.ready, keyMessage: key.message, caps: { maxTradeUsd: cfg.maxTradeUsd, maxDailyUsd: cfg.maxDailyUsd, spentTodayUsd: spentToday(list) } }, 200, cors);
       } catch (e) { return json({ ok: false, error: "quote_unavailable", message: String((e && e.message) || e).slice(0, 80), problems: [{ error: "quote_unavailable" }], keyReady: key.ready, keyMessage: key.message }, 200, cors); }

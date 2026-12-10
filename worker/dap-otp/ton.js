@@ -176,7 +176,7 @@ export function parseJettonBalance(d) {
   const dec = FINITE(d && d.jetton && d.jetton.decimals) ?? MISSION_DECIMALS;
   return Number(BigInt(raw)) / 10 ** dec;
 }
-export async function fetchTonBalances(address = TON_ADDRESS, fetchImpl = fetch) {
+export async function fetchTonBalances(address = TON_ADDRESS, fetchImpl = fetch, opts = {}) {
   if (!address) throw new Error("no_ton_wallet");
   const out = { ton: null, mission: null, babydoge: null };
   const [acc, jet] = await Promise.allSettled([
@@ -198,7 +198,9 @@ export async function fetchTonBalances(address = TON_ADDRESS, fetchImpl = fetch)
       try { const d = await getJson2(`${TONCENTER}/jetton/wallets?owner_address=${address}&jetton_address=${MISSION_MASTER}&limit=1`, fetchImpl); const w = d && d.jetton_wallets && d.jetton_wallets[0]; out.mission = w ? parseJettonBalance({ balance: w.balance, jetton: { decimals: MISSION_DECIMALS } }) : (d && Array.isArray(d.jetton_wallets) ? 0 : null); } catch { /* stays null */ }
     }
   }
-  // BabyDoge on TON: toncenter first (its own keyless limit, so TonAPI's 1 request/second isn't shared three ways), TonAPI second. No jetton wallet = holds none.
+  // BabyDoge on TON (opts.babydoge === false skips it: the $MISSION buy path never needs it, and each extra call is one more rate-limit hit).
+  // toncenter first (its own keyless limit, so TonAPI's 1 request/second isn't shared three ways), TonAPI second. No jetton wallet = holds none.
+  if (opts.babydoge !== false) {
   try {
     const d = await getJson2(`${TONCENTER}/jetton/wallets?owner_address=${address}&jetton_address=${BABYDOGE_TON_MASTER}&limit=1`, fetchImpl);
     if (d && Array.isArray(d.jetton_wallets)) { const w = d.jetton_wallets[0]; out.babydoge = w ? parseJettonBalance({ balance: w.balance, jetton: { decimals: BABYDOGE_TON_DECIMALS } }) : 0; }
@@ -207,8 +209,67 @@ export async function fetchTonBalances(address = TON_ADDRESS, fetchImpl = fetch)
     try { out.babydoge = parseJettonBalance(await getJson2(`https://tonapi.io/v2/accounts/${address}/jettons/${BABYDOGE_TON_MASTER}`, fetchImpl)); }
     catch (e) { if (e && e.status === 404) out.babydoge = 0; }
   }
+  }
   if (out.ton == null && out.mission == null) throw new Error("ton_balance_unavailable");
   return out;
+}
+
+/* ------------------------------ balances for a $MISSION buy (robust) ------------------------------ */
+// A buy request only needs the TON balance (and the MISSION balance as a "before" number). TonAPI and toncenter are both keyless and rate limited per source IP
+// (about 1 request/second) and every Worker shares those IPs, so a read can fail for a moment. This reader tries TonAPI, then toncenter v3, then toncenter v2 in turn,
+// one request at a time, and goes round again after a growing pause before giving up. It never reads BabyDoge.
+const tonBalCache = { ton: null, at: 0 };
+export const TON_BAL_CACHE_MS = 30000;   // a live read this recent may stand in for a failed one, only when a request is CREATED or QUOTED (never at execution)
+export function clearTonBalanceCache() { tonBalCache.ton = null; tonBalCache.at = 0; }
+export function rememberTonBalance(ton, now = Date.now()) { if (ton != null && Number.isFinite(ton) && ton >= 0) { tonBalCache.ton = ton; tonBalCache.at = now; } }
+/** The last live TON read if it is at most maxAgeMs old, else null. */
+export function recentTonBalance(maxAgeMs = TON_BAL_CACHE_MS, now = Date.now()) {
+  return tonBalCache.ton != null && now - tonBalCache.at <= maxAgeMs && now >= tonBalCache.at ? { ton: tonBalCache.ton, ageMs: now - tonBalCache.at } : null;
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function oneTonSource(name, address, fetchImpl) {
+  const T = 6000;
+  if (name === "tonapi") {
+    try { return parseTonBalance(await getJson(`https://tonapi.io/v2/accounts/${address}`, fetchImpl, T)); }
+    catch (e) { if (e && e.status === 404) return 0; throw e; }             // never-used address: no account yet = 0
+  }
+  if (name === "toncenter3") {
+    const d = await getJson(`${TONCENTER}/accountStates?address=${address}&include_boc=false`, fetchImpl, T);
+    const a = d && d.accounts && d.accounts[0];
+    return a ? parseTonBalance({ balance: a.balance }) : null;              // an empty list is not trusted as 0 here; toncenter v2 answers that case
+  }
+  const d = await getJson(`https://toncenter.com/api/v2/getAddressBalance?address=${address}`, fetchImpl, T);
+  return d && d.ok === true && /^\d+$/.test(String(d.result)) ? Number(BigInt(d.result)) / 10 ** TON_DECIMALS : null;
+}
+/** TON balance with backoff and source fallback. -> {ton, source, rounds} or {ton:null, error}. Reads only. */
+export async function fetchTonBalanceRobust(address = TON_ADDRESS, fetchImpl = fetch, { waits = [700, 1600, 3200] } = {}) {
+  if (!address) return { ton: null, error: "no_ton_wallet" };
+  const sources = ["tonapi", "toncenter3", "toncenter2"];
+  let lastErr = null;
+  for (let round = 0; round <= waits.length; round++) {
+    for (const src of sources) {
+      try { const v = await oneTonSource(src, address, fetchImpl); if (v != null && Number.isFinite(v)) { rememberTonBalance(v); return { ton: v, source: src, rounds: round + 1 }; } }
+      catch (e) { lastErr = e; }
+    }
+    if (round < waits.length) await sleep(waits[round]);
+  }
+  return { ton: null, error: lastErr ? String((lastErr && lastErr.message) || lastErr).slice(0, 40) : "no_answer" };
+}
+/** MISSION jetton balance, best effort (TonAPI, then toncenter v3), a few tries. -> number or null. */
+export async function fetchMissionBalanceRobust(address = TON_ADDRESS, fetchImpl = fetch, { waits = [900, 1800] } = {}) {
+  if (!address) return null;
+  for (let round = 0; round <= waits.length; round++) {
+    try { const v = parseJettonBalance(await getJson(`https://tonapi.io/v2/accounts/${address}/jettons/${MISSION_MASTER}`, fetchImpl, 6000)); if (v != null) return v; }
+    catch (e) { if (e && e.status === 404) return 0; }
+    try {
+      const d = await getJson(`${TONCENTER}/jetton/wallets?owner_address=${address}&jetton_address=${MISSION_MASTER}&limit=1`, fetchImpl, 6000);
+      const w = d && d.jetton_wallets && d.jetton_wallets[0];
+      if (w) { const v = parseJettonBalance({ balance: w.balance, jetton: { decimals: MISSION_DECIMALS } }); if (v != null) return v; }
+      else if (d && Array.isArray(d.jetton_wallets)) return 0;
+    } catch { /* next round */ }
+    if (round < waits.length) await sleep(waits[round]);
+  }
+  return null;
 }
 
 /* ------------------------------ history (TonAPI events) ------------------------------ */

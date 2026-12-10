@@ -2956,8 +2956,8 @@ function mbProblemText(p) {
   if (p.error === "ton_key_missing") return MB_KEY_OFF;
   if (p.error === "exceeds_daily_cap") return `Over today's limit of ${money(p.max || 50)} (${money(p.spentTodayUsd || 0)} used).`;
   if (p.error === "exceeds_trade_cap") return `Over the ${money(p.max || 25)} per-trade limit.`;
-  if (p.error === "ton_balance_unavailable") return "Couldn't read the TON balance right now. Try again in a minute.";
-  if (p.error === "quote_unavailable") return "STON.fi didn't return a quote. Try again in a minute.";
+  if (p.error === "ton_balance_unavailable") return "Couldn't read the TON balance after 3 tries (the TON data services are busy). No request was created and nothing was sent. Press Request again in a minute.";
+  if (p.error === "quote_unavailable") return "STON.fi didn't return a quote. No request was created. Try again in a minute.";
   return WALLET_ERR[p.error] || `Can't buy right now (${p.error}).`;
 }
 function mbRender() {
@@ -3027,8 +3027,18 @@ async function submitMissionBuy() {
   mb.busy = true; $("mb-submit").disabled = true;
   try {
     const body = { kind: "stonfi", symbol: "MISSION", side: "buy", amountType: "dollars", amount: Number(c.raw), note: "Buy $MISSION with TON via STON.fi (Buy MISSION sheet)" };
-    const r = await fetch(API + "/wallet/orders", { method: "POST", headers: { ...(await authHeaders()), "Content-Type": "application/json" }, body: JSON.stringify(body) });
-    const d = await r.json().catch(() => ({}));
+    // A TON data service can be rate limited for a moment: retry the request itself (up to 3 tries in all, 2s then 4s apart) before showing a red line. Each try is a
+    // fresh request, and nothing else is retried (a different problem, like not enough TON or a cap, shows at once).
+    let r, d;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      r = await fetch(API + "/wallet/orders", { method: "POST", headers: { ...(await authHeaders()), "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      d = await r.json().catch(() => ({}));
+      const transient = !r.ok && (d.error === "ton_balance_unavailable" || d.error === "quote_unavailable");
+      if (!transient || attempt === 2) break;
+      show(`The TON data service is busy, trying again (${attempt + 2} of 3)…`);
+      await new Promise((res) => setTimeout(res, 2000 * (attempt + 1)));
+      if (!mb.open) break;
+    }
     if (!r.ok) show(mbProblemText((d.problems && d.problems[0]) || d) || `Couldn't create the request (${d.error || r.status}).`, true);
     else {
       const o = d.order, q = o.quote || {};

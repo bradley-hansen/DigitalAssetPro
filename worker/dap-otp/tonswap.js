@@ -13,7 +13,7 @@
 //    inside signSwap(); presence elsewhere is checked with `"TON_WALLET_MNEMONIC" in env` only (never reads it). The address derived from it must equal TON_ADDRESS or nothing is signed.
 //    The seed and key are never logged, stored or returned.
 import { Address, beginCell, internal, external, storeMessage, SendMode, WalletContractV5R1, mnemonicToPrivateKey, mnemonicValidate, DEX, pTON } from "./ton-lite.js";
-import { TON_ADDRESS, MISSION_MASTER, MISSION_POOL, MISSION_DECIMALS, TON_TX_URL, fetchTonPrice, fetchTonBalances } from "./ton.js";
+import { TON_ADDRESS, MISSION_MASTER, MISSION_POOL, MISSION_DECIMALS, TON_TX_URL, fetchTonPrice, fetchTonBalances, fetchTonBalanceRobust, fetchMissionBalanceRobust, recentTonBalance, clearTonBalanceCache } from "./ton.js";
 
 export const STON = {
   api: "https://api.ston.fi/v1",
@@ -171,20 +171,24 @@ export async function simulate(offerNano, slippage, fetchImpl = fetch) {
   };
 }
 
-// TonAPI/toncenter rate-limit shared Worker IPs now and then: up to 3 tries (0.7s, 1.5s apart) before saying the balance is unavailable.
-async function readBalances(fetchImpl, waits = [700, 1500]) {
-  let last = { ton: null, mission: null };
-  for (let i = 0; i <= waits.length; i++) {
-    try { last = await fetchTonBalances(TON_ADDRESS, fetchImpl); if (last.ton != null && last.mission != null) return last; } catch { /* retry */ }
-    if (i < waits.length) await new Promise((r) => setTimeout(r, waits[i]));
+// TonAPI/toncenter rate-limit shared Worker IPs now and then. The TON balance is read with backoff and falls back between TonAPI, toncenter v3 and toncenter v2
+// (fetchTonBalanceRobust); BabyDoge is never read here. opts.allowCached (request creation and quotes ONLY, never execution): if every live read still fails, a live
+// read made at most 30 seconds ago stands in, flagged cached, so a transient outage can't block a request. The execution pre-check re-reads live and never uses it.
+async function readBalances(fetchImpl, opts = {}) {
+  const live = await fetchTonBalanceRobust(TON_ADDRESS, fetchImpl, opts.waits ? { waits: opts.waits } : undefined);
+  let ton = live.ton, cached = false, cachedAgeSec = null;
+  if (ton == null && opts.allowCached) {
+    const c = recentTonBalance();
+    if (c) { ton = c.ton; cached = true; cachedAgeSec = Math.round(c.ageMs / 1000); }
   }
-  return last;
+  const mission = await fetchMissionBalanceRobust(TON_ADDRESS, fetchImpl, { waits: opts.allowCached ? [] : (opts.missionWaits || [900, 1800]) });
+  return { ton, mission, cached, cachedAgeSec, source: live.source || null };
 }
 
 /** Quote + every check for an order (or a quote-only request). -> {ok, problems, plan} */
-export async function planTonBuy(env, cfg, o, spentTodayUsd, fetchImpl = fetch) {
+export async function planTonBuy(env, cfg, o, spentTodayUsd, fetchImpl = fetch, opts = {}) {
   const problems = [];
-  const [px, bal] = await Promise.all([fetchTonPrice(fetchImpl), readBalances(fetchImpl)]);
+  const [px, bal] = await Promise.all([fetchTonPrice(fetchImpl), readBalances(fetchImpl, opts)]);
   if (!px.price) { const e = new Error("ton_price_unavailable"); e.transient = true; e.step = "ton-price"; throw e; }
   const usd = Number(o.amount);
   const offerNano = BigInt(Math.floor((usd / px.price) * NANO));
@@ -208,7 +212,7 @@ export async function planTonBuy(env, cfg, o, spentTodayUsd, fetchImpl = fetch) 
   else if (bal.ton < needTon) problems.push({ error: "insufficient_ton", haveTon: bal.ton, needTon: Number(needTon.toFixed(4)) });
   if (!(BigInt(q.askUnits) > 0n)) problems.push({ error: "no_output" });
   const plan = {
-    usdEstimate: r2(usd), tonPrice: px.price, tonPriceSource: px.source, balances: { ton: bal.ton, mission: bal.mission },
+    usdEstimate: r2(usd), tonPrice: px.price, tonPriceSource: px.source, balances: { ton: bal.ton, mission: bal.mission, ...(bal.cached ? { cached: true, cachedAgeSec: bal.cachedAgeSec } : {}) },
     quote: { venue: "STON.fi v2", router: STON.router, pool: STON.pool, offerTon, offerNano: q.offerNano, expectedMission: expected, minMission: minOut, askUnits: q.askUnits, minAskUnits: q.minAskUnits,
       priceImpact: q.priceImpact, slippagePct: cfg.slippagePct || 3, avgUsdPerMission, spotUsdPerMission, worthAtSpotUsd },
     gasEstimate: { forwardGasTon: q.forwardGasTon, ptonTransferTon: PTON_TRANSFER_GAS, sendTon: Number(sendTon.toFixed(4)), reserveTon: TON_RESERVE, needTon: Number(needTon.toFixed(4)), estGasTon: q.estGasTon,
@@ -313,6 +317,7 @@ export async function executeTonBuy(env, cfg, o, list, viaWeb, h, fetchImpl = fe
     o.stonfi = { ...(o.stonfi || {}), executedQuote: snap(pr.plan), missionBefore: pr.plan.balances.mission, seqno: ws.seqno };
     o.executedAt = new Date().toISOString();
     committed = true;
+    clearTonBalanceCache();   // the wallet is about to spend: no earlier balance may stand in for a later read
     h.markApprovalUsed(o, "execute");
     h.setStatus(o, "executing", viaWeb ? "Approved on the website (2FA)" : "Approved in chat");
     await h.saveOrder(env, o);
