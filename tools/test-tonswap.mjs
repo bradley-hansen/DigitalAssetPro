@@ -120,3 +120,69 @@ const o2 = { status: "submitted", executedAt: new Date().toISOString(), quote: {
 await s.settleTonBuy(o2, h, mkEnv(true), mockFetch({ mission: 5e9 }));
 assert.strictEqual(o2.status, "submitted");
 console.log("settle guard ok");
+
+// ---- rate limits before broadcast: retried, never fail the order, never retry the broadcast ----
+s.retry.sleep = async () => {};                       // no real waiting in tests
+const flaky = (base, rules) => {                      // rules: [{match, status, times (default always)}] -> that status instead of the mock answer
+  const f = async (url, init) => {
+    const r = rules.find((x) => url.includes(x.match) && (x.times == null || x.hit < x.times));
+    if (r) { r.hit = (r.hit || 0) + 1; f.calls.push({ url, init }); return { ok: false, status: r.status, headers: { get: () => null }, json: async () => ({}) }; }
+    return base(url, init);
+  };
+  rules.forEach((x) => { x.hit = 0; });
+  f.calls = []; const orig = base; f.base = orig;
+  const fwd = f; return new Proxy(fwd, { get: (t, k) => (k === "calls" ? [...t.calls, ...orig.calls] : t[k]) });
+};
+const count = (f, m) => f.calls.filter((c) => c.url.includes(m)).length;
+const awaitingOrder = () => ({ ...order(), approval: { ok: true, usedAt: null } });
+// 1) the quote read survives two 429s
+let fb = mockFetch();
+let ff = flaky(fb, [{ match: "api.ston.fi", status: 429, times: 2 }]);
+pr = await s.planTonBuy({}, cfg, { amount: 5 }, 0, ff);
+assert.ok(pr.ok); assert.strictEqual(count(ff, "api.ston.fi"), 3);
+// a 5xx is retried too, a 400 is not
+ff = flaky(mockFetch(), [{ match: "api.ston.fi", status: 503, times: 1 }]); assert.ok((await s.planTonBuy({}, cfg, { amount: 5 }, 0, ff)).ok);
+ff = flaky(mockFetch(), [{ match: "api.ston.fi", status: 400 }]);
+await assert.rejects(s.planTonBuy({}, cfg, { amount: 5 }, 0, ff), /http_400/); assert.strictEqual(count(ff, "api.ston.fi"), 1);
+// 2) the simulate read keeps returning 429: order NOT failed, approval intact, nothing signed or sent, lock released, retryable message
+kv.clear(); saved.length = 0;
+ff = flaky(mockFetch(), [{ match: "api.ston.fi", status: 429 }]); o = awaitingOrder();
+[res, st] = await s.executeTonBuy(mkEnv(true), cfg, o, [], true, h, ff, testAddr);
+assert.strictEqual(st, 503); assert.strictEqual(res.error, "temporarily_unavailable"); assert.ok(res.retryable);
+assert.strictEqual(o.status, "awaiting_approval"); assert.strictEqual(o.approval.usedAt, null); assert.ok(!o.approvalUsed);
+assert.match(o.message, /STON\.fi quote service.*429.*Nothing was sent/); assert.strictEqual(o.execution.attempts, 1); assert.strictEqual(count(ff, "sendBoc"), 0);
+assert.strictEqual(count(ff, "api.ston.fi"), 5); assert.strictEqual(kv.size, 0); assert.strictEqual(saved.length, 1);
+// ...and the same call again, once the service answers, goes through exactly once
+f = mockFetch();
+[res, st] = await s.executeTonBuy(mkEnv(true), cfg, o, [], true, h, f, testAddr);
+assert.strictEqual(st, 200, JSON.stringify(res)); assert.strictEqual(o.status, "submitted"); assert.strictEqual(count(f, "sendBoc"), 1); assert.ok(o.approvalUsed);
+// 3) toncenter wallet-status 429s forever, TonAPI answers: still signs and sends once
+kv.clear();
+fb = mockFetch(); const baseWithTonapi = async (url, init) => url.startsWith("https://tonapi.io/v2/wallet/") ? { ok: true, status: 200, json: async () => ({ seqno: 0 }) } : fb(url, init);
+baseWithTonapi.calls = fb.calls;
+ff = flaky(baseWithTonapi, [{ match: "toncenter.com/api/v2/getAddressState", status: 429 }]); o = awaitingOrder();
+[res, st] = await s.executeTonBuy(mkEnv(true), cfg, o, [], true, h, ff, testAddr);
+assert.strictEqual(st, 200, JSON.stringify(res)); assert.strictEqual(count(ff, "getAddressState"), 5); assert.strictEqual(count(ff, "sendBoc"), 1);
+// 4) wallet-state rate limited on both sources for good (a custom fetch that fails every wallet-status read)
+kv.clear(); fb = mockFetch();
+const walletDown = async (url, init) => /toncenter\.com\/api\/v2\/(getAddressState|runGetMethod)|tonapi\.io\/v2\/wallet\//.test(url) ? { ok: false, status: 429, headers: { get: () => null }, json: async () => ({}) } : (url === `https://tonapi.io/v2/accounts/${TON_ADDRESS}` && fb.__n++ >= 1 ? { ok: false, status: 429, headers: { get: () => null }, json: async () => ({}) } : fb(url, init));
+fb.__n = 0; walletDown.calls = fb.calls; o = awaitingOrder();
+[res, st] = await s.executeTonBuy(mkEnv(true), cfg, o, [], true, h, walletDown, testAddr);
+assert.strictEqual(st, 503, JSON.stringify(res)); assert.strictEqual(o.status, "awaiting_approval"); assert.strictEqual(o.approval.usedAt, null); assert.ok(!o.approvalUsed);
+assert.strictEqual(count(walletDown, "sendBoc"), 0); assert.match(o.message, /rate limited \(HTTP 429\)/); assert.strictEqual(kv.size, 0);
+// 5) the broadcast itself is never retried (a 429 there is one call, the approval is already used, the order fails with the message)
+kv.clear(); o = awaitingOrder();
+ff = flaky(mockFetch(), [{ match: "sendBocReturnHash", status: 429 }]);
+[res, st] = await s.executeTonBuy(mkEnv(true), cfg, o, [], true, h, ff, testAddr);
+assert.strictEqual(st, 502); assert.strictEqual(count(ff, "sendBocReturnHash"), 1); assert.ok(o.approvalUsed); assert.strictEqual(o.status, "failed");
+// executing twice at once: the lock refuses the second
+kv.set("wallet:exec:abcd1234", "1"); o = awaitingOrder();
+[res, st] = await s.executeTonBuy(mkEnv(true), cfg, o, [], true, h, mockFetch(), testAddr);
+assert.strictEqual(res.error, "in_progress"); kv.clear();
+// 6) only a balance read missing -> deferred (not "rejected")
+o = awaitingOrder();
+const noBal = async (url, init) => /tonapi\.io|toncenter\.com\/api\/v3|getAddressBalance/.test(url) && !url.includes("/seqno") ? { ok: false, status: 503, headers: { get: () => null }, json: async () => ({}) } : fb(url, init);
+noBal.calls = fb.calls;
+[res, st] = await s.executeTonBuy(mkEnv(true), cfg, o, [], true, h, noBal, testAddr);
+assert.strictEqual(st, 503); assert.strictEqual(o.status, "awaiting_approval"); assert.match(o.message, /balance service/);
+console.log("rate-limit retry tests ok");

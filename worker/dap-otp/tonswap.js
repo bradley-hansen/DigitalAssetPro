@@ -45,6 +45,47 @@ async function getJson(url, fetchImpl, init) {
   return r.json();
 }
 
+// Reads before anything is signed or broadcast retry on 429 / 5xx / network errors: TonAPI, toncenter and STON.fi rate-limit the Worker's shared IPs now and then.
+// 5 attempts per read (0.5s, 1.2s, 2.5s, 4s apart; a Retry-After up to 5s is honored), each with its own 6s timeout. NEVER used for the broadcast (sendBocReturnHash).
+export const retry = { waits: [500, 1200, 2500, 4000], timeoutMs: 6000, sleep: (ms) => new Promise((r) => setTimeout(r, ms)) };
+export function isTransient(e) {
+  if (!e) return false;
+  if (e.transient) return true;
+  if (e.status === 429 || e.status >= 500) return true;
+  if (e.status) return false;
+  return e.name === "TypeError" || e.name === "TimeoutError" || e.name === "AbortError" || /fetch failed|network|timed? ?out|aborted|ton_price_unavailable/i.test(String(e.message || e));
+}
+async function getJsonRetry(url, fetchImpl, init, step) {
+  let last;
+  for (let i = 0; i <= retry.waits.length; i++) {
+    let wait = retry.waits[i];
+    try {
+      const withTimeout = typeof AbortSignal !== "undefined" && AbortSignal.timeout ? { ...(init || {}), signal: AbortSignal.timeout(retry.timeoutMs) } : init;
+      const r = await fetchImpl(url, { ...(withTimeout || {}), headers: { accept: "application/json", ...((init && init.headers) || {}) } });
+      if (!r.ok) {
+        const e = new Error("http_" + r.status); e.status = r.status;
+        const ra = Number(r.headers && r.headers.get && r.headers.get("retry-after"));
+        if (Number.isFinite(ra) && ra > 0 && ra <= 5 && wait != null) wait = Math.max(wait, ra * 1000);
+        throw e;
+      }
+      return await r.json();
+    } catch (e) {
+      last = e;
+      if (!e.step) e.step = step;
+      if (!isTransient(e) || wait == null) break;
+      await retry.sleep(wait);
+    }
+  }
+  throw last;
+}
+// plain words for what was being read when it failed
+export const STEP_TEXT = { "stonfi-simulate": "the STON.fi quote service", "ton-price": "the TON price service", "ton-balance": "the TON balance service", "wallet-state": "the TON wallet-status service (toncenter)", "wallet-seqno": "the TON wallet-status service (toncenter)" };
+export function transientMessage(e) {
+  const code = e && e.status ? ` (HTTP ${e.status})` : "";
+  const what = STEP_TEXT[e && e.step] || "a TON data service";
+  return `${what[0].toUpperCase()}${what.slice(1)} was busy or rate limited${code} before anything was signed or sent. Nothing was sent and no TON moved. Your approval stays valid until it expires; the buy will be retried.`;
+}
+
 // {kind:"stonfi", symbol:"MISSION", side:"buy", amountType:"dollars", amount}
 export function validateTonBuyOrder(b, cfg) {
   if (String(b.symbol || "").toUpperCase() !== "MISSION") return { error: "invalid_symbol", allowed: ["MISSION"] };
@@ -61,7 +102,7 @@ export function validateTonBuyOrder(b, cfg) {
 /** STON.fi read-only simulation for offerNano TON -> MISSION. Throws on pin mismatch. */
 export async function simulate(offerNano, slippage, fetchImpl = fetch) {
   const u = `${STON.api}/swap/simulate?offer_address=${STON.ptonMaster}&ask_address=${MISSION_MASTER}&units=${offerNano}&slippage_tolerance=${slippage}&dex_v2=true`;
-  const d = await getJson(u, fetchImpl, { method: "POST" });
+  const d = await getJsonRetry(u, fetchImpl, { method: "POST" }, "stonfi-simulate");
   if (!same(d.router_address, STON.router)) throw new Error("router_mismatch");
   if (!same(d.pool_address, STON.pool)) throw new Error("pool_mismatch");
   if (d.offer_jetton_wallet && !same(d.offer_jetton_wallet, STON.ptonWallet)) throw new Error("offer_wallet_mismatch");
@@ -88,7 +129,7 @@ async function readBalances(fetchImpl, waits = [700, 1500]) {
 export async function planTonBuy(env, cfg, o, spentTodayUsd, fetchImpl = fetch) {
   const problems = [];
   const [px, bal] = await Promise.all([fetchTonPrice(fetchImpl), readBalances(fetchImpl)]);
-  if (!px.price) throw new Error("ton_price_unavailable");
+  if (!px.price) { const e = new Error("ton_price_unavailable"); e.transient = true; e.step = "ton-price"; throw e; }
   const usd = Number(o.amount);
   const offerNano = BigInt(Math.floor((usd / px.price) * NANO));
   const q = await simulate(offerNano, (cfg.slippagePct || 3) / 100, fetchImpl);
@@ -162,13 +203,30 @@ export async function signSwap(env, tx, seqno, needInit, expectAddress = TON_ADD
   return { boc: beginCell().store(storeMessage(ext)).endCell().toBoc().toString("base64"), address: wallet.address.toString({ bounceable: false }) };
 }
 
-async function walletState(fetchImpl) {
-  const st = await getJson(`${TONCENTER2}/getAddressState?address=${TON_ADDRESS}`, fetchImpl);
+// Wallet state + seqno. toncenter v2 (keyless: ~1 request/second per IP, shared by every Worker) first with retries; if it stays rate limited, TonAPI answers the same
+// two questions (account status, wallet seqno). Reads only.
+async function walletStateToncenter(fetchImpl) {
+  const st = await getJsonRetry(`${TONCENTER2}/getAddressState?address=${TON_ADDRESS}`, fetchImpl, undefined, "wallet-state");
   const state = st && st.result;
   if (state !== "active") return { state, seqno: 0 };
-  const g = await getJson(`${TONCENTER2}/runGetMethod`, fetchImpl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ address: TON_ADDRESS, method: "seqno", stack: [] }) });
+  const g = await getJsonRetry(`${TONCENTER2}/runGetMethod`, fetchImpl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ address: TON_ADDRESS, method: "seqno", stack: [] }) }, "wallet-seqno");
   const v = g && g.result && g.result.stack && g.result.stack[0];
   return { state, seqno: v ? Number(BigInt(v[1])) : 0 };
+}
+async function walletStateTonapi(fetchImpl) {
+  const a = await getJsonRetry(`https://tonapi.io/v2/accounts/${TON_ADDRESS}`, fetchImpl, undefined, "wallet-state");
+  const state = a && a.status === "uninit" ? "uninitialized" : a && a.status;
+  if (state !== "active") return { state, seqno: 0 };
+  const g = await getJsonRetry(`https://tonapi.io/v2/wallet/${TON_ADDRESS}/seqno`, fetchImpl, undefined, "wallet-seqno");
+  if (!g || !Number.isInteger(g.seqno) || g.seqno < 0) throw new Error("seqno_unreadable");
+  return { state, seqno: g.seqno };
+}
+async function walletState(fetchImpl) {
+  try { return await walletStateToncenter(fetchImpl); }
+  catch (e) {
+    if (!isTransient(e)) throw e;
+    try { return await walletStateTonapi(fetchImpl); } catch (e2) { throw isTransient(e2) ? e2 : e; }
+  }
 }
 
 /** Execute an approved order. helpers: {saveOrder, setStatus, spentToday, approvalStatus, markApprovalUsed}. -> [body, status] */
@@ -179,10 +237,14 @@ export async function executeTonBuy(env, cfg, o, list, viaWeb, h, fetchImpl = fe
   if (viaWeb) { const ap = await h.approvalStatus("wallet", o); if (!ap.valid) return [{ error: "approval_invalid", reason: ap.reason }, 403]; }
   const lockKey = "wallet:exec:" + o.id;
   if (await env.OTP_KV.get(lockKey)) return [{ error: "in_progress" }, 409];
-  await env.OTP_KV.put(lockKey, "1", { expirationTtl: 90 });
+  await env.OTP_KV.put(lockKey, "1", { expirationTtl: 120 });
+  let committed = false;   // true from the moment the approval is marked used (right before the broadcast): after that nothing is ever retried or reset
   try {
     const pr = await planTonBuy(env, cfg, o, h.spentToday(list), fetchImpl);
     pr.problems.push(...compareTonQuote(pr.plan, (o.stonfi && o.stonfi.approvedQuote) || (o.stonfi && o.stonfi.createdQuote)));
+    if (pr.problems.length && pr.problems.every((p) => p.error === "ton_balance_unavailable")) {
+      const e = new Error("ton_balance_unavailable"); e.transient = true; e.step = "ton-balance"; throw e;
+    }
     if (pr.problems.length) {
       h.setStatus(o, "rejected", "Pre-check failed: " + pr.problems.map((p) => p.error).join(", "));
       await h.saveOrder(env, o);
@@ -194,6 +256,7 @@ export async function executeTonBuy(env, cfg, o, list, viaWeb, h, fetchImpl = fe
     o.usdEstimate = pr.plan.usdEstimate; o.quote = pr.plan.quote; o.gasEstimate = pr.plan.gasEstimate;
     o.stonfi = { ...(o.stonfi || {}), executedQuote: snap(pr.plan), missionBefore: pr.plan.balances.mission, seqno: ws.seqno };
     o.executedAt = new Date().toISOString();
+    committed = true;
     h.markApprovalUsed(o, "execute");
     h.setStatus(o, "executing", viaWeb ? "Approved on the website (2FA)" : "Approved in chat");
     await h.saveOrder(env, o);
@@ -204,6 +267,15 @@ export async function executeTonBuy(env, cfg, o, list, viaWeb, h, fetchImpl = fe
     await h.saveOrder(env, o);
     return [{ ok: true, order: o }, 200];
   } catch (e) {
+    // A transient read failure (429 / 5xx / network) BEFORE anything was signed or broadcast never fails the order: it stays awaiting approval with its approval intact
+    // (until the 15 minutes run out) and a plain message, so the same execute call can simply be made again.
+    if (!committed && isTransient(e)) {
+      const msg = transientMessage(e);
+      o.message = msg; o.updatedAt = new Date().toISOString();
+      o.execution = { attempts: ((o.execution && o.execution.attempts) || 0) + 1, lastError: { at: o.updatedAt, step: e.step || null, code: e.status ? "http_" + e.status : String((e && e.message) || e).slice(0, 60), retryable: true } };
+      await h.saveOrder(env, o);
+      return [{ error: "temporarily_unavailable", retryable: true, step: e.step || null, message: msg, order: o }, 503];
+    }
     const msg = String((e && e.message) || e).slice(0, 160);
     const sent = (o.txs || []).some((x) => x.status === "sent");
     if (!sent) h.setStatus(o, "failed", msg); else o.message = msg;

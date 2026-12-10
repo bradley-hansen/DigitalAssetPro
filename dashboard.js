@@ -2472,6 +2472,27 @@ function orderTitle(o) {
   if (o.kind === "swap") return o.side === "buy" ? `Swap ${nat} → ${symLabel(o.symbol)}` : `Swap ${symLabel(o.symbol)} → ${nat}`;
   return `${o.side === "buy" ? "Buy" : "Sell"} ${money(Number(o.usdEstimate) || Number(o.amount) || 0)} ${symLabel(o.symbol)}`;
 }
+// $MISSION buy requests: plain-English status for the Buy MISSION sheet (never the raw "http_429" text).
+const MB_OPEN_STATES = ["awaiting_approval", "approved", "executing", "submitted"];
+function stonfiMsg(o) {
+  const m = String(o.message || "");
+  const sentTx = (o.txs || []).some((t) => t && (t.status === "sent" || t.hash));
+  if (o.status === "failed") {
+    const http = /^http_(\d{3})\b/.exec(m);
+    const tail = sentTx ? " Check the transaction link before trying again." : " Nothing was sent.";
+    if (http) return (http[1] === "429" ? "Failed: a TON data service was rate limited (HTTP 429)." : `Failed: a TON data service returned an error (HTTP ${http[1]}).`) + tail;
+    return m ? `Failed: ${m.replace(/^Failed:\s*/i, "")}${/[.!?]$/.test(m) ? "" : "."}${tail}` : "Failed." + tail;
+  }
+  if (o.status === "confirmed") return o.filledQty != null ? `Received ${fmtCoins(o.filledQty)} MISSION in your TON wallet.` : (m || "Confirmed.");
+  if (o.status === "submitted") return m || "Sent to STON.fi; waiting for the MISSION to arrive.";
+  return m;
+}
+function stonfiStatus(o) {
+  if (o.status === "awaiting_approval") return apState(o) === "active" ? ["Approved with 2FA, buying…", "prog"] : null;
+  if (o.status === "approved" || o.status === "executing") return ["Approved with 2FA, buying…", "prog"];
+  if (o.status === "submitted") return ["Sent, waiting for MISSION…", "wait"];
+  return null;
+}
 function fillOrderList(ul, orders) {
   ul.replaceChildren();
   for (const o of orders) {
@@ -2481,10 +2502,11 @@ function fillOrderList(ul, orders) {
     let [label, cls] = WALLET_STATUS[o.status] || [o.status, "off"];
     const held = o.hold && o.status === "awaiting_approval" && Date.parse(o.hold.until) > nowMs();
     if (held) { label = `On hold · ${fmtLeft(Date.parse(o.hold.until) - nowMs())} left`; cls = "wait"; }
+    if (o.kind === "stonfi") { const sf = stonfiStatus(o); if (sf) [label, cls] = sf; }
     right.append(el("span", "ost " + cls, label));
     if (o.status === "awaiting_approval") {
       const ap = apState(o);
-      if (ap === "active") { label = "Approved with 2FA"; cls = "prog"; }
+      if (ap === "active" && o.kind !== "stonfi") { label = "Approved with 2FA"; cls = "prog"; }
       right.querySelector(".ost").className = "ost " + cls; right.querySelector(".ost").textContent = label;
       if (!held) right.append(approveBtn("wallet", o));
       const c = document.createElement("button"); c.type = "button"; c.className = "o-cancel"; c.dataset.wcancel = o.id; c.textContent = "Reject"; right.append(c);
@@ -2505,7 +2527,8 @@ function fillOrderList(ul, orders) {
       else if (q.expectedOut != null) bits.push(`≈ ${btcQty(q.expectedOut)} BTC`);
       if (o.to) bits.push(`to ${shortAddr(o.to)}`);
     }
-    if (o.message && !(sent && o.status === "confirmed") && !(o.kind === "thorchain" && o.status === "confirmed")) bits.push(o.message);
+    if (o.kind === "stonfi") { const sm = stonfiMsg(o); if (sm) bits.push(sm); }
+    else if (o.message && !(sent && o.status === "confirmed") && !(o.kind === "thorchain" && o.status === "confirmed")) bits.push(o.message);
     const meta = el("div", "o-meta", bits.join(" · "));
     if (thorDep) {
       const link = (href, text) => { const a = document.createElement("a"); a.href = href; a.target = "_blank"; a.rel = "noopener"; a.className = "addr-text"; a.textContent = text; return a; };
@@ -2514,6 +2537,8 @@ function fillOrderList(ul, orders) {
       meta.append(document.createTextNode(" · "), link(thorDep.tracker || "https://track.thorchain.org/" + String(thorDep.hash).replace(/^0x/, ""), "THORChain tracker ↗"));
       if (btcOut) meta.append(document.createTextNode(" · "), link(btcOut.explorer || "https://mempool.space/tx/" + btcOut.hash, "BTC tx ↗"));
     }
+    const tonTx = o.kind === "stonfi" ? (o.txs || []).find((t) => t && /^https:\/\/tonviewer\.com\//.test(String(t.url || ""))) : null;
+    if (tonTx) { const a = document.createElement("a"); a.href = tonTx.url; a.target = "_blank"; a.rel = "noopener"; a.className = "addr-text"; a.textContent = "Tonviewer ↗"; meta.append(document.createTextNode(" · "), a); }
     if (sent) {
       const a = document.createElement("a"); a.href = sent.explorer || ((CHAIN_INFO[o.chain] || {}).explorer || "") + sent.hash; a.target = "_blank"; a.rel = "noopener";
       a.className = "addr-text"; a.textContent = `Signature ${shortAddr(sent.hash)} · Solscan ↗`;
@@ -2852,7 +2877,7 @@ async function submitThorBuy() {
 }
 
 /* ------------------------------ Buy $MISSION sheet (STON.fi on TON, pays TON; creates an approval request only) ------------------------------ */
-const mb = { open: false, seq: 0, busy: false, quote: null, timer: 0, opener: null };
+const mb = { open: false, seq: 0, busy: false, quote: null, timer: 0, opener: null, tick: 0, ticks: 0 };
 const MB_KEY_OFF = "The TON key isn't added yet, so $MISSION buys can't be requested. The quote below is live and read-only.";
 function missionBuyRoute() {
   if (!(tonView && tonView.address)) return { ok: false, reason: TON_NO_WALLET };
@@ -2863,8 +2888,16 @@ function openMissionBuy() {
   $("mb-amount").value = ""; $("mb-msg").hidden = true;
   mbRender(); loadWalletOrders().then(renderMissionOrders);
   mb.opener = openSheet("mb", "mb-close");
+  // keep the request list live while the sheet is open: every 6s while a MISSION request is waiting/approved/sending/submitted, every ~30s otherwise
+  clearInterval(mb.tick); mb.ticks = 0;
+  mb.tick = setInterval(() => {
+    if (!mb.open) return;
+    mb.ticks++;
+    const live = (walletOrders || []).some((o) => o.kind === "stonfi" && MB_OPEN_STATES.includes(o.status));
+    if (live || mb.ticks % 5 === 0) loadWalletOrders().then(renderMissionOrders); else renderMissionOrders();
+  }, 6000);
 }
-function closeMissionBuy() { if (!mb.open) return; mb.open = false; mb.seq++; clearTimeout(mb.timer); closeSheet("mb"); if (mb.opener && mb.opener.focus) { try { mb.opener.focus({ preventScroll: true }); } catch { /* gone */ } } }
+function closeMissionBuy() { if (!mb.open) return; mb.open = false; mb.seq++; clearTimeout(mb.timer); clearInterval(mb.tick); closeSheet("mb"); if (mb.opener && mb.opener.focus) { try { mb.opener.focus({ preventScroll: true }); } catch { /* gone */ } } }
 const mbKeyReady = () => !!(tonView && tonView.buyReady);
 function mbCheck() {
   const caps = (walletView || {}).caps || {};
@@ -3591,6 +3624,7 @@ async function loadWalletOrders() {
     }
     renderWalletOrders();
     if (tb.open) renderThorOrders();
+    if (mb.open) renderMissionOrders();
     if (sw.open) renderSwapOrders();
     if (sn.open) renderSendOrders();
     if (tr.open) renderTransferOrders();
@@ -5924,7 +5958,7 @@ async function revokeApproval(venue, id) {
 async function refreshAfterApproval() {
   await loadOrders();
   await loadWalletOrders();
-  renderSwapOrders(); renderSendOrders(); renderThorOrders();
+  renderSwapOrders(); renderSendOrders(); renderThorOrders(); renderMissionOrders();
 }
 function initApprove() {
   $("ap-close").addEventListener("click", closeApprove);
