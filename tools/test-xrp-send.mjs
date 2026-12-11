@@ -113,7 +113,7 @@ function mockNet(st) {
         return R({ account_data: { Account: p.account, Balance: String(a.balance), OwnerCount: a.owner || 0, Sequence: a.seq || 1, Flags: a.flags || 0 }, ledger_index: 1000, validated: true });
       }
       case "server_state": return R({ state: { validated_ledger: { seq: 1000, reserve_base: 1000000, reserve_inc: 200000, base_fee: 10 } } });
-      case "fee": return R({ drops: { open_ledger_fee: String(st.openFee || 10), minimum_fee: "10", base_fee: "10" } });
+      case "fee": return R({ drops: { open_ledger_fee: String(st.openFee || 10), minimum_fee: String(st.minFee || 10), base_fee: "10" } });
       case "submit": st.submits = (st.submits || 0) + 1; return R({ engine_result: st.engine || "tesSUCCESS" });
       case "tx": return st.tx ? R(st.tx) : Response.json({ result: { status: "error", error: "txnNotFound", searched_all: st.searchedAll === true } });
       case "ledger": return R({ ledger_index: st.ledgerNow || 1000 });
@@ -127,6 +127,19 @@ const OTHER = "rLUEXYuLiQptky37CqLcm9USQpPiz5rkpD";   // a valid address that is
 const baseOrder = (o) => ({ id: "wo_test1", side: "send", kind: "send", chain: "xrpl", symbol: "XRP", amountType: "coins", status: "awaiting_approval", createdAt: new Date().toISOString(), txs: [], ...o });
 const netState = (o = {}) => ({ px: 2.0, accounts: { [XRP_HOT_ADDRESS]: { balance: 18000010, owner: 0, seq: 50 }, [XRP_VAULT_ADDRESS]: { balance: 27720995 } }, ...o });
 
+// Open-ledger fee spike (seen live: 10 -> 5020 -> 12641 drops within seconds): plan still OK at a queue-level fee; only a full queue is "too high"
+{
+  const { env } = makeEnv();
+  const v = await x.validateXrpSendOrder(env, { symbol: "XRP", to: XRP_VAULT_ADDRESS, amount: "1" });
+  for (const [openFee, minFee, want] of [[10, 10, "ok12"], [3000, 10, "ok3600"], [5020, 10, "ok12"], [12641, 10, "ok12"], [12641, 9000, "high"]]) {
+    mockNet(netState({ openFee, minFee }));
+    const pr = await x.planXrpSend(env, CFG, { id: "q", ...v.order }, []);
+    const high = pr.problems.some((p) => p.error === "xrp_fee_too_high");
+    if (want === "high") assert.ok(high && !pr.ok, "full queue must be refused " + JSON.stringify(pr.problems));
+    else { assert.ok(pr.ok && !high, `open ${openFee}: ` + JSON.stringify(pr.problems)); assert.equal(String(pr.plan.feeDrops), want.slice(2), `open ${openFee} fee`); }
+  }
+  ok("fee spike: 10/3000/5020/12641-drop open fee all plan OK (12, 3600, 12, 12 drops; queued during spikes); full queue refused");
+}
 // Vault shortcut: no Allow-list entry needed; 1 XRP to the vault plans cleanly
 {
   const { env } = makeEnv(); mockNet(netState());

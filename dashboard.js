@@ -2011,9 +2011,13 @@ function renderWalletBalance(v) {
     const right = document.createElement("span");
     const val = document.createElement("span"); val.textContent = valN != null ? moneySmall(valN) : "—"; // holding value only (qty × price); never the per-coin price
     const rcv = walletReceiveCost(a);   // receive-time cost basis for the network picked above (All networks = the whole coin)
-    const g = rcv.cost != null && rcv.cost > 0 ? formatHoldingGain({ value: valN, costBasis: rcv.cost, qty: qtyN }) : a.native ? { text: " —", cls: "na" } : formatHoldingGain({ value: valN, costBasis: a.costBasis, qty: qtyN });
+    // XRP row: same Hot Wallet + Vault receive-time cost basis as the XRP window's "Your position" (was always a dash before v117)
+    const xrpPos = a.symbol === "XRP" && a.chain === "xrpl" && (walletChain === "all" || walletChain === "xrpl") ? xrpCombinedPositionArgs(a) : null;
+    const g = xrpPos ? (xrpPos.cost > 0 && valN != null ? formatHoldingGain({ value: valN, costBasis: xrpPos.cost, qty: qtyN }) : { text: " —", cls: "na" })
+      : rcv.cost != null && rcv.cost > 0 ? formatHoldingGain({ value: valN, costBasis: rcv.cost, qty: qtyN }) : a.native ? { text: " —", cls: "na" } : formatHoldingGain({ value: valN, costBasis: a.costBasis, qty: qtyN });
     const c2 = document.createElement("small"); c2.className = g.cls; c2.textContent = g.text;
-    if (g.cls === "na" && rcv.why) c2.title = "No cost basis: " + rcv.why;
+    const noWhy = xrpPos ? xrpPos.noCostWhy : rcv.why;
+    if (g.cls === "na" && noWhy) c2.title = "No cost basis: " + noWhy;
     right.append(val, c2);
     li.append(left, right);
     list.appendChild(li);

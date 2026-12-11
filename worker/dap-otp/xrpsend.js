@@ -299,11 +299,19 @@ function reserveOf(state) {
   if (v && v.reserve_base != null && v.reserve_inc != null) return { base: BigInt(v.reserve_base), inc: BigInt(v.reserve_inc), ledger: Number(v.seq) || null, source: "server" };
   return { base: XRP_DEFAULT_RESERVE.base, inc: XRP_DEFAULT_RESERVE.inc, ledger: null, source: "default" };
 }
+// The open-ledger fee spikes to thousands of drops for a few seconds at the end of most ledgers (seen live: 10 -> 5020 -> 12641 drops).
+// Normal: pay a small margin over the open-ledger fee. During a spike, pay just over the queue's minimum fee instead: the ledger queues it
+// (terQUEUED) and applies it in the next ledger or two, well inside LastLedgerSequence; the same blob is re-broadcast until it settles.
+// Only a full queue (minimum fee itself over the cap) counts as "fee too high".
 function feeOf(f) {
   const d = f && f.drops;
-  const open = d ? BigInt(d.open_ledger_fee || d.minimum_fee || d.base_fee || 10) : 10n;
-  let fee = open < 12n ? 12n : open + (open / 5n);                                  // small margin over the open-ledger fee
-  return { fee, open };
+  const big = (x) => { try { return x != null && x !== "" ? BigInt(x) : null; } catch { return null; } };
+  const base = big(d && d.base_fee) || 10n;
+  const open = big(d && d.open_ledger_fee) || big(d && d.minimum_fee) || base;
+  const min = big(d && d.minimum_fee) || base;
+  const pad = (x) => { const v = x + (x / 5n); return v < 12n ? 12n : v; };
+  if (pad(open) <= XRP_MAX_FEE_DROPS) return { fee: pad(open), open, queued: false };
+  return { fee: pad(min), open, queued: true };
 }
 
 // Fresh balances, reserve, fee, price and every money check. Signs nothing, sends nothing. -> {ok, plan, problems}
