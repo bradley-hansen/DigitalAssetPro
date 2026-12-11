@@ -2025,7 +2025,7 @@ export function createWallet({ json, rateLimit }) {
       return xrpRoutes.handle(request, url, env, cors, auth);   // view-only XRP card; no key, no signing; no default account
     }
     if (path === "/wallet/xrp/usdc") return xrpUsdcRoutes.handle(request, url, env, cors, auth);   // USDC (Circle) on the XRP Ledger for the XRP Hot Wallet + XRP Vault: GET only, public addresses, no key
-    if (path === "/wallet/doge" || path === "/wallet/doge/") {
+    if (path === "/wallet/doge" || path === "/wallet/doge/" || path === "/bot/wallet/doge") {
       return dogeRoutes.handle(request, url, env, cors, auth);   // view-only Dogecoin card (public address, GET only); no key, no signing, sends disabled
     }
     if (path === "/wallet/ton" || path === "/wallet/ton/") {

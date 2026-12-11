@@ -14,7 +14,7 @@ import { computeCostBasis, loadPriceStore, savePriceStore } from "./costbasis.js
 import { applyRequests, readRequestSenders, setChoice } from "./requests.js";
 import { fetchBinplorerBsc, fetchBitcoinRows, advanceScan, fetchNodeRealRows } from "./chainhist.js";
 import { btcSelfAddresses } from "./btc.js";
-import { DOGE_ADDRESS, fetchDogeRows, fetchDogePrice } from "./doge.js";
+import { DOGE_ADDRESS, DOGE_VIEW_KEY, dogeRowsNet, fetchDogeRows, fetchDogePrice } from "./doge.js";
 import { TON_ADDRESS, fetchTonRows, fetchTonPrice } from "./ton.js";
 import { XRP_HOT_ADDRESS, fetchXrpHotRows } from "./xrp.js";
 import { TOKENS, CHAINS, loadConfig, keyAddress, solRpc, normalizeSolAddress, associatedTokenAddress, SPL_TOKEN, SPL_TOKEN_2022, solTokenUsd } from "./wallet.js";
@@ -399,7 +399,8 @@ export async function loadChainActivity(env, chain, address, prices, fetcher, op
   let cached = null;
   try { cached = JSON.parse((await env.OTP_KV.get(key)) || "null"); } catch { cached = null; }
   const syncOf = (c, extra) => ({ at: c && c.at || null, source: c && c.src || null, trail: c && c.trail || null, ms: c && c.ms != null ? c.ms : null, failAt: c && c.failAt || null, lastError: c && c.lastError || null, ...extra });
-  const fresh = cached && Date.now() - Date.parse(cached.at || 0) < CACHE_TTL_MS && Array.isArray(cached.rows);
+  // opts.explains(rows): false when the cached history can't explain the balance the card already shows (a new receive/send the cache is missing): refresh now.
+  const fresh = cached && Date.now() - Date.parse(cached.at || 0) < CACHE_TTL_MS && Array.isArray(cached.rows) && !(opts.explains && Date.now() - Date.parse(cached.at || 0) > 20000 && !opts.explains(cached.rows));   // at most one re-read per 20s
   if (fresh) return { rows: cached.rows, stale: false, error: null, sync: syncOf(cached, { served: "cache" }) };
   const cooling = opts.failCooldownMs && cached && cached.failAt && Date.now() - Date.parse(cached.failAt) < opts.failCooldownMs && Array.isArray(cached.rows);
   if (cooling) return { rows: cached.rows.map((r) => ({ ...r, stale: true })), stale: true, error: String(cached.lastError || "refresh_failed").slice(0, 80), sync: syncOf(cached, { served: "stale_cooldown" }) };
@@ -714,7 +715,11 @@ export async function buildActivity(env, symbol) {
   }
   if (sym === "DOGE") {   // view-only Dogecoin address: Blockcypher, Blockchair as the fallback (see doge.js); last-good rows kept in KV
     const px = prices.DOGE != null ? prices.DOGE : (await fetchDogePrice()).price;
-    const p = await loadChainActivity(env, "doge", DOGE_ADDRESS, { DOGE: px }, (c, a, pr) => fetchDogeRows(a, pr.DOGE));
+    // The DOGE card's balance (KV, refreshed every 45s) moves first; a 5-minute history cache made without the newest receive left the Holdings gain/loss a dash.
+    let bal = null;
+    try { const v = JSON.parse((await env.OTP_KV.get(DOGE_VIEW_KEY)) || "null"); if (v && v.address === DOGE_ADDRESS && Number.isFinite(Number(v.qty))) bal = Number(v.qty); } catch { /* none */ }
+    const explains = bal == null ? null : (rows) => Math.abs(dogeRowsNet(rows) - bal) < 1e-6;
+    const p = await loadChainActivity(env, "doge", DOGE_ADDRESS, { DOGE: px }, (c, a, pr) => fetchDogeRows(a, pr.DOGE), explains ? { explains } : {});
     if (p.error) errors.push(p.error);
     if (p.stale) chainStale = true;
     for (const row of p.rows) if (row.symbol === "DOGE") chainRows.push(row);

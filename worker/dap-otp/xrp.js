@@ -706,7 +706,7 @@ export async function xrpReceiveCostBasis(rows, env) {
   let store = xrpPriceStore;
   if (env && env.OTP_KV) { const kv = await loadPriceStore(env, "XRP"); store = { prices: { ...xrpPriceStore.prices, ...kv.prices }, dirty: Object.keys(xrpPriceStore.prices).some((k) => !kv.prices[k]) }; }
   const res = await computeCostBasis(list, { store });
-  if (env && env.OTP_KV) { Object.assign(xrpPriceStore.prices, store.prices); await savePriceStore(env, "XRP", store); }
+  if (env && env.OTP_KV) { for (const [k, v] of Object.entries(store.prices)) if (v && !v.provisional) xrpPriceStore.prices[k] = v; await savePriceStore(env, "XRP", store); }
   const e = res.keys["XRP@xrpl"] || { remainingQty: 0, remainingCostUsd: 0, avgCost: null, usd: null, receipts: [], sends: [], unpriced: 0 };
   if (!e.receipts.length) e.usd = null;
   return { ...e, source: "Coinbase Exchange XRP-USD 1-minute candles (close of the candle containing the receive time)", method: res.method, excludesRequests: true };

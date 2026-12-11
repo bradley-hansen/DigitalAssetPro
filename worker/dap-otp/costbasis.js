@@ -48,7 +48,7 @@ async function coinbasePrice(prod, t) {
   if (hit) return { price: Number(hit[4]), candleStart: iso(S), exact: true, source: `Coinbase Exchange ${prod} 1-minute candle close` };
   const back = await getJson(`${CB}${prod}/candles?granularity=60&start=${iso(S - 7200)}&end=${iso(S + 60)}`);
   const prev = Array.isArray(back) ? back.filter((c) => Number(c[0]) <= S && Number(c[4]) > 0).sort((a, b) => b[0] - a[0])[0] : null;
-  if (prev) return { price: Number(prev[4]), candleStart: iso(Number(prev[0])), exact: false, source: `Coinbase Exchange ${prod} 1-minute candle close (last trade before the receive)` };
+  if (prev) return { price: Number(prev[4]), candleStart: iso(Number(prev[0])), exact: Number(prev[0]) === S, source: `Coinbase Exchange ${prod} 1-minute candle close (last trade before the receive)` };
   return null;
 }
 /** GeckoTerminal pool: the 1-minute candle containing t, or the pool's last trade before it (the price in force at that moment). */
@@ -88,7 +88,11 @@ export async function loadPriceStore(env, sym) {
 }
 export async function savePriceStore(env, sym, store) {
   if (!store.dirty) return;
-  try { await env.OTP_KV.put(COST_KEY(sym), JSON.stringify({ prices: store.prices, at: new Date().toISOString() }), { expirationTtl: 400 * 86400 }); } catch { /* best effort */ }
+  // A price read while the receive's minute was still trading (candle not closed yet) is used for this answer but not kept, so the stored price is the final close.
+  const keep = {}; let n = 0;
+  for (const [k, v] of Object.entries(store.prices)) if (v && !v.provisional) { keep[k] = v; n++; }
+  if (!n) return;
+  try { await env.OTP_KV.put(COST_KEY(sym), JSON.stringify({ prices: keep, at: new Date().toISOString() }), { expirationTtl: 400 * 86400 }); } catch { /* best effort */ }
 }
 const isCounted = (r) => r && r.source === "onchain" && r.txHash && r.symbol && r.chain && num(r.qty) > 0 && !r.unknownToken;
 /**
@@ -111,14 +115,18 @@ export async function computeCostBasis(rows, { recorded = {}, store = { prices: 
   for (let i = 0; i < todo.length; i += 8) {
     await Promise.all(todo.slice(i, i + 8).map(async ([k, r]) => {
       const p = await priceAtReceive(r.symbol, r.at, r.chain);
-      if (p) { store.prices[k] = p; store.dirty = true; }
+      if (p) {
+        const S = Number(k.split("|")[1]);
+        store.prices[k] = Date.now() / 1000 < S + 90 ? { ...p, provisional: true } : p;   // candle not closed yet: re-read next time
+        store.dirty = true;
+      }
     }));
   }
   const groups = new Map();
   for (const r of list) {
     if (r.dir === "in" && r.bucket === "requests") continue;
     if (r.dir !== "in" && r.dir !== "out") continue;
-    if (r.dir === "out" && !r.counterparty) continue;   // a fee-only or self entry is not a send to another address
+    if (r.dir === "out" && !r.counterparty && !r.sendOut) continue;   // a fee-only or self entry is not a send to another address (sendOut: a source that gives no recipient)
     const k = `${String(r.symbol).toUpperCase()}@${r.chain}`;
     (groups.get(k) || groups.set(k, []).get(k)).push(r);
   }

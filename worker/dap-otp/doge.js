@@ -167,9 +167,16 @@ export function rowsFromDogechain({ address = DOGE_ADDRESS, d, price = null }) {
     out.push({
       id: `onchain:doge:${t.hash}:${dir}:DOGE:`, symbol: "DOGE", type: dir === "in" ? "deposit" : "withdraw", dir, at: new Date(Number(t.time) * 1000).toISOString(),
       qty, price, value, status: "confirmed", venue: "hot_wallet", source: "onchain", chain: "doge", txHash: t.hash, explorerUrl: DOGE_TX_URL + t.hash, counterparty: null,
+      ...(dir === "out" ? { sendOut: true } : {}),   // dogechain.info gives no recipient; it is still a send out of the wallet (removes its share of the cost basis)
     });
   }
   return out;
+}
+/** Net DOGE of on-chain rows (receives minus sends, fees included in sends). */
+export function dogeRowsNet(rows) {
+  let n = 0;
+  for (const r of rows || []) if (r && r.symbol === "DOGE" && r.source === "onchain") n += (r.dir === "in" ? 1 : r.dir === "out" ? -1 : 0) * Number(r.qty || 0);
+  return Math.round(n * SATS) / SATS;
 }
 export async function fetchDogeRows(address = DOGE_ADDRESS, price = null, fetchImpl = fetch) {
   let lastErr;
@@ -181,7 +188,8 @@ export async function fetchDogeRows(address = DOGE_ADDRESS, price = null, fetchI
 }
 
 /* ------------------------------ card view for the dashboard ------------------------------ */
-const CACHE_KEY = "wallet:doge-last";
+export const DOGE_VIEW_KEY = "wallet:doge-last";
+const CACHE_KEY = DOGE_VIEW_KEY;
 const CACHE_TTL_MS = 45 * 1000;
 export async function readDogeView(env, fetchImpl = fetch) {
   let cached = null;
@@ -208,8 +216,12 @@ export async function readDogeView(env, fetchImpl = fetch) {
 
 export function createDogeRoutes({ json }) {
   async function handle(request, url, env, cors, auth) {
-    const a = await auth.user(request);
-    if (a.response) return a.response;
+    if (url.pathname.startsWith("/bot/")) {   // read-only copy of the same public view for the owner's bot (sync token)
+      if (request.method !== "GET" || !(await auth.bot(request))) return json({ error: "unauthorized" }, 401, cors);
+    } else {
+      const a = await auth.user(request);
+      if (a.response) return a.response;
+    }
     const corsNs = { ...cors, "Cache-Control": "private, no-store, no-cache" };
     if (request.method !== "GET") return json({ error: "not_found" }, 404, cors);   // read-only: no POST of any kind
     return json(await readDogeView(env), 200, corsNs);

@@ -1303,7 +1303,7 @@ async function loadWallet() {
     if (walletView) {
       for (const a of walletAssets(walletView)) {
         if (prevQty[a.symbol] === a.qty) continue;
-        txCache.delete(a.symbol); costPayloads.delete(a.btcMerge ? "BTC" : a.symbol);
+        txCache.delete(a.symbol); costPayloads.delete(a.btcMerge ? "BTC" : a.symbol); costRetry.delete(a.btcMerge ? "BTC" : a.symbol);
         if (wd.open && wd.sym === a.symbol) loadTxHistory("wd", a.symbol);
         if (cm.open && cm.wallet && cm.sym === a.symbol) loadTxHistory("cm", a.symbol);
       }
@@ -4541,6 +4541,7 @@ async function loadBtc() {
     if (seq !== btcSeq) return;
     if (!r.ok) throw new Error(d.error || String(r.status));
     btcView = d; btcLoaded = true;
+    { const b = selfCustodyBtcAsset(); if (b) noteSelfCustodyQty("BTC", b.qty); }
   } catch {
     if (seq !== btcSeq) return;
     if (!btcView) { btcLoaded = true; btcView = { configured: false }; const e = $("btc-empty"); if (e) e.querySelector("p").textContent = "Couldn't load the Bitcoin card. Tap Refresh to try again."; }
@@ -4560,6 +4561,7 @@ async function loadDoge() {
     if (seq !== dogeSeq) return;
     if (!r.ok) throw new Error(d.error || String(r.status));
     dogeView = d;
+    noteSelfCustodyQty("DOGE", d.qty);   // a new receive/send moved the balance: re-read DOGE history + cost basis now (it showed a dash until a manual refresh)
   } catch {
     if (seq !== dogeSeq) return;
     if (dogeView) dogeView = { ...dogeView, errors: ["balance"], stale: true };   // keep the last good balance, flagged
@@ -4578,6 +4580,7 @@ async function loadTon() {
     if (seq !== tonSeq) return;
     if (!r.ok) throw new Error(d.error || String(r.status));
     tonView = d;
+    if (d && d.address) { noteSelfCustodyQty("TON", d.ton && d.ton.qty); noteSelfCustodyQty("MISSION", d.mission && d.mission.qty); noteSelfCustodyQty("BABYDOGE@ton", d.babydoge && d.babydoge.qty); }
   } catch {
     if (seq !== tonSeq) return;
     if (tonView) tonView = { ...tonView, errors: ["balance"], stale: true };
@@ -6999,6 +7002,36 @@ function walletReceiveCost(a) {
   if (why) return { cost: null, why: a.symbol === "MISSION" && /price at the receive time/.test(why) ? "the MISSION pool price at the receive time didn't load" : a.symbol === "BABYDOGE" && walletChain === "ton" && /price at the receive time/.test(why) ? "the BabyDoge/TON pool price at the receive time didn't load" : why };
   return any ? { cost: total } : { cost: null, why: "no receive on record" };
 }
+// Self-custody cards (DOGE, BTC, TON, $MISSION, BabyDoge on TON) load their balance on their own: when it moves, the coin's history and cost basis are re-read
+// at once (before v121 a receive that landed after the history was read kept the Holdings row at a dash until a manual refresh).
+const scLastQty = new Map();
+function noteSelfCustodyQty(key, qty) {
+  if (qty == null || !Number.isFinite(Number(qty))) return;
+  const prev = scLastQty.get(key); scLastQty.set(key, Number(qty));
+  if (prev == null || prev === Number(qty)) return;
+  const sym = key.split("@")[0];
+  txCache.delete(sym); costRetry.delete(sym); costForce.add(sym);
+  if (wd.open && wd.sym === sym) loadTxHistory("wd", sym);
+  if (cm.open && cm.wallet && cm.sym === sym) loadTxHistory("cm", sym);
+  setTimeout(() => prefetchWalletCost(), 0);
+}
+// A held coin whose cost came back as a dash (history not caught up with the balance yet, a receive price that didn't load, a throttled source):
+// read it again 5s / 10s / 15s later, at most 3 times per page load (reset when the balance moves), so the gain/loss fills in by itself.
+const costRetry = new Map(), costForce = new Set();
+function scheduleCostRetries() {
+  if (acctMode !== "wallet" || !walletView) return;
+  for (const a of walletAssets(walletView)) {
+    if (a.symbol === "XRP" || a.noWallet || !(Number(a.qty) > 0)) continue;   // XRP: loadXrpHot has its own retry
+    const sym = a.btcMerge ? "BTC" : a.symbol;
+    if (!costPayloads.get(sym) || costForce.has(sym)) continue;
+    const r = walletReceiveCost(a);
+    if (r.cost != null || r.pending) continue;
+    const n = (costRetry.get(sym) || 0) + 1;
+    if (n > 3) continue;
+    costRetry.set(sym, n);
+    setTimeout(() => { costForce.add(sym); prefetchWalletCost(); }, 5000 * n);
+  }
+}
 let costPrefetchBusy = false, costPrefetchAgain = false;
 async function prefetchWalletCost(force) {
   if (!walletView || !walletView.address || acctMode !== "wallet") return;
@@ -7006,11 +7039,12 @@ async function prefetchWalletCost(force) {
   costPrefetchBusy = true; costPrefetchAgain = false;
   try {
     const syms = [...new Set(walletAssets(walletView).filter((a) => a.symbol !== "XRP" && !a.noWallet && Number(a.qty) > 0).map((a) => (a.btcMerge ? "BTC" : a.symbol)))];
-    const todo = syms.filter((x) => { const p = costPayloads.get(x); return force || !p || Date.now() - p.at > 180000 || (p.syncing && p.n < 8 && Date.now() - p.at > 4000); });
+    const todo = syms.filter((x) => { const p = costPayloads.get(x); return force || costForce.has(x) || !p || Date.now() - p.at > 180000 || (p.syncing && p.n < 8 && Date.now() - p.at > 4000); });
     let i = 0;
     const worker = async () => {
       while (i < todo.length) {
         const sym = todo[i++];
+        costForce.delete(sym);
         try {
           const r = await fetch(API + "/activity?symbol=" + encodeURIComponent(sym) + "&t=" + Date.now(), { headers: await authHeaders(), cache: "no-store" });
           const d = await r.json().catch(() => ({}));
@@ -7020,7 +7054,11 @@ async function prefetchWalletCost(force) {
       }
     };
     await Promise.all([worker(), worker()]);
-  } finally { costPrefetchBusy = false; if (costPrefetchAgain) setTimeout(() => prefetchWalletCost(), 0); }
+  } finally {
+    costPrefetchBusy = false;
+    if (costPrefetchAgain) setTimeout(() => prefetchWalletCost(), 0);
+    else { try { scheduleCostRetries(); } catch { /* keep the dash and its reason */ } }
+  }
 }
 function refreshWalletCostViews() {
   if (acctMode !== "wallet" || !walletView) return;
