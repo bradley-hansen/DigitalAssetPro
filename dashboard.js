@@ -6131,7 +6131,15 @@ const AP_ERR = {
   exceeds_trade_cap: "It's over your per-trade limit.", exceeds_daily_cap: "It would go over your daily limit.", quote_unavailable: "Couldn't get a live quote just now. Try again.",
   recipient_not_allowed: "That recipient isn't on your Allow list.", recipient_pending: "That recipient is still in its 48-hour wait.", insufficient_gas: "Not enough gas reserve.", network: "Network error. Try again.",
 };
-const apMsg = (e) => AP_ERR[e] || "Couldn't approve (" + e + ").";
+// Never show a raw code on screen: known approve codes, then the XRP send wording (fee, reserve, tag...), then wallet wording, then plain words.
+const apMsg = (e, f) => {
+  if (AP_ERR[e]) return AP_ERR[e];
+  const x = typeof xrpProblemText === "function" ? xrpProblemText({ ...(f || {}), ...((f && f.problems && f.problems[0]) || {}), error: e }) : "";
+  if (x && !/\(([a-z0-9]+_)+[a-z0-9]+\)/.test(x) && !/^Can't send \(/.test(x)) return "Not approved, nothing was sent: " + x;
+  if (f && f.message && !/^[a-z0-9_]+$/.test(f.message)) return "Not approved, nothing was sent: " + f.message;
+  if (typeof WALLET_ERR !== "undefined" && WALLET_ERR[e]) return "Not approved, nothing was sent: " + WALLET_ERR[e];
+  return "Couldn't approve it just now, nothing was sent. Try again in a minute.";
+};
 async function openApprove(venue, o) {
   ap.venue = venue; ap.order = o; ap.opener = document.activeElement; ap.busy = false;
   const dl = $("ap-details"); dl.replaceChildren();
@@ -6164,10 +6172,10 @@ async function submitApprove() {
   ap.busy = false; $("ap-ok").disabled = false; $("ap-ok").textContent = okLabel; apInfo("");
   if (!r.ok) {
     const f = r.data && r.data.failed && r.data.failed[0];
-    return apErr(apMsg(f ? f.error : r.data && r.data.error || "network"));
+    return apErr(apMsg(f ? f.error : r.data && r.data.error || "network", f || r.data));
   }
   const f = r.data.failed && r.data.failed[0];
-  if (f || !(r.data.approved || []).length) return apErr(apMsg(f ? f.error : "not_pending"));
+  if (f || !(r.data.approved || []).length) return apErr(apMsg(f ? f.error : "not_pending", f));
   const ex = (r.data.executed || []).find((x) => x.id === order.id);
   closeApprove();
   if (xrpSend) {
