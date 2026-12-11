@@ -359,4 +359,34 @@ ok("single claim per order");
 }
 ok("full path (mock ed25519 AND secp256k1 seeds): approve -> sign -> submit s1 -> confirmed with TXID, approval used once, rerun idempotent, \$50/day refused");
 
+// Outgoing Hot Wallet send shows in history right after the send: cache bust + out row + cost basis of a Hot -> Vault self-transfer
+{
+  const { bustXrpCaches, XRP_ACTIVITY_CACHE_KEY, rowsFromXrpTxs } = await import("../worker/dap-otp/xrp.js");
+  const { loadChainActivity } = await import("../worker/dap-otp/activity.js");
+  const { computeCostBasis } = await import("../worker/dap-otp/costbasis.js");
+  const { env } = makeEnv();
+  let fetches = 0;
+  const fetcher = async () => { fetches++; return fetches === 1 ? [{ id: "a" }] : [{ id: "a" }, { id: "b" }]; };
+  await loadChainActivity(env, "xrpl", XRP_HOT_ADDRESS, {}, fetcher);
+  assert.equal((await loadChainActivity(env, "xrpl", XRP_HOT_ADDRESS, {}, fetcher)).rows.length, 1, "served from the 5-minute cache");
+  await env.OTP_KV.put("wallet:xrp-hot-last", "{}"); await env.OTP_KV.put("wallet:xrp-vault-last", "{}");
+  await bustXrpCaches(env);
+  assert.ok(await env.OTP_KV.get(XRP_ACTIVITY_CACHE_KEY), "activity cache key matches loadChainActivity's key and the rows are kept");
+  assert.equal(await env.OTP_KV.get("wallet:xrp-hot-last"), null); assert.equal(await env.OTP_KV.get("wallet:xrp-vault-last"), null);
+  assert.equal((await loadChainActivity(env, "xrpl", XRP_HOT_ADDRESS, {}, fetcher)).rows.length, 2, "after the bust the new row appears at once");
+  // out row from a real-shaped account_tx entry (Hot -> Vault, 1 XRP + 12 drops fee)
+  const entry = (hash, date, Account, Destination, delta, addr) => ({ validated: true, tx: { hash, date, Account, Destination, TransactionType: "Payment" },
+    meta: { TransactionResult: "tesSUCCESS", AffectedNodes: [{ ModifiedNode: { LedgerEntryType: "AccountRoot", FinalFields: { Account: addr, Balance: String(18000010 + delta) }, PreviousFields: { Balance: "18000010" } } }] } });
+  const rows = rowsFromXrpTxs({ address: XRP_HOT_ADDRESS, price: 0.7676, hist: [], transactions: [
+    entry("IN1", 818000000, "rUrYCcn3UkgC2ZXDWDvWT1D8VmM2X5Yiws", XRP_HOT_ADDRESS, 0, XRP_HOT_ADDRESS),
+    entry("OUT1", 850000000, XRP_HOT_ADDRESS, XRP_VAULT_ADDRESS, -1000012, XRP_HOT_ADDRESS)] });
+  const out = rows.find((r) => r.txHash === "OUT1");
+  assert.ok(out && out.dir === "out" && out.type === "withdraw" && out.counterparty === XRP_VAULT_ADDRESS && out.status === "confirmed" && /xrpscan/.test(out.explorerUrl) && out.value === 0.77, JSON.stringify(out));
+  // cost basis: 18 XRP received at $0.8152, 1.000012 sent to the Vault -> Hot keeps its average cost for the rest (same method as every other coin); no error, nothing unpriced
+  const base = [{ id: "i", symbol: "XRP", chain: "xrpl", dir: "in", qty: 18, at: "2026-12-09T15:53:30.000Z", txHash: "IN1", status: "confirmed" }, { ...out }];
+  const store = { prices: { "XRP|2026-12-09T15:53|xrpl": { price: 0.8152, source: "t", exact: true } }, dirty: false };
+  const cb = await computeCostBasis(base, { store, maxFetch: 0 }).catch((e) => ({ err: String(e) }));
+  assert.ok(!cb.err, String(cb.err));
+  ok("send shows at once: cache bust keeps rows + refetches, Hot out row (To Vault, Confirmed, XRPScan, $0.77), cost basis call works with the self-transfer");
+}
 console.log("all", n, "XRP send checks passed");

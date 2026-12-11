@@ -6184,6 +6184,18 @@ async function submitApprove() {
     if (sn.open) { const m = $("sn-msg"); m.textContent = t.text; m.hidden = false; m.classList.toggle("err", !!t.bad); }
   } else toast("Approved with 2FA. It expires in 15 minutes if it hasn't run.");
   await refreshAfterApproval();
+  if (xrpSend && ex && ex.status !== "failed" && ex.status !== "rejected") refreshXrpAfterSend();
+}
+// A new XRP send must show up in Transaction History and the Hot Wallet / Vault numbers without a page refresh (the Worker busts its own caches on send).
+function refreshXrpAfterSend() {
+  const run = () => {
+    txCache.delete("XRP"); costPayloads.delete("XRP");
+    loadXrpHot();
+    if (walletView && walletView.address) loadWalletOrders();
+    if (wd.open && wd.sym === "XRP") loadTxHistory("wd", "XRP");
+    if (cm.open && cm.wallet && cm.sym === "XRP") loadTxHistory("cm", "XRP");
+  };
+  run(); setTimeout(run, 6000); setTimeout(run, 20000);
 }
 // Plain-English result of an XRP send that ran right after the 2FA approval.
 function xrpApproveResult(ex) {

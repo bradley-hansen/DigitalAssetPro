@@ -755,6 +755,18 @@ export async function fetchXrpHotRows(address = XRP_HOT_ADDRESS, price = null) {
   return rowsFromXrpTxs({ address, transactions: all, hist, price: price != null ? price : await xrpPrice().catch(() => null) });
 }
 
+// After an XRP send: make the next read refetch (the 5-minute activity cache and the 20-second Hot/Vault view caches would hide the new transaction).
+// Keeps every cached row (activity rows are only marked old, never deleted).
+export const XRP_ACTIVITY_CACHE_KEY = "activity:chain:v3:xrpl:" + XRP_HOT_ADDRESS.toLowerCase();
+export async function bustXrpCaches(env) {
+  try {
+    const raw = await env.OTP_KV.get(XRP_ACTIVITY_CACHE_KEY);
+    if (raw) { const c = JSON.parse(raw); c.at = "1970-01-01T00:00:00.000Z"; await env.OTP_KV.put(XRP_ACTIVITY_CACHE_KEY, JSON.stringify(c), { expirationTtl: 30 * 86400 }); }
+  } catch { /* best effort */ }
+  for (const k of [HOT_LAST_KEY, VAULT_LAST_KEY]) { try { await env.OTP_KV.delete(k); } catch { /* best effort */ } }
+  memo.clear();
+}
+
 export function resetXrpMemo() { memo.clear(); priceMemo = { at: 0, v: null }; histMemo = { at: 0, rows: null }; }
 
 // Requests folder: dust / look-alike senders are tagged so the card files them under Requests (see requests.js).

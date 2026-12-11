@@ -19,7 +19,7 @@
 // A signed Payment carries LastLedgerSequence, so every order ends: confirmed (with TXID), failed on the ledger (fee only),
 // or "didn't go through" once the ledger passed LastLedgerSequence without it (nothing sent).
 import { secp256k1 } from "./ethers-lite.js";
-import { XRP_HOT_ADDRESS, XRP_VAULT_ADDRESS, XRP_LABELS, xrpSendGuard, xrpPrice } from "./xrp.js";
+import { XRP_HOT_ADDRESS, XRP_VAULT_ADDRESS, XRP_LABELS, xrpSendGuard, xrpPrice, bustXrpCaches } from "./xrp.js";
 import {
   loadProtect, rollingSendUsd, holdActive, spentToday, setStatus, saveOrder, loadAllow, etDate, entryUsableMs, isInstantEntry,
 } from "./wallet.js";
@@ -579,13 +579,16 @@ export async function executeXrpSend(env, cfg, o, list, viaWeb) {
     }
   } catch (e) { rec.broadcastError = String((e && e.message) || e).slice(0, 120); }
   const r = await advanceXrpSend(env, o, Number(env.XRP_CONFIRM_WAIT_MS) || 15000);
+  await bustXrpCaches(env);   // the new send shows in Transaction History right away
   return [{ ok: r.status !== "failed", order: r, txid: signed.hash, explorer: XRP_TX_URL + signed.hash }, 200];
 }
 
 // For /wallet/orders/:id/check on an XRP send (never signs; re-broadcasts the same blob at most).
 export async function checkXrpSend(env, o) {
   if (!["executing", "submitted"].includes(o.status)) return o;
-  return advanceXrpSend(env, o, 1);
+  const r = await advanceXrpSend(env, o, 1);
+  if (r.status !== o.status || r.status === "confirmed") await bustXrpCaches(env);
+  return r;
 }
 
 // Review numbers for the dashboard Send sheet (no order is created, nothing is signed).
