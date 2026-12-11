@@ -6,6 +6,7 @@
 
 import { applyRequests } from "./requests.js";
 import { computeCostBasis } from "./costbasis.js";
+// xrpsend.js imports from this file, so it is loaded lazily below (a static import here made a cycle that broke loading xrp.js first).
 import { readBtcXrpBalances, normalizeManualAmount, isCoinbaseHeld, usesLedgerBalance, MAX_WALLET_ADDRS, publicCoinbaseView } from "./coinbase.js";
 
 const CFG_KEY = "wallet:xrp-config";
@@ -191,7 +192,7 @@ export function summarizeXrpTx(entry, address) {
 }
 
 let priceMemo = { at: 0, v: null };
-async function xrpPrice() {
+export async function xrpPrice() {
   if (priceMemo.v && Date.now() - priceMemo.at < 30000) return priceMemo.v;
   let p = null;
   try {
@@ -538,14 +539,14 @@ async function readActivity(env, cfg) {
 
 /* ------------------------------ XRP Hot Wallet (self custody, view-only) ------------------------------ */
 // Bradley's own XRP Hot Wallet (key made offline on his PC with tools/new-xrp-wallet.js; the seed never leaves it).
-// Public address only. NO key, NO Cloudflare secret, NO signing, NO send path. Balance + reserve come from public XRPL servers.
+// Public address here. Sends are signed in xrpsend.js with the Cloudflare secret XRP_WALLET_SEED (Bradley adds it himself). Balance + reserve come from public XRPL servers.
 export const XRP_HOT_ADDRESS = "rhaehY8C4hGXBHyhF2fSYBD35ktB8o5T44";
 // The three XRP versions. Use these labels exactly, everywhere (Bradley, 2026-12-09).
 export const XRP_LABELS = { hot: "XRP Hot Wallet", vault: "XRP Vault", coinbase: "XRP on Coinbase (view-only)" };
 // XRP Vault: Bradley's second self-custody XRP account, made offline on his PC (tools/new-xrp-wallet.js --vault). Public address only; no key, no seed, sends off.
 export const XRP_VAULT_ADDRESS = "rwFVD477o9imXNCUyZ6dv1mtHNDKbKddPk";
 const VAULT_LAST_KEY = "wallet:xrp-vault-last";
-export const XRP_SEND_ENABLED = false;
+export const XRP_SEND_ENABLED = true;   // XRP Hot Wallet sends (xrpsend.js). The XRP Vault and XRP on Coinbase stay receive-only.
 export const XRP_SEND_OFF = "XRP sends aren't turned on yet";
 export const XRP_RECV_NOTE = "Only send XRP on the XRP Ledger. No memo or destination tag is needed.";
 // Unrequested tiny incoming payments (spam "dust") go to the Requests folder in History. 1,000 drops = 0.001 XRP.
@@ -554,7 +555,7 @@ const HOT_LAST_KEY = "wallet:xrp-hot-last";
 const HOT_TTL_MS = 20 * 1000;
 
 /**
- * SEND HOOK (sends are OFF). When XRP sends are turned on, every send must pass this first.
+ * SEND HOOK: every XRP Hot Wallet send passes this first (xrpsend.js, at request time and again at execution).
  * A destination that is one of the owner's saved Coinbase XRP deposit addresses needs his Coinbase memo
  * (destination tag); without it, Coinbase can't credit the deposit. Returns { ok } or { ok:false, error, memo? }.
  */
@@ -620,7 +621,7 @@ export async function readXrpHotView(env) {
     ...n, reserveBase: reserve ? reserve.base : null, reserveInc: reserve ? reserve.inc : null,
     priceUsd: px, valueUsd: n.qty != null && px ? usdOf(n.qty, px) : (n.qty === 0 ? 0 : null),
     spendableUsd: n.spendableXrp != null && px ? usdOf(n.spendableXrp, px) : null,
-    sendEnabled: XRP_SEND_ENABLED, sendNote: XRP_SEND_OFF, receiveNote: XRP_RECV_NOTE, destinationTagNeeded: false,
+    sendEnabled: false, sendNote: XRP_SEND_OFF, receiveNote: XRP_RECV_NOTE, destinationTagNeeded: false,
     vault: await readXrpVaultPart(env, { reserve, price }),
     txs: await hotRowsTagged(env),
     labels: XRP_LABELS,
@@ -672,7 +673,7 @@ export async function readXrpVaultPart(env, shared = {}) {
     address: XRP_VAULT_ADDRESS, addressUrl: ADDR_URL + XRP_VAULT_ADDRESS,
     ...n, reserveBase: reserve ? reserve.base : null, reserveInc: reserve ? reserve.inc : null,
     priceUsd: px, valueUsd: n.qty != null && px ? usdOf(n.qty, px) : (n.qty === 0 && n.activated === false ? 0 : null),
-    sendEnabled: XRP_SEND_ENABLED, sendNote: XRP_SEND_OFF, receiveNote: XRP_RECV_NOTE, destinationTagNeeded: false,
+    sendEnabled: false, sendNote: "Sending from the XRP Vault isn't turned on (its key stays offline)", receiveNote: XRP_RECV_NOTE, destinationTagNeeded: false,
     balanceFailed: !okBal, stale: !okBal && !!prevOk, errors: [...new Set(errors)], asOf: new Date().toISOString(),
   };
   // Vault history: its own account_tx rows, tagged for the Requests folder (dust) exactly like the Hot Wallet. Never merged into the Hot Wallet history.
@@ -778,9 +779,11 @@ export function createXrpRoutes({ json, rateLimit }) {
       return json(await withRequests(env, cfg, await readView(env, cfg)), 200, corsNs);
     }
 
-    if (path === "/wallet/xrp/hot") {   // XRP Hot Wallet: GET only, public address, no key, sends off
+    if (path === "/wallet/xrp/hot") {   // XRP Hot Wallet: GET only, public address; send readiness = XRP_WALLET_SEED present + matches (never the seed)
       if (request.method !== "GET") return json({ error: "not_found" }, 404, cors);
-      return json(await readXrpHotView(env), 200, corsNs);
+      const v = await readXrpHotView(env);
+      const send = await (await import("./xrpsend.js")).xrpSendSetup(env);
+      return json({ ...v, sendEnabled: XRP_SEND_ENABLED && send.ready, sendNote: send.ready ? "" : (send.message || XRP_SEND_OFF), send, vaultShortcut: { address: XRP_VAULT_ADDRESS, label: XRP_LABELS.vault } }, 200, corsNs);
     }
 
     if (path === "/wallet/xrp/activity" && request.method === "GET") {

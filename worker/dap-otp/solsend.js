@@ -529,7 +529,7 @@ export async function executeSolSend(env, cfg, o, list, viaWeb) {
   }
   // Atomic per-order claim + daily cap in the Durable Object (KV alone is eventually consistent).
   const day = etDate();
-  const otherSpent = spentToday(list.filter((x) => x.id !== o.id && !isSolSend(x)));
+  const otherSpent = spentToday(list.filter((x) => x.id !== o.id && !isSolSend(x) && !(x && x.side === "send" && x.chain === "xrpl")));   // XRP sends are counted by the same Durable Object claim
   const claim = await guardOp(env, { op: "sendClaim", key: o.id, day, usd: pr.plan.usdEstimate, perSendCap: cfg.maxTradeUsd, dailyCap: cfg.maxDailyUsd, otherSpent });
   if (!claim.ok) {
     if (claim.error === "already_claimed") return [{ error: "in_progress", reason: "already_claimed", order: o }, 409];

@@ -507,6 +507,7 @@ $("device-forget-all").addEventListener("click", async () => {
 // Server-side rules live in the dap-otp Worker (KV). This is only the editor. Changes need a fresh 2FA check (withFresh).
 let ws = null, wsTimer = 0, wsSkew = 0;
 const WS_ERR = {
+  invalid_xrp_address: "That isn't a valid XRP address (a classic address starts with r).", xrp_xaddress: "Use the classic r-address (X-addresses aren't accepted).",
   label_required: "Give the address a label.", invalid_chain: "Pick BSC, Ethereum, Base, or Solana.", invalid_address: "That isn't a valid address (0x followed by 40 hex characters).",
   wrong_network_address: "That looks like a Solana or other non-EVM address. Use an 0x address.", bad_checksum: "The address checksum doesn't match. Check it for typos.",
   recipient_is_wallet: "That's your hot wallet's own address.", recipient_is_contract: "That's a token or router contract, not a wallet.", already_allowlisted: "That address is already on the list for this network.",
@@ -549,8 +550,8 @@ function setWsTab(which) {
 }
 $("tab-allow").addEventListener("click", () => setWsTab("allow"));
 $("tab-protect").addEventListener("click", () => setWsTab("protect"));
-const CHAIN_NAME = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana" };
-$("allow-chain").addEventListener("change", () => { $("allow-addr").placeholder = $("allow-chain").value === "solana" ? "Solana address…" : "0x…"; });
+const CHAIN_NAME = { bsc: "BSC", eth: "Ethereum", base: "Base", solana: "Solana", xrpl: "XRP Ledger" };
+$("allow-chain").addEventListener("change", () => { const c = $("allow-chain").value; $("allow-addr").placeholder = c === "solana" ? "Solana address…" : c === "xrpl" ? "XRP address (starts with r)…" : "0x…"; });
 const RH_LABEL = "Robinhood MCP (••6892)";
 let wsEditId = null, rhSent = false, rhEmailSent = false;
 function resetAllowForm() {
@@ -634,7 +635,9 @@ $("allow-add").addEventListener("click", async () => {
   clear(); wsErr("allow-error", "");
   const label = $("allow-label").value.trim(), chain = $("allow-chain").value, address = $("allow-addr").value.trim();
   if (!label) return wsErr("allow-error", WS_ERR.label_required);
-  if (chain === "solana") {
+  if (chain === "xrpl") {
+    if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(address)) return wsErr("allow-error", WS_ERR.invalid_xrp_address);
+  } else if (chain === "solana") {
     if (/^0x/i.test(address)) return wsErr("allow-error", WS_ERR.wrong_network_address_sol);
     if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address)) return wsErr("allow-error", WS_ERR.invalid_sol_address);
   } else {

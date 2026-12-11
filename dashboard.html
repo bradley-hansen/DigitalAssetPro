@@ -209,7 +209,7 @@
               <button type="button" id="xrp-recv" class="cb-btn">Receive</button>
               <button type="button" id="xrp-send" class="cb-btn" disabled aria-describedby="xrp-send-note">Send</button>
             </div>
-            <p class="muted small coin-note" id="xrp-send-note">XRP sends aren't turned on yet</p>
+            <p class="muted small coin-note" id="xrp-send-note">XRP on Coinbase is view-only. Send XRP from your XRP Hot Wallet.</p>
             <h4 class="coin-sub">Recent transactions</h4>
             <p class="muted small" id="xrp-tx-empty">Loading…</p>
             <ul class="tx-list" id="xrp-tx-list" hidden></ul>
@@ -234,7 +234,7 @@
             <button type="button" id="xrp-vault-recv" class="cb-btn">Receive</button>
             <button type="button" id="xrp-vault-send" class="cb-btn" disabled aria-describedby="xrp-vault-note">Send</button>
           </div>
-          <p class="muted small coin-note" id="xrp-vault-note">XRP sends aren't turned on yet</p>
+          <p class="muted small coin-note" id="xrp-vault-note">Sending from the XRP Vault isn't turned on (its key stays offline). To add XRP here, send from your XRP Hot Wallet.</p>
           <h4 class="coin-sub">Recent transactions</h4>
           <p class="muted small" id="xrp-vault-tx-empty">Loading…</p>
           <ul class="tx-list" id="xrp-vault-tx-list" hidden></ul>
@@ -627,6 +627,7 @@
         <input id="ap-code" class="sw-in" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="12" autocapitalize="none" spellcheck="false" />
       </div>
       <p class="muted small" id="ap-note">A code is needed every time. The approval expires 15 minutes after you give it if the order hasn't run. Daily and per-trade limits, the gas reserve and your Allow list are checked again when it runs. Saying yes in the Grok Bot chat still works too.</p>
+      <p class="small wd-msg" id="ap-info" role="status" hidden></p>
       <p class="small wd-msg err" id="ap-err" hidden></p>
       <div class="cm-actions"><button type="button" class="ghost-btn" id="ap-cancel">Close</button><button type="button" class="send" id="ap-ok">Approve with 2FA</button></div>
     </div>
@@ -640,10 +641,14 @@
       <div id="sn-form">
         <label class="wd-amt" for="sn-asset">Asset and network</label>
         <select id="sn-asset" class="sw-sel"></select>
-        <label class="wd-amt" for="sn-to">Recipient (must be on your Allow list)</label>
+        <label class="wd-amt" for="sn-to" id="sn-to-label">Recipient (must be on your Allow list)</label>
         <div class="sn-allow" id="sn-allow"></div>
         <input id="sn-to" class="sw-in" type="text" inputmode="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="0x…" />
         <p class="small wd-msg err" id="sn-to-msg" hidden></p>
+        <div id="sn-tag-box" hidden>
+          <label class="wd-amt" for="sn-tag">Destination tag (optional)</label>
+          <input id="sn-tag" class="sw-in" type="text" inputmode="numeric" autocomplete="off" placeholder="Only if the recipient asks for one" />
+        </div>
         <label class="wd-amt" for="sn-amount">Amount</label>
         <div class="sn-amt-row"><input id="sn-amount" class="sw-in" type="number" inputmode="decimal" min="0" step="any" placeholder="0.0" /><button type="button" id="sn-max" class="sn-max">Max</button></div>
         <p class="muted small" id="sn-bal"></p>
@@ -651,7 +656,7 @@
           <div><dt>Value</dt><dd id="sn-usd">—</dd></div>
           <div><dt>Est. network fee</dt><dd id="sn-gas">—</dd></div>
           <div id="sn-rent-row" hidden><dt>Token account rent</dt><dd id="sn-rent">—</dd></div>
-          <div><dt>Gas reserve kept</dt><dd id="sn-reserve">—</dd></div>
+          <div><dt id="sn-reserve-label">Gas reserve kept</dt><dd id="sn-reserve">—</dd></div>
           <div><dt>Limits</dt><dd id="sn-caps">—</dd></div>
         </dl>
         <p class="small wd-msg err" id="sn-err" hidden></p>
@@ -806,6 +811,6 @@
   </div>
   <div class="toast" id="toast" role="status" hidden></div>
   <script src="qrcode-generator.js?v=55"></script>
-  <script type="module" src="dashboard.js?v=115"></script>
+  <script type="module" src="dashboard.js?v=116"></script>
 </body>
 </html>

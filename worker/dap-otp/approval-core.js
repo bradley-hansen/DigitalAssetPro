@@ -11,8 +11,9 @@ export function approvalFields(venue, o) {
       orderType: o.orderType || "market", limitPrice: num(o.limitPrice), timeInForce: o.timeInForce || null,
       ...(o.marketHours === "extended_hours" ? { marketHours: "extended_hours" } : {}) };   // only added when set, so existing approvals keep their hash
   }
-  return { venue: "wallet", id: o.id, source: o.source || null, side: o.side, kind: o.kind || null, symbol: o.symbol, chain: o.chain || null, to: o.to ? (o.chain === "solana" ? String(o.to) : String(o.to).toLowerCase()) : null,   // base58 is case-sensitive
-    amountType: o.amountType, amount: num(o.amount) };
+  return { venue: "wallet", id: o.id, source: o.source || null, side: o.side, kind: o.kind || null, symbol: o.symbol, chain: o.chain || null, to: o.to ? (o.chain === "solana" || o.chain === "xrpl" ? String(o.to) : String(o.to).toLowerCase()) : null,   // base58 is case-sensitive
+    amountType: o.amountType, amount: num(o.amount),
+    ...(o.chain === "xrpl" ? { destinationTag: o.destinationTag == null || o.destinationTag === "" ? null : String(o.destinationTag) } : {}) };   // XRP only, so existing approvals keep their hash
 }
 export async function orderHash(venue, o) {
   const data = new TextEncoder().encode(JSON.stringify(approvalFields(venue, o)));

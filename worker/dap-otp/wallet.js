@@ -58,6 +58,8 @@ import { createDogeRoutes } from "./doge.js";
 import { createTonRoutes } from "./ton.js";
 import { createTaxRoutes } from "./tax-settings.js";
 import { planThor, compareToApproved, assertThorDeposit, thorTxStatus, thorLinks, thorRouterData, btcDestination, THOR_CHAINS, MEMPOOL_TX } from "./thorswap.js";
+import { validateXrpSendOrder, planXrpSend, executeXrpSend, checkXrpSend, xrpSendSetup, xrpSendQuote, findXrpAllowed, isXrpSend } from "./xrpsend.js";
+import { classifyXrpAddress, XRP_HOT_ADDRESS } from "./xrp.js";
 import { validateSolSendOrder, planSolSend, executeSolSend, checkSolSend, solSendSetup, solSendQuote, parseSolRecipient, findSolAllowed, solKeyCheck } from "./solsend.js";
 
 // Small precompute window: keeps the first signature in a fresh isolate to a few ms of CPU.
@@ -1055,6 +1057,7 @@ export function parseAllowAddress(chain, address, cfg) {
   return { chain: ch, address: rcp.address };
 }
 function findOnChain(list, chain, address) {
+  if (chain === "xrpl") return findXrpAllowed(list, address);   // XRP addresses are case-sensitive: exact match
   return chain === "solana" ? findSolAllowed(list, address) : findAllowed(list, chain, address);
 }
 function validateSendOrder(b, cfg) {
@@ -1085,6 +1088,7 @@ const erc20TransferIface = new Interface(["function transfer(address to, uint256
 // Quote-free plan for a send: price, balances, a real eth_estimateGas, caps and reserve. Sends nothing.
 export async function planSend(env, cfg, o, list) {
   if (o.chain === "solana") return planSolSend(env, cfg, o, list);
+  if (o.chain === "xrpl") return planXrpSend(env, cfg, o, list);
   const ch = CHAINS[o.chain], addr = cfg.address;
   const asset = sendAsset(o.symbol, o.chain);
   const problems = [];
@@ -1499,15 +1503,36 @@ async function executeThor(env, cfg, o, list, viaWeb) {
   } finally { await env.OTP_KV.delete(lockKey); }
 }
 
+// XRP send with the per-order KV lock. Used by POST /bot/wallet/execute and right after a website 2FA approval (approvals.js).
+export async function runXrpSend(env, cfg, o, list, viaWeb) {
+  const lockKey = "wallet:exec:" + o.id;
+  if (await env.OTP_KV.get(lockKey)) return [{ error: "in_progress", message: "This send is already being processed.", order: o }, 409];
+  await env.OTP_KV.put(lockKey, "1", { expirationTtl: 90 });
+  try { return await executeXrpSend(env, cfg, o, list, viaWeb); }
+  catch (e) { return [{ error: "execute_failed", message: "Something went wrong before the send was signed. Nothing was sent. Try again.", detail: String((e && e.message) || e).slice(0, 120), order: o }, 502]; }
+  finally { await env.OTP_KV.delete(lockKey); }
+}
+// Website-approved XRP send: run it now so the dashboard shows the result (approved, sending, done with TXID, or why it failed).
+export async function runApprovedXrpSend(env, id) {
+  const cfg = await loadConfig(env);
+  const list = await loadList(env);
+  const o = list.find((x) => x.id === id);
+  if (!o || !isXrpSend(o)) return { id, error: "not_found" };
+  const [res, st] = await runXrpSend(env, cfg, o, list, true);
+  const ord = res.order || o;
+  return { id, ok: !!res.ok, httpStatus: st, status: ord.status, message: res.message || ord.message || null, error: res.error || null, txid: res.txid || (ord.xrp && ord.xrp.hash) || null, order: ord };
+}
+
 /* ------------------------------ routes ------------------------------ */
 export function createWallet({ json, rateLimit }) {
   async function create(env, body, source, ctx, cors) {
     const cfg = await loadConfig(env);
     const solSend = body && String(body.side || "").toLowerCase() === "send" && String(body.chain || "").toLowerCase() === "solana";
+    const xrpSend = body && String(body.side || "").toLowerCase() === "send" && String(body.chain || "").toLowerCase() === "xrpl";
     const tonBuy = body && body.kind === "stonfi";
-    const setup = tonBuy ? tonBuyState(env) : solSend ? await solSendSetup(env, cfg) : setupState(env, cfg);
-    if (!setup.ready) return json({ error: tonBuy ? "ton_key_missing" : solSend ? "sol_send_not_set_up" : "wallet_not_set_up", setup, message: setup.message || undefined }, 409, cors);
-    const v = validateWalletOrder(body, cfg);
+    const setup = tonBuy ? tonBuyState(env) : solSend ? await solSendSetup(env, cfg) : xrpSend ? await xrpSendSetup(env) : setupState(env, cfg);
+    if (!setup.ready) return json({ error: tonBuy ? "ton_key_missing" : solSend ? "sol_send_not_set_up" : xrpSend ? "xrp_key_missing" : "wallet_not_set_up", setup, message: setup.message || undefined }, 409, cors);
+    const v = xrpSend ? await validateXrpSendOrder(env, body) : validateWalletOrder(body, cfg);
     if (v.error) return json(v, 400, cors);
     const list = await loadList(env);
     if (list.filter((o) => o.status === "awaiting_approval").length >= 10) return json({ error: "too_many_pending" }, 429, cors);
@@ -1563,8 +1588,8 @@ export function createWallet({ json, rateLimit }) {
       if (!st.ready) pr.problems.push({ error: "ton_key_missing", message: st.message });
       return json({ ok: pr.problems.length === 0, order: o, problems: pr.problems, quote: pr.plan.quote, gasEstimate: pr.plan.gasEstimate, warnings: pr.plan.warnings, usdEstimate: pr.plan.usdEstimate, balances: pr.plan.balances, caps: { maxTradeUsd: cfg.maxTradeUsd, maxDailyUsd: cfg.maxDailyUsd, spentTodayUsd: spentToday(list) } }, 200, cors);
     }
-    const setup = o.side === "send" && o.chain === "solana" ? await solSendSetup(env, cfg) : setupState(env, cfg);
-    if (!setup.ready) return json({ error: "wallet_not_set_up", setup }, 409, cors);
+    const setup = o.side === "send" && o.chain === "solana" ? await solSendSetup(env, cfg) : isXrpSend(o) ? await xrpSendSetup(env) : setupState(env, cfg);
+    if (!setup.ready) return json({ error: isXrpSend(o) ? "xrp_key_missing" : "wallet_not_set_up", setup, message: setup.message || undefined }, 409, cors);
     const pr = o.kind === "thorchain" ? await planThor(env, cfg, o, list, { checkVault: true }) : o.side === "send" ? await planSend(env, cfg, o, list) : await planTrade(env, cfg, o, list);
     if (o.kind === "thorchain" && pr.plan && pr.plan.expectedOutSats) pr.problems.push(...compareToApproved(pr.plan, (o.thor && o.thor.approvedQuote) || (o.thor && o.thor.createdQuote)));
     if (o.kind === "thorchain") pr.ok = pr.problems.length === 0;
@@ -1594,6 +1619,11 @@ export function createWallet({ json, rateLimit }) {
       try { const [res, st] = await executeSolSend(env, cfg, o, list, viaWeb); return json(res, st, cors); }
       catch (e) { return json({ error: "execute_failed", message: String((e && e.message) || e).slice(0, 160), order: o }, 502, cors); }
       finally { await env.OTP_KV.delete(lockKey); }
+    }
+    if (isXrpSend(o)) {
+      // XRP sends: every guard (approval, caps, allowlist + 48h or the XRP Vault, protection hold, XRPL reserve, key-address match, single execution) in xrpsend.js.
+      const [res, st] = await runXrpSend(env, cfg, o, list, viaWeb);
+      return json(res, st, cors);
     }
     const setup = setupState(env, cfg);
     if (!setup.ready) return json({ error: "wallet_not_set_up", setup }, 409, cors);
@@ -1651,6 +1681,11 @@ export function createWallet({ json, rateLimit }) {
     const o = list.find((x) => x.id === id);
     if (!o) return json({ error: "not_found" }, 404, cors);
     if (o.side === "send" && o.chain === "solana") return json({ ok: true, order: await checkSolSend(env, o) }, 200, cors);
+    if (isXrpSend(o)) {
+      const lockKey = "wallet:exec:" + o.id;
+      if (await env.OTP_KV.get(lockKey)) return json({ ok: true, order: o, busy: true }, 200, cors);
+      return json({ ok: true, order: await checkXrpSend(env, o) }, 200, cors);
+    }
     if (o.kind === "stonfi" && (o.status === "checking" || o.status === "unconfirmed")) {   // chain reads only; never signs or sends
       await checkTonBroadcast(env, o, { saveOrder, setStatus, spentToday, approvalStatus, markApprovalUsed, scheduleRetry: (ord, at, kind) => scheduleTonRetry(env, ord.id, at, kind) });
       return json({ ok: true, order: o }, 200, cors);
@@ -1796,7 +1831,19 @@ export function createWallet({ json, rateLimit }) {
         await env.OTP_KV.put(ALLOW_KEY, JSON.stringify(list));
         return reply({ added: entry.id });
       }
-      if (!SEND_CHAINS.includes(chain)) return json({ error: "invalid_chain", allowed: [...SEND_CHAINS, "solana"] }, 400, cors);
+      if (chain === "xrpl") {
+        const c = await classifyXrpAddress(body.address);
+        if (c.error) return json({ error: c.error }, 400, cors);
+        if (c.address === XRP_HOT_ADDRESS) return json({ error: "recipient_is_wallet" }, 400, cors);
+        const list = await loadAllow(env);
+        if (findXrpAllowed(list, c.address)) return json({ error: "already_allowlisted" }, 409, cors);
+        if (list.length >= MAX_ALLOW) return json({ error: "allowlist_full", max: MAX_ALLOW }, 409, cors);
+        const entry = { id: "al_" + newId().slice(3), label, chain, address: c.address, addedAt: new Date(now).toISOString() };   // normal 48h hold
+        list.push(entry);
+        await env.OTP_KV.put(ALLOW_KEY, JSON.stringify(list));
+        return reply({ added: entry.id });
+      }
+      if (!SEND_CHAINS.includes(chain)) return json({ error: "invalid_chain", allowed: [...SEND_CHAINS, "solana", "xrpl"] }, 400, cors);
       const rcp = parseRecipient(body.address);
       if (rcp.error) return json({ error: rcp.error }, 400, cors);
       const cfg = await loadConfig(env);
@@ -1827,6 +1874,11 @@ export function createWallet({ json, rateLimit }) {
           const rcp = parseSolRecipient(body.address !== undefined ? body.address : cur.address, cfg.solAddress);
           if (rcp.error) return json({ error: rcp.error === "wrong_network_address" ? "wrong_network_address_sol" : rcp.error }, 400, cors);
           address = rcp.address;
+        } else if (chain === "xrpl") {
+          const c = await classifyXrpAddress(body.address !== undefined ? body.address : cur.address);
+          if (c.error) return json({ error: c.error }, 400, cors);
+          if (c.address === XRP_HOT_ADDRESS) return json({ error: "recipient_is_wallet" }, 400, cors);
+          address = c.address;
         } else {
           if (!SEND_CHAINS.includes(chain)) return json({ error: "invalid_chain", allowed: [...SEND_CHAINS, "solana"] }, 400, cors);
           const rcp = parseRecipient(body.address !== undefined ? body.address : cur.address);
@@ -1846,7 +1898,7 @@ export function createWallet({ json, rateLimit }) {
         await env.OTP_KV.put(ALLOW_KEY, JSON.stringify(list));
         return reply({ updated: id, holdUnchanged: true });
       }
-      const dup = chain === "solana" ? findSolAllowed(list, address) : findAllowed(list, chain, address);
+      const dup = findOnChain(list, chain, address);
       if (dup && dup.id !== cur.id) return json({ error: "already_allowlisted" }, 409, cors);
       const entry = { id: "al_" + newId().slice(3), label, chain, address, addedAt: new Date(now).toISOString() };   // new entry, new 48h hold, never instant
       list.splice(i, 1);
@@ -2002,6 +2054,18 @@ export function createWallet({ json, rateLimit }) {
       const [res, st] = await solSendQuote(env, await loadConfig(env), b, await loadList(env));
       return json(res, st, cors);
     }
+    if ((path === "/wallet/xrp-quote" || path === "/bot/wallet/xrp-quote") && request.method === "POST") {
+      // Review numbers for an XRP Hot Wallet send (live balance, XRPL reserve, network fee, caps, allow list / XRP Vault, key readiness). Creates nothing, signs nothing.
+      if (path.startsWith("/bot/")) { if (!(await auth.bot(request))) return json({ error: "unauthorized" }, 401, cors); }
+      else {
+        const a = await auth.user(request);
+        if (a.response) return a.response;
+        if (!(await rateLimit(env, "wallet-xrpq:" + a.payload.sub, 240, 3600))) return json({ error: "rate_limited" }, 429, cors);
+      }
+      let b = {}; try { b = await request.json(); } catch { b = {}; }
+      const [res, st] = await xrpSendQuote(env, await loadConfig(env), b, await loadList(env));
+      return json(res, st, cors);
+    }
     if ((path === "/wallet/ton-quote" || path === "/bot/wallet/ton-quote") && request.method === "POST") {
       // Review numbers for a $MISSION buy on STON.fi (read-only STON.fi simulation, price impact, TON gas + reserve, caps, key presence). Creates nothing, signs nothing.
       if (path.startsWith("/bot/")) { if (!(await auth.bot(request))) return json({ error: "unauthorized" }, 401, cors); }
@@ -2066,7 +2130,7 @@ export function createWallet({ json, rateLimit }) {
     if (sub === "orders" && id && action === "cancel" && request.method === "POST") return setOrderStatus(env, id, { status: "canceled_by_user" }, cors, ["canceled_by_user"]);
     if (sub === "orders" && id && action === "check" && request.method === "POST") {
       const l = await loadList(env); const x = l.find((y) => y.id === id);
-      if (!x || !((x.side === "send" && x.chain === "solana") || x.kind === "thorchain")) return json({ error: "not_found" }, 404, cors);
+      if (!x || !((x.side === "send" && (x.chain === "solana" || x.chain === "xrpl")) || x.kind === "thorchain")) return json({ error: "not_found" }, 404, cors);
       return check(env, id, cors);
     }
     return json({ error: "not_found" }, 404, cors);

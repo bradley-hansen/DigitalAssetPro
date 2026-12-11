@@ -124,12 +124,12 @@ function chartLink(node, symbol, asset) {
   node.tabIndex = 0; node.setAttribute("role", "button"); node.setAttribute("aria-label", `${symbol} price chart`);
 }
 
-function toast(msg) {
+function toast(msg, ms) {
   const t = $("toast");
   t.textContent = msg;
   t.hidden = false;
   clearTimeout(toast.h);
-  toast.h = setTimeout(() => (t.hidden = true), 3200);
+  toast.h = setTimeout(() => (t.hidden = true), ms || 3200);
 }
 
 function addMsg(text, who = "ai", meta = "") {
@@ -2252,6 +2252,8 @@ const CHAIN_INFO = {
     rpcs: ["https://mainnet.base.org", "https://base-rpc.publicnode.com", "https://1rpc.io/base"] },
   // Solana sends are signed by the Worker (fees/rent come from POST /wallet/sol-quote); there is no Solana trade route.
   solana: { label: "Solana", native: "SOL", dex: null, wrapped: null, reserveKey: "SOL", explorer: "https://solscan.io/tx/", rpcs: [] },
+  // XRP Hot Wallet sends are signed by the Worker (fee/reserve/limits from POST /wallet/xrp-quote); there is no XRP trade route.
+  xrpl: { label: "XRP Ledger", native: "XRP", dex: null, wrapped: null, reserveKey: "XRP", explorer: "https://xrpscan.com/tx/", rpcs: [] },
 };
 const SOL_NO_ROUTE = "Solana trading isn't available: there's no Solana swap route.";
 const SOL_RESERVE = 0.005;      // SOL the server always keeps for fees (enforced server-side too)
@@ -2262,6 +2264,39 @@ function solSendRoute(sym, qty) {
   if (!(Number(qty) > 0)) return { ok: false, reason: `You don't hold any ${sym} on Solana.` };
   if (sym === "SOL" && Number(qty) <= SOL_RESERVE) return { ok: false, reason: `Your SOL is the ${SOL_RESERVE} SOL kept for network fees.` };
   return { ok: true };
+}
+// XRP Hot Wallet sends (Worker-signed with the Cloudflare secret XRP_WALLET_SEED). The XRP Vault is always a one-tap recipient.
+const XRP_FEE_BUFFER = 0.01;    // XRP kept on top of the ledger reserve for fees (enforced server-side too)
+const XRP_ADDR_RE = /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/;
+function xrpSendRoute() {
+  const h = xrpHotView || {};
+  if (!h.address) return { ok: false, reason: "The XRP Hot Wallet didn't load. Tap refresh to try again." };
+  if (!h.sendEnabled) return { ok: false, reason: (h.send && h.send.message) || h.sendNote || XRP_SEND_OFF };
+  if (h.activated === false) return { ok: false, reason: "Your XRP Hot Wallet isn't activated on the XRP Ledger yet." };
+  if (h.spendableXrp != null && !(Number(h.spendableXrp) > XRP_FEE_BUFFER)) return { ok: false, reason: "Nothing to send: the XRP in your XRP Hot Wallet is its ledger reserve." };
+  return { ok: true };
+}
+const xrpKeep = () => (Number((xrpHotView || {}).reserveXrp) || 1) + XRP_FEE_BUFFER;
+function xrpProblemText(p) {
+  if (!p) return "";
+  const e = p.error;
+  if (e === "recipient_pending" && p.usableAt) return `Pending, usable in ${fmtLeft(Date.parse(p.usableAt) - nowMs())}: ${p.label || "this address"} was added less than 48 hours ago.`;
+  if (e === "insufficient_xrp_reserve") return `Not enough XRP: your XRP Hot Wallet has ${p.haveXrp} XRP and must keep ${p.keepXrp} XRP (${p.reserveXrp} XRP ledger reserve + 0.01 XRP for fees). You can send up to ${p.maxXrp} XRP.`;
+  if (e === "xrp_destination_not_activated") return `That XRP address isn't activated yet. The first payment to a new XRP account must be at least ${p.minXrp} XRP.`;
+  if (e === "exceeds_trade_cap") return `Over the ${money(p.max || 25)} per-send limit${p.usd != null ? ` (this is about ${money(p.usd)})` : ""}.`;
+  if (e === "exceeds_daily_cap") return p.remainingTodayUsd != null ? `Over today's limit: ${money(p.remainingTodayUsd)} left of ${money(p.maxDailyUsd || 50)}.` : "Over today's limit.";
+  const m = {
+    recipient_not_allowlisted: "That XRP address isn't on your Allow list. Add it in Security → Allow list first (new addresses are usable after 48 hours). Your XRP Vault doesn't need this.",
+    recipient_is_wallet: "That's your XRP Hot Wallet itself. Pick a different address.", invalid_xrp_address: "That isn't a valid XRP address (it should start with r).",
+    xrp_xaddress: "Use the classic r-address and put the destination tag in its own field.", invalid_xrp_memo: "The destination tag must be digits only, from 0 to 4294967295.",
+    xrp_memo_mismatch: "The destination tag in the address and in the tag field don't match.", coinbase_memo_required: "Enter your Coinbase destination tag for that address. Without it Coinbase can't credit the XRP.",
+    coinbase_memo_mismatch: "That destination tag doesn't match the one saved for this Coinbase address.", xrp_destination_tag_required: "That XRP account requires a destination tag. Enter it and try again.",
+    xrp_destination_deposit_auth: "That XRP account only accepts payments from senders it pre-approved, so this send would fail.", xrp_destination_disallows_xrp: "That XRP account says it doesn't accept XRP.",
+    xrp_fee_too_high: "The XRP Ledger network fee is unusually high right now. Try again in a few minutes.", too_many_decimals: "XRP has at most 6 decimal places.",
+    invalid_amount: "Enter an amount like 1 or 0.5.", xrp_key_missing: "XRP sends need your XRP Hot Wallet seed. Add it in Cloudflare as the secret XRP_WALLET_SEED on the dap-otp Worker, then try again.",
+    quote_unavailable: "Couldn't reach the XRP Ledger just now. Try again.",
+  };
+  return m[e] || p.message || WALLET_ERR[e] || `Can't send (${e}).`;
 }
 const SEND_CHAIN_KEYS = ["bsc", "eth", "base"];
 // Native gas the wallet keeps on a network (server-enforced): BNB on BSC, ETH on Ethereum, a smaller ETH reserve on Base.
@@ -2311,6 +2346,8 @@ function sendAssetList() {
       out.push({ symbol: t.symbol, chain: "solana", native: false, address: net.address, decimals: t.decimals, qty: net.qty, priceUsd: t.priceUsd });
     }
   }
+  const xh = xrpHotView;
+  if (xh && xh.address && xh.sendEnabled && Number(xh.qty) > 0) out.push({ symbol: "XRP", chain: "xrpl", native: true, address: null, decimals: 6, qty: Number(xh.qty), priceUsd: Number(xh.priceUsd) || 0 });
   return out;
 }
 function walletRoutes(a, chain) {
@@ -2339,9 +2376,9 @@ function walletRoutes(a, chain) {
     const m = no("USDC trading isn't turned on yet.");
     return { buy: m, sell: m, swap: m, send: no("USDC sends aren't turned on yet."), receive: recvFor("eth") };
   }
-  if (a.native && a.chain === "xrpl") {   // XRP Hot Wallet is view-only: Receive works, nothing moves or trades XRP
+  if (a.native && a.chain === "xrpl") {   // XRP Hot Wallet: Receive and Send (Worker-signed, 2FA-approved); no XRP trading
     const m = no("XRP trading isn't turned on yet.");
-    return { buy: m, sell: m, swap: m, send: no(XRP_SEND_OFF), receive: recvFor("xrpl") };
+    return { buy: m, sell: m, swap: m, send: xrpSendRoute(), receive: recvFor("xrpl") };
   }
   if (a.native && a.chain === "doge") {   // Dogecoin is view-only: Receive works, everything that moves or trades coins is off
     const m = no("Dogecoin trading isn't turned on yet.");
@@ -2516,6 +2553,7 @@ const usdSmall = (n) => (Number(n) > 0 && Number(n) < 1 ? "$" + Number(n).toFixe
 /* ------------------------------ order list (buy / sell / swap / send) ------------------------------ */
 function orderTitle(o) {
   if (o.purpose === "transfer_to_robinhood") return `Transfer to Robinhood: ${fmtCoins(o.amount)} ${o.symbol}`;
+  if (o.side === "send" && o.chain === "xrpl") return `Send ${fmtCoins(o.amount)} XRP to ${o.to === XRP_VAULT_ADDRESS ? XRP_LABEL.vault : shortAddr(o.to)}${o.destinationTag ? ` (tag ${o.destinationTag})` : ""}`;
   if (o.side === "send") return `Send ${fmtCoins(o.amount)} ${o.symbol} to ${shortAddr(o.to)}`;
   const nat = (CHAIN_INFO[o.chain] || {}).native || "";
   if (o.kind === "thorchain") return `Buy ${money(Number(o.usdEstimate) || Number(o.amount) || 0)} BTC with ${nat} · THORChain`;
@@ -2553,6 +2591,15 @@ function stonfiStatus(o) {
   if (o.status === "submitted") return ["Sent, waiting for MISSION…", "wait"];
   return null;
 }
+// XRP sends: plain-English status row (approved, sending, done, didn't go through, failed).
+function xrpSendStatus(o) {
+  if (o.status === "confirmed") return ["Done, sent", "ok"];
+  if (o.status === "submitted" || o.status === "executing") return ["Sending…", "prog"];
+  if (o.status === "failed" && o.xrp && o.xrp.final === "expired") return ["Didn't go through", "bad"];
+  if (o.status === "failed") return ["Failed, not sent", "bad"];
+  if (o.status === "rejected") return ["Didn't send", "bad"];
+  return null;
+}
 function fillOrderList(ul, orders) {
   ul.replaceChildren();
   for (const o of orders) {
@@ -2563,10 +2610,11 @@ function fillOrderList(ul, orders) {
     const held = o.hold && o.status === "awaiting_approval" && Date.parse(o.hold.until) > nowMs();
     if (held) { label = `On hold · ${fmtLeft(Date.parse(o.hold.until) - nowMs())} left`; cls = "wait"; }
     if (o.kind === "stonfi") { const sf = stonfiStatus(o); if (sf) [label, cls] = sf; }
+    if (o.side === "send" && o.chain === "xrpl") { const xs = xrpSendStatus(o); if (xs) [label, cls] = xs; }
     right.append(el("span", "ost " + cls, label));
     if (o.status === "awaiting_approval") {
       const ap = apState(o);
-      if (ap === "active" && o.kind !== "stonfi") { label = "Approved with 2FA"; cls = "prog"; }
+      if (ap === "active" && o.kind !== "stonfi") { label = o.chain === "xrpl" ? (o.message && /^Not sent yet/.test(o.message) ? "Approved with 2FA, not sent yet" : "Approved with 2FA, sending…") : "Approved with 2FA"; cls = "prog"; }
       right.querySelector(".ost").className = "ost " + cls; right.querySelector(".ost").textContent = label;
       if (!held) right.append(approveBtn("wallet", o));
       const c = document.createElement("button"); c.type = "button"; c.className = "o-cancel"; c.dataset.wcancel = o.id; c.textContent = "Reject"; right.append(c);
@@ -2601,7 +2649,7 @@ function fillOrderList(ul, orders) {
     if (tonTx) { const a = document.createElement("a"); a.href = tonTx.url; a.target = "_blank"; a.rel = "noopener"; a.className = "addr-text"; a.textContent = "Tonviewer ↗"; meta.append(document.createTextNode(" · "), a); }
     if (sent) {
       const a = document.createElement("a"); a.href = sent.explorer || ((CHAIN_INFO[o.chain] || {}).explorer || "") + sent.hash; a.target = "_blank"; a.rel = "noopener";
-      a.className = "addr-text"; a.textContent = `Signature ${shortAddr(sent.hash)} · Solscan ↗`;
+      a.className = "addr-text"; a.textContent = o.chain === "xrpl" ? `TXID ${shortAddr(sent.hash)} · XRPSCAN ↗` : `Signature ${shortAddr(sent.hash)} · Solscan ↗`;
       meta.append(document.createTextNode(bits.length ? " · " : ""), a);
     }
     li.append(main, right, meta);
@@ -3080,7 +3128,7 @@ function openSend(sym, chain) {
   const a = list.find((x) => x.symbol === sym && x.chain === chain) || list.find((x) => x.symbol === sym) || list[0];
   if (!a) return;
   Object.assign(sn, { open: true, key: snKey(a), step: "form", gas: null, busy: false });
-  $("sn-to").value = ""; $("sn-amount").value = ""; $("sn-msg").hidden = true;
+  $("sn-to").value = ""; $("sn-amount").value = ""; $("sn-msg").hidden = true; if ($("sn-tag")) $("sn-tag").value = "";
   snFillAssets(); snShowStep(); snRender(); loadWalletOrders().then(renderSendOrders);
   sn.opener = openSheet("sn", "sn-close");
   clearInterval(sn.tick); sn.tick = setInterval(() => { if (sn.open) { snRenderAllow(); renderSendOrders(); } }, 30000);
@@ -3096,7 +3144,7 @@ function snFillAssets() {
 function sendNetName(chain) { return NET_FULL_NAME[chain] || (CHAIN_INFO[chain] || {}).label || chain; }
 function sendAvail(x) {
   const caps = (walletView || {}).caps || {};
-  const reserve = x.native ? (x.chain === "solana" ? SOL_RESERVE : gasReserveFor(caps, x.chain)) : 0;
+  const reserve = x.native ? (x.chain === "solana" ? SOL_RESERVE : x.chain === "xrpl" ? xrpKeep() : gasReserveFor(caps, x.chain)) : 0;
   const n = Math.max(0, Number(x.qty) - reserve);
   return coinQty(Math.floor(n * 1e8) / 1e8, x.native, x.native ? 6 : 0);
 }
@@ -3104,7 +3152,22 @@ function snShowStep() { $("sn-form").hidden = sn.step !== "form"; $("sn-confirm"
 function snRenderAllow() {
   const a = snAsset(); const box = $("sn-allow"); if (!box) return;
   box.replaceChildren();
-  const entries = a ? allowEntries(a.chain).filter((e) => !e.instant) : [];   // Robinhood MCP addresses are Transfer-only
+  const entries = a ? allowEntries(a.chain).filter((e) => !e.instant && !(a.chain === "xrpl" && e.address === XRP_VAULT_ADDRESS)) : [];   // Robinhood MCP addresses are Transfer-only
+  if (a && a.chain === "xrpl") {
+    // His own XRP Vault: one tap, no Allow-list entry and no 48-hour wait (the Worker allows exactly this address).
+    const v = document.createElement("button"); v.type = "button"; v.className = "sn-chip"; v.dataset.addr = XRP_VAULT_ADDRESS;
+    v.append(el("b", null, XRP_LABEL.vault), el("span", "muted small", ` ${shortAddr(XRP_VAULT_ADDRESS)}`), el("small", "muted", " Your own vault · no wait"));
+    box.append(v);
+    for (const e of entries) {
+      const b = document.createElement("button"); b.type = "button"; b.className = "sn-chip"; b.dataset.addr = e.address;
+      const pend = e.left > 0; b.disabled = pend; b.setAttribute("aria-disabled", String(pend));
+      b.append(el("b", null, e.label), el("span", "muted small", ` ${shortAddr(e.address)}`));
+      if (pend) b.append(el("small", "sn-pend", `Pending, usable in ${fmtLeft(e.left)}`));
+      box.append(b);
+    }
+    const l = document.createElement("a"); l.href = "security.html#allowlist"; l.className = "small"; l.textContent = entries.length ? "Manage Allow list" : "Other XRP addresses: add them in Security → Allow list (48-hour hold)"; box.append(l);
+    return;
+  }
   if (!entries.length) {
     const p = el("p", "muted small", `No ${a ? CHAIN_INFO[a.chain].label : ""} addresses on your Allow list yet. `);
     const l = document.createElement("a"); l.href = "security.html#allowlist"; l.textContent = "Add one in Security → Allow list"; p.append(l, document.createTextNode(". New addresses can be used after a 48-hour hold."));
@@ -3125,7 +3188,26 @@ function snCheck() {
   const r = { a };
   if (!a) return { ...r, addrErr: "Nothing to send on this network." };
   const toRaw = $("sn-to").value.trim();
-  if (toRaw && a.chain === "solana") {
+  if (a.chain === "xrpl") {
+    const tag = ($("sn-tag") && $("sn-tag").value.trim()) || "";
+    if (tag && (!/^\d+$/.test(tag) || Number(tag) > 4294967295)) r.addrErr = "The destination tag must be digits only, from 0 to 4294967295.";
+    r.tag = tag;
+  }
+  if (r.addrErr) { /* tag problem shown first */ }
+  else if (toRaw && a.chain === "xrpl") {
+    if (/^[XT][1-9A-HJ-NP-Za-km-z]{20,}$/.test(toRaw)) r.addrErr = "Use the classic r-address and put the destination tag in its own field.";
+    else if (!XRP_ADDR_RE.test(toRaw)) r.addrErr = "That isn't a valid XRP address (it should start with r).";
+    else if (toRaw === (xrpHotView || {}).address) r.addrErr = "That's your XRP Hot Wallet itself. Pick a different address.";
+    else if (toRaw === XRP_VAULT_ADDRESS) { r.to = toRaw; r.entry = { label: XRP_LABEL.vault, address: toRaw, vault: true }; }
+    else {
+      r.to = toRaw;
+      const ent = allowEntries("xrpl").find((e) => e.address === toRaw);      // XRP addresses are case-sensitive: exact match
+      if (!ent) r.addrErr = "not_allowlisted";
+      else if (ent.instant) r.addrErr = "robinhood_only";
+      else if (ent.left > 0) { r.addrErr = "pending"; r.left = ent.left; r.entry = ent; }
+      else r.entry = ent;
+    }
+  } else if (toRaw && a.chain === "solana") {
     const c = checkSolRecipient(toRaw);
     if (c.error) r.addrErr = c.error;
     else if (c.address === v.solAddress) r.addrErr = "That's this wallet's own address.";
@@ -3158,15 +3240,16 @@ function snCheck() {
     else {
       r.base = base; r.raw = raw;
       const bal = parseUnitsStr(String(Number(a.qty).toFixed(Math.min(a.decimals, 18))), a.decimals) || 0n;
-      const nat = CHAIN_INFO[a.chain].native, reserveN = a.chain === "solana" ? SOL_RESERVE : gasReserveFor(caps, a.chain);
-      const nd = a.chain === "solana" ? 9 : 18;
-      const keep = parseUnitsStr(reserveN.toFixed(8), nd) || 0n;
-      if (a.native && base > bal - keep) r.amtErr = `Keep ${reserveN} ${nat} for ${a.chain === "solana" ? "network fees" : "gas"}. Max is ${bal > keep ? formatUnitsStr(bal - keep, nd, 6) : "0"} ${nat} before the network fee.`;
+      const nat = CHAIN_INFO[a.chain].native, reserveN = a.chain === "solana" ? SOL_RESERVE : a.chain === "xrpl" ? xrpKeep() : gasReserveFor(caps, a.chain);
+      const nd = a.chain === "solana" ? 9 : a.chain === "xrpl" ? 6 : 18;
+      const keep = parseUnitsStr(reserveN.toFixed(Math.min(8, nd)), nd) || 0n;
+      if (a.chain === "xrpl" && base > bal - keep) r.amtErr = `Your XRP Hot Wallet must keep ${reserveN} XRP (ledger reserve + 0.01 XRP for fees). Max is ${bal > keep ? formatUnitsStr(bal - keep, 6, 6) : "0"} XRP before the network fee.`;
+      else if (a.native && base > bal - keep) r.amtErr = `Keep ${reserveN} ${nat} for ${a.chain === "solana" ? "network fees" : "gas"}. Max is ${bal > keep ? formatUnitsStr(bal - keep, nd, 6) : "0"} ${nat} before the network fee.`;
       else if (!a.native && base > bal) r.amtErr = `You only have ${fmtCoins(a.qty)} ${a.symbol} on ${CHAIN_INFO[a.chain].label}.`;
       else {
         r.usd = Number(raw) * Number(a.priceUsd);
         if (!(r.usd > 0)) r.amtErr = "No price for that asset right now. Try again.";
-        else if (r.usd < 1 && a.chain !== "solana") r.amtErr = `Minimum is $1 (this is about ${money(r.usd)}).`;
+        else if (r.usd < 1 && a.chain !== "solana" && a.chain !== "xrpl") r.amtErr = `Minimum is $1 (this is about ${money(r.usd)}).`;
         else if (r.usd > Number(caps.maxTradeUsd || 25) + 0.005) r.amtErr = `Over the ${money(caps.maxTradeUsd || 25)} per-transaction limit (this is about ${money(r.usd)}).`;
         else if (caps.remainingTodayUsd != null && r.usd > Number(caps.remainingTodayUsd) + 0.005) r.amtErr = `Over today's limit: ${money(caps.remainingTodayUsd)} left of ${money(caps.maxDailyUsd || 50)}.`;
       }
@@ -3187,17 +3270,21 @@ function snRender() {
   const v = walletView || {}, caps = v.caps || {};
   const toMsg = $("sn-to-msg");
   let m = c.addrErr || "";
-  if (m === "not_allowlisted") m = "That address isn't on your Allow list. Add it in Security → Allow list first (new addresses are usable after 48 hours).";
+  if (m === "not_allowlisted") m = a && a.chain === "xrpl" ? "That XRP address isn't on your Allow list. Add it in Security → Allow list first (new addresses are usable after 48 hours). Your XRP Vault doesn't need this." : "That address isn't on your Allow list. Add it in Security → Allow list first (new addresses are usable after 48 hours).";
   if (m === "pending") m = `Pending, usable in ${fmtLeft(c.left)}: ${c.entry.label} was added less than 48 hours ago.`;
   if (m === "robinhood_only") m = "That's a Robinhood deposit address. Use the Transfer button to send to it.";
   toMsg.textContent = m; toMsg.hidden = !m;
   if (a) {
-    const nat = CHAIN_INFO[a.chain].native, reserveN = a.chain === "solana" ? SOL_RESERVE : gasReserveFor(caps, a.chain);
-    $("sn-bal").textContent = `Balance: ${fmtCoins(a.qty)} ${a.symbol} on ${CHAIN_INFO[a.chain].label}`;
+    const xr = a.chain === "xrpl";
+    const nat = CHAIN_INFO[a.chain].native, reserveN = a.chain === "solana" ? SOL_RESERVE : xr ? xrpKeep() : gasReserveFor(caps, a.chain);
+    $("sn-bal").textContent = xr ? `Balance: ${coinQty(a.qty, true, 6)} XRP in your XRP Hot Wallet` : `Balance: ${fmtCoins(a.qty)} ${a.symbol} on ${CHAIN_INFO[a.chain].label}`;
     $("sn-reserve").textContent = `${reserveN} ${nat}`;
+    if ($("sn-reserve-label")) $("sn-reserve-label").textContent = xr ? "XRP kept (reserve + fees)" : "Gas reserve kept";
     $("sn-title").textContent = `Send ${a.symbol} on ${sendNetName(a.chain)}`;
-    $("sn-sub").textContent = `From your hot wallet · ${CHAIN_INFO[a.chain].label}`;
-    $("sn-to").placeholder = a.chain === "solana" ? "Solana address…" : "0x…";
+    $("sn-sub").textContent = xr ? `From your ${XRP_LABEL.hot} · XRP Ledger` : `From your hot wallet · ${CHAIN_INFO[a.chain].label}`;
+    $("sn-to").placeholder = a.chain === "solana" ? "Solana address…" : xr ? "XRP address (starts with r)…" : "0x…";
+    if ($("sn-tag-box")) $("sn-tag-box").hidden = !xr;
+    if ($("sn-to-label")) $("sn-to-label").textContent = xr ? "Recipient (your XRP Vault, or an address on your Allow list)" : "Recipient (must be on your Allow list)";
   }
   $("sn-usd").textContent = c.usd ? `≈ ${usdSmall(c.usd)}` : "—";
   $("sn-caps").textContent = `${money(caps.maxTradeUsd || 25)} per tx · ${money(caps.remainingTodayUsd ?? caps.maxDailyUsd ?? 50)} left today`;
@@ -3210,11 +3297,27 @@ function snRender() {
   $("sn-review").disabled = !(c.to && !c.addrErr && c.base && !c.amtErr && g && !g.error);
   if (c.to && !c.addrErr && c.base && !c.amtErr && !g) snQueueGas(c);
 }
-const snGasKey = (c) => c.a && c.to && c.raw ? `${snKey(c.a)}>${c.to}:${c.raw}` : "";
+const snGasKey = (c) => c.a && c.to && c.raw ? `${snKey(c.a)}>${c.to}:${c.raw}${c.tag ? "#" + c.tag : ""}` : "";
 function snQueueGas(c) {
   clearTimeout(sn.timer);
   const key = snGasKey(c), mine = ++sn.seq;
   sn.timer = setTimeout(async () => {
+    if (c.a.chain === "xrpl") {
+      // The Worker checks the live balance, XRPL reserve, network fee, limits and the recipient (XRP Vault or Allow list).
+      try {
+        const r = await fetch(API + "/wallet/xrp-quote", { method: "POST", headers: { ...(await authHeaders()), "Content-Type": "application/json" }, body: JSON.stringify({ symbol: "XRP", to: c.to, amount: c.raw, destinationTag: c.tag || undefined }) });
+        const d = await r.json().catch(() => ({}));
+        if (mine !== sn.seq || !sn.open) return;
+        const p = (d.problems && d.problems[0]) || (d.error ? d : null);
+        const ge = d.gasEstimate || {};
+        const keyMsg = d.setup && !d.setup.ready ? d.setup.message : null;
+        if (!d.gasEstimate) sn.gas = { key, error: keyMsg || (p ? xrpProblemText(p) : "Couldn't get the XRP network fee. Try again.") };
+        else sn.gas = { key, nativeText: String(ge.native ?? "—"), usd: ge.usd, usdEstimate: d.usdEstimate, reserve: d.reserve, destActivated: d.destActivated, vaultShortcut: d.vaultShortcut,
+          error: p ? xrpProblemText(p) : keyMsg };
+      } catch { if (mine !== sn.seq || !sn.open) return; sn.gas = { key, error: "Couldn't reach the server for a fee estimate. Try again." }; }
+      snRender();
+      return;
+    }
     if (c.a.chain === "solana") {
       // The Worker plans the exact transaction it would sign: fee, token-account rent, reserve, allow list, caps.
       try {
@@ -3255,6 +3358,9 @@ async function snMax() {
   if (a.native && a.chain === "solana") {
     const keep = parseUnitsStr(SOL_RESERVE.toFixed(9), 9) + 20000n;          // reserve + a generous network fee
     max = bal > keep ? bal - keep : 0n;
+  } else if (a.chain === "xrpl") {
+    const keep = (parseUnitsStr(xrpKeep().toFixed(6), 6) || 0n) + 5000n;     // reserve + 0.01 XRP buffer + up to 0.005 XRP network fee
+    max = bal > keep ? bal - keep : 0n;
   } else if (a.native) {
     let feeWei = 0n;
     try {
@@ -3280,20 +3386,22 @@ function snReview() {
   const a = c.a, v = walletView || {};
   const list = $("sn-review-list"); list.replaceChildren();
   const row = (k, val, cls) => { const d = el("div"); d.append(el("dt", null, k), el("dd", cls || null, val)); list.append(d); };
-  const sol = a.chain === "solana";
+  const sol = a.chain === "solana", xr = a.chain === "xrpl";
   $("sn-confirm-title").textContent = `Review: send ${a.symbol} on ${sendNetName(a.chain)}`;
   row("Asset", `${a.symbol}${a.native ? " (native)" : ""}`);
   row("Network", sendNetName(a.chain));
-  row("From", sol ? v.solAddress : v.address, "addr");
+  row("From", xr ? `${XRP_LABEL.hot}\n${(xrpHotView || {}).address || ""}` : sol ? v.solAddress : v.address, "addr");
   row("To", `${c.entry.label}\n${c.to}`, "addr");
+  if (xr) row("Destination tag", c.tag || "None");
   row("Amount", `${c.raw} ${a.symbol} on ${sendNetName(a.chain)}`);
   row("USD value", `≈ ${usdSmall(c.usd)}`);
   row("Est. network fee", `${g.nativeText} ${CHAIN_INFO[a.chain].native}${g.usd != null ? ` (~${feeUsd(g.usd)})` : ""}`);
   if (sol && g.rent > 0) row("Token account rent", `${g.rent} SOL (~${feeUsd(g.rentUsd)}), one time. The recipient has no ${a.symbol} account yet, so this send creates it.`);
   if (sol) row("SOL kept for fees", `${SOL_RESERVE} SOL always stays in the wallet`);
+  if (xr) row("XRP kept", `${xrpKeep()} XRP stays in your XRP Hot Wallet (XRP Ledger reserve + 0.01 XRP for fees)`);
   const prot = v.protect || {}; const rolling = Number(prot.rollingSendUsd || 0) + c.usd;
   if (prot.thresholdUsd != null && rolling > Number(prot.thresholdUsd)) row("Hold", `Over your ${money(prot.thresholdUsd)} daily threshold: this send will be on hold for ${prot.delayHours}h before it can be approved.`);
-  row("Next", "Waits for your approval: 2FA code on the website, or yes in chat");
+  row("Next", xr ? "Waits for your approval. After you enter your 2FA code it sends right away and shows the result here." : "Waits for your approval: 2FA code on the website, or yes in chat");
   list.querySelectorAll("dd.addr").forEach((x) => { x.style.whiteSpace = "pre-wrap"; x.classList.add("addr-text"); });
   sn.step = "confirm"; snShowStep(); $("sn-msg").hidden = true;
 }
@@ -3303,13 +3411,14 @@ async function snSubmit() {
   sn.busy = true; $("sn-submit").disabled = true;
   try {
     const r = await fetch(API + "/wallet/orders", { method: "POST", headers: { ...(await authHeaders()), "Content-Type": "application/json" },
-      body: JSON.stringify({ symbol: c.a.symbol, side: "send", chain: c.a.chain, to: c.to, amountType: "coins", amount: Number(c.raw), kind: "send", note: `Send ${c.raw} ${c.a.symbol} to ${c.entry.label} (send sheet)` }) });
+      body: JSON.stringify({ symbol: c.a.symbol, side: "send", chain: c.a.chain, to: c.to, amountType: "coins", amount: c.a.chain === "xrpl" ? c.raw : Number(c.raw), kind: "send", ...(c.a.chain === "xrpl" && c.tag ? { destinationTag: c.tag } : {}), note: `Send ${c.raw} ${c.a.symbol} to ${c.entry.label} (send sheet)` }) });
     const d = await r.json().catch(() => ({}));
     if (!r.ok) {
       const p = (d.problems && d.problems[0]) || d;
       let t = WALLET_ERR[d.error] || `Couldn't create the request (${d.error || r.status}).`;
       if (d.error === "recipient_pending" && p.usableAt) t = `Pending, usable in ${fmtLeft(Date.parse(p.usableAt) - nowMs())}.`;
       else if (c.a.chain === "solana") t = solProblemText(p);
+      else if (c.a.chain === "xrpl") t = d.message && !d.problems ? d.message : xrpProblemText(p);
       if (d.error === "exceeds_trade_cap" && (d.max || p.max)) t += ` Max ${money(d.max || p.max)}.`;
       sn.step = "form"; snShowStep(); show(t, true);
     } else {
@@ -3317,7 +3426,8 @@ async function snSubmit() {
       walletOrders = [o, ...walletOrders.filter((x) => x.id !== o.id)];
       const hold = o.hold ? ` It's on hold for ${o.hold.delayHours}h (over your ${money(o.hold.thresholdUsd)} daily threshold) and can't be approved until then.` : "";
       sn.step = "form"; snShowStep();
-      show(`Send request created and waiting for your approval (Approve with 2FA below, or say yes in chat): ${orderTitle(o)} (≈ ${money(o.usdEstimate)}).${hold} Nothing has been sent.`);
+      show(o.chain === "xrpl" ? `Send request created: ${orderTitle(o)} (≈ ${money(o.usdEstimate)}).${hold} Tap "Approve with 2FA" below and enter your code; it sends right away and shows the result here. Nothing has been sent yet.`
+        : `Send request created and waiting for your approval (Approve with 2FA below, or say yes in chat): ${orderTitle(o)} (≈ ${money(o.usdEstimate)}).${hold} Nothing has been sent.`);
       $("sn-amount").value = ""; sn.gas = null;
       renderSendOrders(); loadWallet();
     }
@@ -3656,6 +3766,7 @@ function initSwapSend() {
   $("sn").addEventListener("click", (e) => { if (e.target === $("sn")) closeSend(); });
   $("sn-asset").addEventListener("change", () => { sn.key = $("sn-asset").value; sn.gas = null; $("sn-amount").value = ""; $("sn-msg").hidden = true; snRender(); });
   $("sn-to").addEventListener("input", () => { sn.gas = null; $("sn-msg").hidden = true; snRender(); });
+  if ($("sn-tag")) $("sn-tag").addEventListener("input", () => { sn.gas = null; $("sn-msg").hidden = true; snRender(); });
   $("sn-amount").addEventListener("input", () => { sn.gas = null; $("sn-msg").hidden = true; snRender(); });
   $("sn-allow").addEventListener("click", (e) => { const b = e.target.closest("button[data-addr]"); if (!b || b.disabled) return; $("sn-to").value = b.dataset.addr; sn.gas = null; snRender(); });
   $("sn-max").addEventListener("click", snMax);
@@ -3679,7 +3790,7 @@ async function loadWalletOrders() {
     const d = await r.json();
     walletOrders = Array.isArray(d.orders) ? d.orders : [];
     // A Solana send that was still confirming: ask the Worker to settle it (re-checks the same signature; never re-signs).
-    const pend = walletOrders.filter((o) => o.side === "send" && o.chain === "solana" && o.status === "submitted").slice(0, 2);
+    const pend = walletOrders.filter((o) => o.side === "send" && (o.chain === "solana" || o.chain === "xrpl") && o.status === "submitted").slice(0, 2);
     if (pend.length && !loadWalletOrders.settling) {
       loadWalletOrders.settling = true;
       Promise.all(pend.map(async (o) => { try { await fetch(API + "/wallet/orders/" + encodeURIComponent(o.id) + "/check", { method: "POST", headers: await authHeaders() }); } catch { /* next load */ } }))
@@ -5993,7 +6104,13 @@ function apRows(venue, o) {
     rows.push([o.side === "send" ? "Amount" : "Quantity", o.side === "send" ? `${fmtCoins(o.amount)} ${o.symbol}` : o.amountType === "dollars" ? money(Number(o.amount)) + " worth" : `${fmtCoins(o.amount)} ${o.symbol}`]);
     rows.push(["Est. USD", o.usdEstimate != null ? "≈ " + money(Number(o.usdEstimate)) : "—"]);
     rows.push(["Network", (CHAIN_INFO[o.chain] || {}).label || (o.chain || "").toUpperCase()]);
-    if (o.side === "send") rows.push(["Recipient", o.to, "addr"]);
+    if (o.side === "send" && o.chain === "xrpl") {
+      rows[rows.findIndex((r) => r[0] === "Account")] = ["Account", XRP_LABEL.hot];
+      rows.push(["Recipient", (o.to === XRP_VAULT_ADDRESS ? XRP_LABEL.vault + "\n" : "") + o.to, "addr"]);
+      rows.push(["Destination tag", o.destinationTag || "None"]);
+      if (o.gasEstimate) rows.push(["Est. network fee", `${o.gasEstimate.native} XRP${o.gasEstimate.usd != null ? ` (~${feeUsd(o.gasEstimate.usd)})` : ""}`]);
+      rows.push(["After approval", "Sends right away and shows the result here"]);
+    } else if (o.side === "send") rows.push(["Recipient", o.to, "addr"]);
     if (o.side === "send" && o.chain === "solana" && o.gasEstimate) {
       rows.push(["Est. network fee", `${o.gasEstimate.native} SOL${o.gasEstimate.usd != null ? ` (~${feeUsd(o.gasEstimate.usd)})` : ""}`]);
       if (o.gasEstimate.ataRent > 0) rows.push(["Token account rent", `${o.gasEstimate.ataRent} SOL (~${feeUsd(o.gasEstimate.ataRentUsd)}), one time`]);
@@ -6017,7 +6134,7 @@ async function openApprove(venue, o) {
   for (const [k, v, cls] of apRows(venue, o)) { const row = el("div"); row.append(el("dt", null, k), el("dd", cls || null, String(v))); dl.append(row); }
   apErr(""); $("ap-code").value = "";
   const sel = $("ap-method"); sel.replaceChildren();
-  $("ap-ok").disabled = true; $("ap-code-box").hidden = false;
+  $("ap-ok").disabled = true; $("ap-code-box").hidden = false; apInfo("");
   openSheet("ap");
   const r = await mfaApi(currentUser, "/mfa/status");
   const st = ap.status = r.ok ? r.data : null;
@@ -6036,18 +6153,37 @@ async function submitApprove() {
   if (!code) return apErr("Enter your code.");
   ap.busy = true; $("ap-ok").disabled = true; apErr("");
   const { venue, order } = ap;
+  const xrpSend = venue === "wallet" && order.side === "send" && order.chain === "xrpl";
+  const okLabel = $("ap-ok").textContent;
+  if (xrpSend) { $("ap-ok").textContent = "Approving and sending…"; apInfo("Checking your code, then sending the XRP. This can take up to 20 seconds. Keep this open."); }
   const r = await mfaApi(currentUser, "/approvals/approve", { items: [{ venue, id: order.id }], code, method: $("ap-method").value });
-  ap.busy = false; $("ap-ok").disabled = false;
+  ap.busy = false; $("ap-ok").disabled = false; $("ap-ok").textContent = okLabel; apInfo("");
   if (!r.ok) {
     const f = r.data && r.data.failed && r.data.failed[0];
     return apErr(apMsg(f ? f.error : r.data && r.data.error || "network"));
   }
   const f = r.data.failed && r.data.failed[0];
   if (f || !(r.data.approved || []).length) return apErr(apMsg(f ? f.error : "not_pending"));
+  const ex = (r.data.executed || []).find((x) => x.id === order.id);
   closeApprove();
-  toast("Approved with 2FA. It expires in 15 minutes if it hasn't run.");
+  if (xrpSend) {
+    const t = xrpApproveResult(ex);
+    toast(t.text, 12000);
+    if (sn.open) { const m = $("sn-msg"); m.textContent = t.text; m.hidden = false; m.classList.toggle("err", !!t.bad); }
+  } else toast("Approved with 2FA. It expires in 15 minutes if it hasn't run.");
   await refreshAfterApproval();
 }
+// Plain-English result of an XRP send that ran right after the 2FA approval.
+function xrpApproveResult(ex) {
+  if (!ex) return { text: "Approved with 2FA. Sending… the status updates on its own." };
+  const tx = ex.txid ? ` TXID ${ex.txid}` : "";
+  if (ex.status === "confirmed") return { text: `Approved and done: the XRP was sent.${tx}` };
+  if (ex.status === "submitted") return { text: `Approved and sent to the XRP Ledger. Waiting for it to confirm (a few seconds).${tx}` };
+  const msg = String(ex.message || "").replace(/^(Not sent yet|Didn't send|Didn't go through|Failed, not sent):\s*/i, "");
+  if (ex.status === "failed" || ex.status === "rejected") return { text: `Approved, but it didn't send: ${msg || "the XRP Ledger didn't accept it. Nothing was sent."}`, bad: true };
+  return { text: `Approved, but not sent yet: ${msg || "try again in a moment."}`, bad: true };
+}
+function apInfo(t) { const p = $("ap-info"); if (!p) return; p.textContent = t || ""; p.hidden = !t; }
 async function revokeApproval(venue, id) {
   const r = await mfaApi(currentUser, "/approvals/revoke", { venue, id });
   toast(r.ok ? "Approval withdrawn." : "Couldn't withdraw the approval.");

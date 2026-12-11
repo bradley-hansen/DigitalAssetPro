@@ -18,10 +18,13 @@
 // A failed webhook does not fail the approval (best effort, waitUntil).
 // Execution re-checks everything server-side: wallet execute (confirm:"approved_on_website") re-plans with $25/trade, $50/day, gas reserve,
 // allowlist + 48h hold and the transfer-protection hold; verify for Robinhood orders re-checks buying power.
-// Solana sends (chain "solana", SOL / USDAILY) are executable; EVM sends stay request-only (send_execution_not_enabled).
+// Solana sends (chain "solana", SOL / USDAILY) and XRP Hot Wallet sends (chain "xrpl") are executable; EVM sends stay request-only (send_execution_not_enabled).
+// An XRP send approved here is executed right away in the same request (xrpsend.js re-checks everything), and the
+// response carries {executed:[{id, status, message, txid}]} so the dashboard can show approved / sending / done / failed.
+const EXEC_SEND_CHAINS = ["solana", "xrpl"];
 import { approvalStatus, orderHash, markApprovalUsed, APPROVAL_TTL_MS } from "./approval-core.js";
 import { loadList as loadRh, saveList as saveRh, buyingPowerFromSnap, maxBuyUsd, postSignedWebhook } from "./orders.js";
-import { loadList as loadWal, saveList as saveWal, planTrade, planSend, loadConfig, holdActive, thorSnap, spentToday } from "./wallet.js";
+import { loadList as loadWal, saveList as saveWal, planTrade, planSend, loadConfig, holdActive, thorSnap, spentToday, runApprovedXrpSend } from "./wallet.js";
 import { planThor } from "./thorswap.js";
 import { planTonBuy, snap as tonSnap } from "./tonswap.js";
 
@@ -35,7 +38,8 @@ const lists = {
 function summary(venue, o) {
   const base = { venue, id: o.id, source: o.source || null, side: o.side, symbol: o.symbol, amountType: o.amountType, amount: o.amount, note: o.note || "", createdAt: o.createdAt, status: o.status };
   if (venue === "robinhood") return { ...base, assetClass: o.assetClass, orderType: o.orderType || "market", limitPrice: o.limitPrice ?? null, timeInForce: o.timeInForce || null, marketHours: o.marketHours || "regular_hours", account: "Robinhood MCP ••6892" };
-  return { ...base, kind: o.kind || null, chain: o.chain, to: o.to || null, usdEstimate: o.usdEstimate ?? null, hold: o.hold || null, account: "Hot wallet",
+  return { ...base, kind: o.kind || null, chain: o.chain, to: o.to || null, usdEstimate: o.usdEstimate ?? null, hold: o.hold || null, account: o.chain === "xrpl" ? "XRP Hot Wallet" : "Hot wallet",
+    ...(o.chain === "xrpl" ? { destinationTag: o.destinationTag ?? null, toLabel: o.toLabel || null } : {}),
     ...(o.kind === "thorchain" ? { route: "THORChain", fromAsset: o.fromAsset || null, toAsset: "BTC.BTC", expectedBtc: o.quote && o.quote.expectedOut != null ? o.quote.expectedOut : null } : {}),
     ...(o.kind === "stonfi" ? { route: "STON.fi (TON)", fromAsset: "TON", toAsset: "MISSION", expectedMission: o.quote ? o.quote.expectedMission : null, priceImpact: o.quote ? o.quote.priceImpact : null, account: "TON wallet" } : {}) };
 }
@@ -112,13 +116,22 @@ export function createApprovals({ json, rateLimit }) {
       }
       await lists[venue].save(env, l);
     }
+    // XRP sends run now (single execution is guarded in xrpsend.js: KV lock + Durable Object claim + recorded signed blob).
+    const executed = [];
+    for (const ap of approved) {
+      if (ap.venue !== "wallet") continue;
+      const { o } = await find(env, "wallet", ap.id);
+      if (!o || o.side !== "send" || o.chain !== "xrpl") continue;
+      try { const r = await runApprovedXrpSend(env, ap.id); delete r.order; executed.push(r); }
+      catch (e) { executed.push({ id: ap.id, ok: false, status: o.status, error: "execute_failed", message: "Approved, but the send couldn't start. Nothing was sent. Try again." }); }
+    }
     // Wake the order-requests routine inside the 15-minute window. Best effort: a failed POST never fails the approval.
     if (approved.length && env.DAP_ORDER_WEBHOOK_URL) {
       const jobs = approved.map((a) => postSignedWebhook(env, { type: "order_approved", venue: a.venue, id: a.id, approvedAt: a.approvedAt, expiresAt: a.expiresAt }).catch(() => 0));
       const p = Promise.all(jobs);
       if (ctx && ctx.waitUntil) ctx.waitUntil(p); else await p;
     }
-    return json({ ok: true, approved, failed, ...(c.sess || {}) }, 200, cors);
+    return json({ ok: true, approved, failed, ...(executed.length ? { executed } : {}), ...(c.sess || {}) }, 200, cors);
   }
 
   async function revoke(request, env, cors, auth) {
@@ -144,7 +157,7 @@ export function createApprovals({ json, rateLimit }) {
         const st = await approvalStatus(venue, o, now);
         if (!st.valid) { if (st.reason === "changed") blocked.push({ venue, id: o.id, reason: "approval_changed" }); continue; }
         const row = { ...summary(venue, o), hash: o.approval.hash, approvedAt: o.approval.approvedAt, expiresAt: o.approval.expiresAt, method: "2fa", executable: true };
-        if (venue === "wallet" && o.side === "send" && o.chain !== "solana") { blocked.push({ ...row, executable: false, reason: "send_execution_not_enabled" }); continue; }
+        if (venue === "wallet" && o.side === "send" && !EXEC_SEND_CHAINS.includes(o.chain)) { blocked.push({ ...row, executable: false, reason: "send_execution_not_enabled" }); continue; }
         if (venue === "wallet" && holdActive(o, now)) { blocked.push({ ...row, executable: false, reason: "transfer_hold_active", until: o.hold.until }); continue; }
         items.push(row);
       }
@@ -160,7 +173,7 @@ export function createApprovals({ json, rateLimit }) {
     const out = { venue, id, valid: st.valid, reason: st.valid ? null : st.reason, order: summary(venue, o), hash: o.approval ? o.approval.hash : null, expiresAt: o.approval ? o.approval.expiresAt : null };
     if (!st.valid) return json({ ...out, ok: false }, 200, cors);
     const pc = await precheck(env, venue, o);
-    if (venue === "wallet" && o.side === "send" && o.chain !== "solana") return json({ ...out, ok: false, error: "send_execution_not_enabled" }, 200, cors);
+    if (venue === "wallet" && o.side === "send" && !EXEC_SEND_CHAINS.includes(o.chain)) return json({ ...out, ok: false, error: "send_execution_not_enabled" }, 200, cors);
     return json({ ...out, ok: !pc.error, ...(pc.error ? pc : {}) }, 200, cors);
   }
 
