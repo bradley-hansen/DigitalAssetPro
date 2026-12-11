@@ -2021,7 +2021,7 @@ export function createWallet({ json, rateLimit }) {
     if (path === "/wallet/btc" || path === "/wallet/btc/" || path === "/wallet/btc/address" || path === "/wallet/btc/activity" || path === "/wallet/btc/amount") {
       return btcRoutes.handle(request, url, env, cors, auth);   // view-only Bitcoin card; no key, no signing
     }
-    if (path === "/wallet/xrp" || path === "/wallet/xrp/" || path === "/wallet/xrp/address" || path === "/wallet/xrp/activity" || path === "/wallet/xrp/amount" || path === "/wallet/xrp/hot") {
+    if (path === "/wallet/xrp" || path === "/wallet/xrp/" || path === "/wallet/xrp/address" || path === "/wallet/xrp/activity" || path === "/wallet/xrp/amount" || path === "/wallet/xrp/hot" || path === "/bot/wallet/xrp/hot") {
       return xrpRoutes.handle(request, url, env, cors, auth);   // view-only XRP card; no key, no signing; no default account
     }
     if (path === "/wallet/xrp/usdc") return xrpUsdcRoutes.handle(request, url, env, cors, auth);   // USDC (Circle) on the XRP Ledger for the XRP Hot Wallet + XRP Vault: GET only, public addresses, no key

@@ -5,7 +5,7 @@
 // This module is never connected to any XRP account until the owner pastes an address. No default address.
 
 import { applyRequests } from "./requests.js";
-import { computeCostBasis } from "./costbasis.js";
+import { computeCostBasis, loadPriceStore, savePriceStore } from "./costbasis.js";
 // xrpsend.js imports from this file, so it is loaded lazily below (a static import here made a cycle that broke loading xrp.js first).
 import { readBtcXrpBalances, normalizeManualAmount, isCoinbaseHeld, usesLedgerBalance, MAX_WALLET_ADDRS, publicCoinbaseView } from "./coinbase.js";
 
@@ -627,7 +627,7 @@ export async function readXrpHotView(env) {
     labels: XRP_LABELS,
     stale: !okBal && !!prevOk, errors: [...new Set(errors)], asOf: new Date().toISOString(),
   };
-  view.costBasis = Array.isArray(view.txs) ? await xrpReceiveCostBasis(view.txs) : null;
+  view.costBasis = Array.isArray(view.txs) ? await xrpReceiveCostBasis(view.txs, env) : null;
   if (okBal) { try { await env.OTP_KV.put(HOT_LAST_KEY, JSON.stringify(view), { expirationTtl: 30 * 86400 }); } catch { /* best effort */ } }
   return view;
 }
@@ -684,7 +684,7 @@ export async function readXrpVaultPart(env, shared = {}) {
     catch { txs = own; }
   } else if (cached && Array.isArray(cached.txs)) { txs = cached.txs.map((r) => ({ ...r, stale: true })); requestSenders = cached.requestSenders || null; }
   if (txs) { part.txs = txs; if (requestSenders) part.requestSenders = requestSenders; }
-  part.costBasis = txs ? await xrpReceiveCostBasis(txs) : null;
+  part.costBasis = txs ? await xrpReceiveCostBasis(txs, env) : null;
   part.historyFailed = histFailed && !txs;
   part.historyStale = histFailed && !!txs;
   if (okBal && !histFailed) { try { await env.OTP_KV.put(VAULT_LAST_KEY, JSON.stringify(part), { expirationTtl: 30 * 86400 }); } catch { /* best effort */ } }
@@ -699,9 +699,14 @@ export async function readXrpVaultPart(env, shared = {}) {
 // (Bradley: "if you send crypto out of the wallet to a new address that wipes out that cost basis"); sending everything wipes it out.
 const xrpPriceStore = { prices: {}, dirty: false };   // receive-time prices never change; kept for the life of the isolate
 /** Cost basis of the XRP in `rows` (History bucket only; Requests/dust excluded). */
-export async function xrpReceiveCostBasis(rows) {
+export async function xrpReceiveCostBasis(rows, env) {
   const list = (Array.isArray(rows) ? rows : []).filter((r) => r && r.symbol === "XRP" && r.at);
-  const res = await computeCostBasis(list, { store: xrpPriceStore });
+  // Receive-time prices never change: keep them in KV (like every other coin) so a cold Worker doesn't have to re-fetch Coinbase candles,
+  // which was slow / rate-limited and left the first load with an unpriced receive (the Holdings XRP gain/loss showed a dash until the next refresh).
+  let store = xrpPriceStore;
+  if (env && env.OTP_KV) { const kv = await loadPriceStore(env, "XRP"); store = { prices: { ...xrpPriceStore.prices, ...kv.prices }, dirty: Object.keys(xrpPriceStore.prices).some((k) => !kv.prices[k]) }; }
+  const res = await computeCostBasis(list, { store });
+  if (env && env.OTP_KV) { Object.assign(xrpPriceStore.prices, store.prices); await savePriceStore(env, "XRP", store); }
   const e = res.keys["XRP@xrpl"] || { remainingQty: 0, remainingCostUsd: 0, avgCost: null, usd: null, receipts: [], sends: [], unpriced: 0 };
   if (!e.receipts.length) e.usd = null;
   return { ...e, source: "Coinbase Exchange XRP-USD 1-minute candles (close of the candle containing the receive time)", method: res.method, excludesRequests: true };
@@ -779,9 +784,15 @@ async function withRequests(env, cfg, view) {
 
 export function createXrpRoutes({ json, rateLimit }) {
   async function handle(request, url, env, cors, auth) {
-    const path = url.pathname.replace(/\/$/, "");
-    const a = await auth.user(request);
-    if (a.response) return a.response;
+    let path = url.pathname.replace(/\/$/, "");
+    let a;
+    if (path === "/bot/wallet/xrp/hot" && request.method === "GET") {   // read-only copy of the Hot Wallet view for the owner's bot (sync token); same public data
+      if (!(await auth.bot(request))) return json({ error: "unauthorized" }, 401, cors);
+      path = "/wallet/xrp/hot"; a = { payload: { sub: "bot" } };
+    } else {
+      a = await auth.user(request);
+      if (a.response) return a.response;
+    }
     const corsNs = { ...cors, "Cache-Control": "private, no-store, no-cache" };
 
     if (path === "/wallet/xrp" && request.method === "GET") {

@@ -389,4 +389,16 @@ ok("full path (mock ed25519 AND secp256k1 seeds): approve -> sign -> submit s1 -
   assert.ok(!cb.err, String(cb.err));
   ok("send shows at once: cache bust keeps rows + refetches, Hot out row (To Vault, Confirmed, XRPScan, $0.77), cost basis call works with the self-transfer");
 }
+// Cold Worker: receive-time prices come from KV, so the XRP cost basis is priced on the first load even when Coinbase candles can't be fetched
+{
+  const { xrpReceiveCostBasis } = await import("../worker/dap-otp/xrp.js");
+  const { env, kv } = makeEnv();
+  const rows = [{ id: "i", symbol: "XRP", chain: "xrpl", source: "onchain", dir: "in", qty: 18, at: "2026-12-09T15:53:30.000Z", txHash: "IN1", status: "confirmed", bucket: "history" }];
+  const t = Math.floor(Date.parse(rows[0].at) / 1000);
+  await env.OTP_KV.put("wallet:costbasis:prices:v1:XRP", JSON.stringify({ prices: { ["XRP|" + (t - (t % 60))]: { price: 0.8152, source: "kv", exact: true } } }));
+  globalThis.fetch = async () => { throw new Error("network down"); };
+  const cb = await xrpReceiveCostBasis(rows, env);
+  assert.ok(cb.unpriced === 0 && Math.abs(cb.remainingCostUsd - 14.6736) < 0.001, JSON.stringify({ u: cb.unpriced, c: cb.remainingCostUsd }));
+  ok("XRP cost basis priced from the KV price store on a cold Worker (no Coinbase needed)");
+}
 console.log("all", n, "XRP send checks passed");

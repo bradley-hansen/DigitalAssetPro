@@ -4346,6 +4346,7 @@ async function loadXrpUsdc() {
   }
   if (acctMode === "wallet") renderXrpUsdcAll();
 }
+let xrpHotRetries = 0;
 async function loadXrpHot() {
   const seq = ++xrpHotSeq;
   try {
@@ -4355,6 +4356,9 @@ async function loadXrpHot() {
     if (!r.ok) throw new Error(d.error || String(r.status));
     xrpHotView = d;
     xrpVaultLoadFailed = false;
+    // A receive price that hadn't loaded yet leaves the gain/loss as a dash: look again shortly (twice at most per page load).
+    const unp = (c) => c && Number(c.unpriced) > 0;
+    if ((unp(d.costBasis) || unp(d.vault && d.vault.costBasis)) && (xrpHotRetries = (typeof xrpHotRetries === "number" ? xrpHotRetries : 0) + 1) <= 2) setTimeout(loadXrpHot, 5000);
   } catch {
     if (seq !== xrpHotSeq) return;
     xrpVaultLoadFailed = true;
