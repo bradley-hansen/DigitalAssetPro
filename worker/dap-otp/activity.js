@@ -17,7 +17,7 @@ import { btcSelfAddresses } from "./btc.js";
 import { DOGE_ADDRESS, DOGE_VIEW_KEY, dogeRowsNet, fetchDogeRows, fetchDogePrice } from "./doge.js";
 import { TON_ADDRESS, fetchTonRows, fetchTonPrice } from "./ton.js";
 import { XRP_HOT_ADDRESS, fetchXrpHotRows } from "./xrp.js";
-import { TOKENS, CHAINS, loadConfig, keyAddress, solRpc, normalizeSolAddress, associatedTokenAddress, SPL_TOKEN, SPL_TOKEN_2022, solTokenUsd } from "./wallet.js";
+import { TOKENS, CHAINS, loadConfig, keyAddress, solRpc, normalizeSolAddress, associatedTokenAddress, SPL_TOKEN, SPL_TOKEN_2022, solTokenUsd, solDecimals } from "./wallet.js";
 
 const RH_TX_KEY = "rh:transactions";
 const RH_TX_MAX = 500;
@@ -433,7 +433,7 @@ async function explorerRows(chain, address, prices, extra) {
   return rows;
 }
 
-const SOL_CACHE_KEY = (addr) => "activity:chain:solana:v5:" + String(addr || "");
+const SOL_CACHE_KEY = (addr) => "activity:chain:solana:v6:" + String(addr || "");
 const SOL_SIG_LIMIT = 12;
 const SOL_CACHE_TTL_MS = 60 * 1000;
 const pubkey = (k) => typeof k === "string" ? k : (k && (k.pubkey || k.toString())) || "";
@@ -500,7 +500,10 @@ export function rowsFromSolTx(tx, owner, prices = {}) {
     const [sym, t] = hit;
     const delta = rawAmt(post) - rawAmt(pre);
     if (delta === 0n) continue;
-    const qty = Number(delta < 0n ? -delta : delta) / (10 ** Number(t.decimals || 0));
+    // The SPL mint's own decimals (from the transaction) win: BabyDoge on Solana has 1, while TOKENS.BABYDOGE.decimals (BSC/ETH/TON) is 9.
+    const txDec = info && info.uiTokenAmount && info.uiTokenAmount.decimals;
+    const dec = txDec != null && txDec !== "" && Number.isFinite(Number(txDec)) ? Number(txDec) : solDecimals(t);
+    const qty = Number(delta < 0n ? -delta : delta) / (10 ** dec);
     if (!(qty > 0)) continue;
     out.push(row(delta > 0n ? "deposit" : "withdraw", sym, qty));
   }

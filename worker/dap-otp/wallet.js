@@ -82,7 +82,8 @@ export const CHAINS = {
 
 // Contract addresses: official BabyDoge directory (babydoge.com/transparency) and CoinGecko detail_platforms.
 export const TOKENS = {
-  BABYDOGE: { name: "Baby Doge", title: "Baby Doge Wallet", decimals: 9, trade: "bsc", gecko: "baby-doge-coin",
+  // solDecimals: the SPL mint's own decimals when they differ from the EVM/TON ones (BabyDoge on Solana has 1, not 9).
+  BABYDOGE: { name: "Baby Doge", title: "Baby Doge Wallet", decimals: 9, solDecimals: 1, trade: "bsc", gecko: "baby-doge-coin",
     addrs: { bsc: "0xc748673057861a797275CD8A068AbB95A902e8de", eth: "0xAC57De9C1A09FeC648E93EB98875B212DB0d460B", base: "0x58ecEF26335Af7b04A998105a6603B0Dc475aF33" },
     solana: "7dUKUopcNWW6CcU4eRxCHh1uiMh32zDrmGf6ufqhxann",
     ton: "EQCWDj49HFInSwSk49eAo476E1YBywLoFuSZ6OO3x7jmP2jn",
@@ -105,6 +106,8 @@ export const TOKENS = {
     addrs: {}, networks: [["solana", "SOLANA (SPL)"]] },
 };
 const NATIVE_GECKO = { BNB: "binancecoin", ETH: "ethereum", SOL: "solana", BTC: "bitcoin" };
+// Decimals of a token's SPL mint on Solana (falls back to its usual decimals when the mint matches them).
+export const solDecimals = (t) => (t && Number.isFinite(Number(t.solDecimals)) ? Number(t.solDecimals) : Number((t && t.decimals) || 0));
 export const TOKEN_EXPLORERS = { bsc: ["BscScan", "https://bscscan.com/token/"], eth: ["Etherscan", "https://etherscan.io/token/"], base: ["BaseScan", "https://basescan.org/token/"], solana: ["Solscan", "https://solscan.io/token/"], ton: ["Tonviewer", "https://tonviewer.com/"] };
 
 export const DEFAULT_CONFIG = { address: null, solAddress: null, maxTradeUsd: 25, maxDailyUsd: 50, slippagePct: 3, gasReserveBnb: 0.002, gasReserveEth: 0.002, gasReserveBase: 0.0005, costBasisUsd: {} };
@@ -508,7 +511,7 @@ export async function solTokenUsd(sym) {
     } catch { /* next */ }
     if (t.gtPool) {
       try {
-        const p = await meteoraDbcUsd(t.gtPool, mint, t.decimals);
+        const p = await meteoraDbcUsd(t.gtPool, mint, solDecimals(t));
         if (p > 0) return p;
       } catch { /* next */ }
     }
@@ -811,13 +814,13 @@ export async function walletView(env) {
   const solTask = solAddr ? (async () => {
     const solSyms = Object.entries(TOKENS).filter(([, t]) => t.solana && (t.networks || []).some(([c]) => c === "solana"));
     let multi = null;
-    try { multi = await solBalancesMulti(solAddr, solSyms.map(([, t]) => ({ mint: t.solana, decimals: t.decimals }))); } catch { /* fall back to single reads */ }
+    try { multi = await solBalancesMulti(solAddr, solSyms.map(([, t]) => ({ mint: t.solana, decimals: solDecimals(t) }))); } catch { /* fall back to single reads */ }
     const solPxP = safe("price:SOL", () => cpx("SOL", () => nativeUsd("SOL")));
     const solW = multi ? multi.sol : await safe("solana", () => solNativeBalance(solAddr));
     const tokQty = {};
     for (let i = 0; i < solSyms.length; i++) {
       const [sym, t] = solSyms[i];
-      tokQty[sym] = multi ? multi.qty[i] : await safe("solana:" + sym, () => solTokenBalance(solAddr, t.solana, t.decimals));
+      tokQty[sym] = multi ? multi.qty[i] : await safe("solana:" + sym, () => solTokenBalance(solAddr, t.solana, solDecimals(t)));
     }
     return { solW, solPx: await solPxP, tokQty };
   })() : null;
